@@ -4407,14 +4407,18 @@ def _dec_expr_run(buf, i, end, syms, stack, stop_at_one=False,
                 i += 3
                 continue
             if stack and isinstance(stack[-1], MidCall) \
-                    and stack[-1].recv == [""] and stack[-1].prop is None:
+                    and stack[-1].recv[:1] == [""] and stack[-1].prop is None \
+                    and all(isinstance(h, str) for h in stack[-1].recv):
                 # r86-e0: the WITH-scoped twin — `e2 e5 <arr> e0 <member>`
                 # leaves the element as a prop-less `MidCall`, which the
                 # stock arm would split into two call arguments. The tail
                 # rides the chain the way the round-78 `f7` twin carries it.
+                # r316-withsubs: the hop-rooted link `e2 f4 <qh> e5 <qa> e0
+                # <qc>` takes the same tail (oracle round316_cells g16
+                # `ALEN(.qh.qa(.qn, 4).qc, 1)`).
                 mc = stack.pop()
-                stack.append(ObjectChain([""], [(mc.name, list(mc.args))],
-                                         [nm]))
+                stack.append(ObjectChain(list(mc.recv),
+                                         [(mc.name, list(mc.args))], [nm]))
                 i += 3
                 continue
             if stack and isinstance(stack[-1], MemberRef):
@@ -5652,11 +5656,20 @@ def _dec_dim_element_declarator(buf, t, end, syms):
     declarator on the lvalue reader.
     """
     k = t
+    # r316-withdimdecl: the WITH-rooted twin. Oracle round316_cells d03
+    # `DIMENSION .qa(qk).qc(3, 2)` inside WITH is `15 e2 e5 <qa> fc …`, and
+    # d04's `DIMENSION qo.qa(qk).qc(3, 2)` the same frame with `f4 <qo>` in
+    # place of `e2` (d05-d08 and d09 the bracket spellings, d08 a second
+    # declarator behind the 07). The receiver is the WITH object, so the
+    # name renders behind a leading dot.
+    scoped = k < end and buf[k] == S.WITHREF
+    if scoped:
+        k += 1
     hops = []
     while k + 3 <= end and buf[k] == S.MEMBER:
         hops.append(_sym(syms, S.u16(buf, k + 1)))
         k += 3
-    if not hops or k + 4 > end or buf[k] != S.ARRAY_ELEM_CALL \
+    if not (hops or scoped) or k + 4 > end or buf[k] != S.ARRAY_ELEM_CALL \
             or buf[k + 3] != S.FC:
         return None
     arr = _sym(syms, S.u16(buf, k + 1))
@@ -5670,7 +5683,7 @@ def _dec_dim_element_declarator(buf, t, end, syms):
         return None
     o, c = ("[", "]") if elem_bracket else ("(", ")")
     element = "%s%s%s%s" % (arr, o, ", ".join(_emit(x) for x in subs), c)
-    head = ".".join(hops + [element, name])
+    head = ("." if scoped else "") + ".".join(hops + [element, name])
     return ArrayRef(head, dims, bracket=bracket), k
 
 
@@ -7282,7 +7295,7 @@ class _LinkObject:
 _LINK_MARK = object()
 
 
-def _link_packet_expr(buf, i, end, syms):
+def _link_packet_expr(buf, i, end, syms, binops=False):
     """r312-linkpacket: read `fc <expr>` to the statement end as link packets.
 
     Oracle round312_cells wp01-wp18, wo01-wo15 (round 309 w13, w14, w20, w28,
@@ -7381,6 +7394,21 @@ def _link_packet_expr(buf, i, end, syms):
                 raise Unsupported("link packet closer arity")
             stack.append(Call(("bare_builtin", op), args))
             i += 1
+        elif binops and op in (S.ADD, S.SUB, S.MUL, S.DIV):
+            # r316-linkbinop: an arithmetic operator between two finished
+            # values. Oracle round316_cells m05 `qv = LEFT(qr.qa(qb).qc(qd).qp,
+            # LEN(qr.qa(qb).qc(qd).qp) - LEN(ALLTRIM(STR(qn))))` wires the
+            # subtraction `08` between the two LEN closes (m10 `+` 06, m11
+            # `*` 04, m12 `/` 0c); the reader knew no operator and both
+            # decode passes refused the statement as `unterminated 43
+            # group`. Read only where both passes refused. A comparison
+            # rides IIF's jumps (m13), which this reader does not read.
+            if len(stack) < 2 or any(v is _LINK_MARK or isinstance(v, _LinkObject)
+                                     for v in stack[-2:]):
+                raise Unsupported("link packet operator operands")
+            r = stack.pop()
+            stack.append(Bin(_BINOP[op], stack.pop(), r))
+            i += 1
         else:
             raise Unsupported("link packet token 0x%02x" % op)
     if len(stack) != 1 or stack[0] is _LINK_MARK \
@@ -7389,7 +7417,7 @@ def _link_packet_expr(buf, i, end, syms):
     return stack[0]
 
 
-def _dec_link_packets(buf, syms):
+def _dec_link_packets(buf, syms, binops=False):
     """r312-linkpacket: `v = <chain expression>` read by its link packets.
 
     Returns the assignment, or None to keep what the decode passes made of it."""
@@ -7402,7 +7430,37 @@ def _dec_link_packets(buf, syms):
         _EXPR_STR_AT.clear()
     try:
         lv = Sym(_sym(syms, S.u16(buf, 2)))
-        return Assign(lv, _link_packet_expr(buf, 6, end, syms))
+        return Assign(lv, _link_packet_expr(buf, 6, end, syms, binops=binops))
+    except Unsupported:
+        return None
+
+
+def _dec_link_packets_target(buf, syms):
+    """r316-lvpackets: an assignment to an array element read by its link
+    packets, for a statement whose decoded value cannot be written.
+
+    Oracle round316_cells m03 `qo.qp.qa[1, 1] = MAX(qr.qa(m.qx).qc(qo.qq).qp,
+    0)` and m06 (paren subscripts) wire m01's value `qv = MAX(…)` behind the
+    element target `54 f4 <qo> f4 <qp> f6 <qa> fc … fd 16`. The decode reads
+    the value as m01's stock pass does, an element still waiting for its
+    method, which r312-linkpacket replaces for the `54 f7` lead alone; behind
+    an element target the emitter refused it. The target is the one the
+    assignment lead reads; the value is read by the link packets.
+
+    Returns the assignment, or None."""
+    end = len(buf)
+    if end < 8 or buf[0] != S.ASSIGN or buf[1] == S.SYM \
+            or S.ARRAY_ELEM_CALL not in buf:
+        return None
+    _SYM_SEEN.clear()
+    if _EXPR_STR_AT is not None:
+        _EXPR_STR_AT.clear()
+    try:
+        lv, k = _dec_lvalue(buf, 1, end, syms)
+        if not isinstance(lv, ArrayRef) or k + 1 >= end or buf[k] != 0x10 \
+                or buf[k + 1] != S.FC:
+            return None
+        return Assign(lv, _link_packet_expr(buf, k + 2, end, syms))
     except Unsupported:
         return None
 
@@ -7428,6 +7486,14 @@ def _link_packets_or(buf, syms, ast):
                 return packets
         except Unsupported:
             return packets
+    elif isinstance(ast.lv, ArrayRef):
+        try:
+            _emit_line(ast)
+        except Unsupported:
+            # r316-lvpackets: only a value the emitter refuses is re-read
+            packets = _dec_link_packets_target(buf, syms)
+            if packets is not None:
+                return packets
     _SYM_SEEN[:] = seen
     if strs is not None:
         _EXPR_STR_AT.clear()
@@ -7464,6 +7530,16 @@ def _dec_with_chain_put(buf, syms):
         if j + 6 > end or buf[j] != S.ARRAY_ELEM_CALL or buf[j + 3] != S.FC:
             return None
         node, k = _dec_object_chain(buf, j, end, syms, recv=[""] + hops)
+        if node.calls and not node.tail and node.calls[-1][1] \
+                and k + 1 < end and buf[k] == 0x16 and buf[k + 1] == 0x10:
+            # r316-withput16: r288-elemdeclclose's bracket read on the WITH
+            # twin. Oracle round316_cells t04 `.qa[.qn, 4].qc[1] = qv`
+            # inside WITH is `54 e2 e5 <qa> fc … fd 16 f6 <qc> fc … fd 16
+            # 10 fc <qv>`, t09's explicit-receiver twin the same run behind
+            # `54 f4 <qo>`: the declarator link's own closer 16 stands
+            # before the assignment marker, as its paren 03 does (t01).
+            node.call_brackets[-1] = True
+            k += 1
         if len(node.calls) < 2 or not (node.tail or node.calls[-1][1]):
             return None
         if k + 1 >= end or buf[k] != 0x10 or buf[k + 1] != S.FC:
@@ -7833,6 +7909,38 @@ def _fold_implicit_element(stack) -> bool:
     stack[-1].subs[0:0] = stack[:-1]
     del stack[:-1]
     return True
+
+
+def _with_link_lead_operands(node, stack):
+    """r316-withsubs: whether the group's pending operands are the leading
+    arguments of the WITH-rooted args-before link that just closed it.
+
+    Oracle round316_cells a02 `.qa(.qn, 4).qp` inside WITH wires `43 e2 f7
+    <qn> f8 01 04 e2 e5 <qa> f7 <qp>`: the group loop pushes the leading
+    `e2 f7` operand itself, the segment reader reads `f8 01 04` and pivots
+    on `e2 e5` with only that segment's operand as the link's argument list,
+    and the `.qn` left on the group stack is the link's FIRST argument — the
+    args-before convention puts every operand of the group ahead of the link
+    (round 28 W3). Only WITH references pushed by the group loop qualify;
+    any other pending operand keeps the named refusal."""
+    if not stack or not all(isinstance(v, (WithRef, WithMemberPath))
+                            and not getattr(v, "receiver", False)
+                            for v in stack):
+        return False
+    if isinstance(node, MidCall):
+        return bool(node.recv) and node.recv[0] == ""
+    if isinstance(node, ObjectChain):
+        return bool(node.recv) and node.recv[0] == "" and bool(node.calls)
+    return False
+
+
+def _with_link_prepend(node, stack):
+    """Prepend the group's pending operands to the link's argument list."""
+    if isinstance(node, MidCall):
+        node.args = list(stack) + list(node.args)
+    else:
+        name, args = node.calls[0]
+        node.calls = [(name, list(stack) + list(args))] + list(node.calls[1:])
 
 
 def _dec_group(buf, i, end, syms, opens_first_packet=False):
@@ -8217,6 +8325,12 @@ def _dec_group_run(buf, i, end, syms, stack, opens_first_packet=False):
             # group that still holds earlier operands, or an argument marker
             # (ea19/eb) awaiting its operand when the close lands, is
             # unmeasured — reject, never drop group state silently.
+            if pending_marker is None \
+                    and _with_link_lead_operands(gd.node, stack):
+                # r316-withsubs: the WITH references the group loop pushed
+                # ahead of the segment are the link's leading arguments.
+                _with_link_prepend(gd.node, stack)
+                stack.clear()
             if stack or pending_marker is not None:
                 raise Unsupported(
                     "mid-chain close with pending group state")
@@ -8690,6 +8804,15 @@ def _dec_lvalue(buf, i, end, syms):
                             and buf[k2 + 1] == 0x10:
                         chained.call_brackets[-1] = True
                         return chained, k2 + 1
+                    if k2 < end and buf[k2] == 0x16 \
+                            and (k2 + 1 == end or buf[k2 + 1] == S.ARGJOIN):
+                        # r316-storelink: the same closer behind a STORE
+                        # target, where the 07 joiner or the statement end
+                        # stands in the assignment marker's place (oracle
+                        # round316_cells s05/s06 `STORE 0 TO
+                        # qo.qa[qo.qn, 4].qc[3], …` against t09's put).
+                        chained.call_brackets[-1] = True
+                        return chained, k2 + 1
                     return chained, k2
             raise Unsupported("indexed-member property component missing")
         prop = _sym(syms, S.u16(buf, j + 1))
@@ -8759,7 +8882,7 @@ def _dec_lvalue(buf, i, end, syms):
     raise Unsupported(f"lvalue opcode 0x{op:02x}")
 
 
-def _dec_indexed_target(lv, buf, t, end, syms):
+def _dec_indexed_target(lv, buf, t, end, syms, element_link=False):
     """The subscript group an element under a root leaves for its caller:
 
         fc <sub> fd [07 fc <sub> fd]* <03|16> [f4 <hop>]* [f7 <prop>]
@@ -8810,6 +8933,21 @@ def _dec_indexed_target(lv, buf, t, end, syms):
         raise Unsupported("STORE target receiver unresolved")
     scoped = isinstance(lv, WithMemberPath)
     chain = scoped and getattr(lv, "chain_call", False)
+    if element_link and scoped and not chain and prop is None and not hops \
+            and t + 4 <= end and buf[t] == S.NAME and buf[t + 3] == S.FC:
+        # r316-storelink: the element's own array element as a STORE
+        # target, `f6 <name> <subs> <closer>` behind the element's closer.
+        # Oracle round316_cells s03/s07 `STORE 0 TO .qa(.qn, 4).qc(3), …`
+        # inside WITH wire `28 e2 e5 <qa> fc … fd 03 f6 <qc> fc … fd 03 07`,
+        # s01/s05's explicit-receiver run with `e2` for `f4 <qo>`, which the
+        # chain reader reads into the same node. Only a joiner or the
+        # statement end may follow; any other tail keeps the refusal.
+        subs2, bracket2, t2 = _dec_dim_dims(buf, t + 3, end, syms)
+        if t2 == end or buf[t2] == S.ARGJOIN:
+            return ObjectChain([""] + list(names[:-1]),
+                               [(names[-1], subs),
+                                (_sym(syms, S.u16(buf, t + 1)), subs2)], [],
+                               call_brackets=[bracket, bracket2]), t2
     if prop is not None or hops:
         if scoped and not (hops or chain):
             return MidCall([""], names[-1], subs, prop, bracket=bracket), t
@@ -13798,7 +13936,7 @@ def dec_statement(buf, syms):
             # r312-linkpacket: a call chain both passes refused, read by its
             # link packets; r312-withput: a WITH-scoped chain target read as
             # its object twin; any other refusal stands
-            ast = _dec_link_packets(buf, syms)
+            ast = _dec_link_packets(buf, syms, binops=True)
             if ast is None:
                 ast = _dec_with_chain_put(buf, syms)
             if ast is None:
@@ -14224,7 +14362,8 @@ def _dec_statement(buf, syms):
                 # the group is read here too. Without it the fc opening the
                 # subscripts landed where the 07 joiner is demanded, which is
                 # what refused 23 statements as `STORE target joiner`.
-                tv, t = _dec_indexed_target(tv, buf, t, end, syms)
+                tv, t = _dec_indexed_target(tv, buf, t, end, syms,
+                                            element_link=True)
             targets.append(tv)
             if t == end:
                 break

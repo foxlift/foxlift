@@ -3,6 +3,19 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 0.9.6 — 2026-12-04
+
+Member chains that run through an array element holding an object. Each rule was measured with
+authored programs compiled by VFP9 (100 cells, 99 round-trip equal; the hundredth keeps its
+refusal) and checked against 0.9.5 on both corpora's development and validation splits, where
+no module's text changes. The sealed splits were not reopened.
+
+- A chain such as `.aRows(.nRow, 4).aCells(1)` inside WITH now lifts as an expression argument,
+  a FOR bound, an IF condition, a call statement, a STORE target and a DIMENSION declarator.
+  0.9.5 refused the whole method around it.
+- An element-target assignment whose value carries arithmetic between finished link values is
+  read by its link packets instead of being refused.
+
 ## 0.9.5 — 2026-11-22
 
 Symbol numbering, clause order, class placement and section framing. Each rule was measured
