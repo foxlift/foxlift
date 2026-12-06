@@ -9,7 +9,7 @@ import re as _re
 from dataclasses import dataclass, field, replace as _dc_replace
 from datetime import date as _date
 
-from foxlift import fold_preimages, productions, schemas as S
+from foxlift import codepage as _codepage, fold_preimages, productions, schemas as S
 from foxlift.container import (
     PROLOGUE_BASE, PROLOGUE_U16, PROLOGUE_U32, class_identities,
     class_init_offsets, procedure_directory, procedure_names, _method_names,
@@ -23,14 +23,12 @@ S.FD = 0xFD
 # the same codec as symbol-table names (I6). Default latin-1 is the standalone
 # .fxp / statement_source path. lift_section installs sec.codec around the walk.
 _PAYLOAD_CODEC = "latin1"
+_PAYLOAD_PRESERVE_RAW = False
 
 
 def _payload_text(raw):
-    codec = _PAYLOAD_CODEC or "latin1"
-    try:
-        return raw.decode(codec)
-    except (UnicodeDecodeError, LookupError):
-        return raw.decode("latin1")
+    return _codepage.decode_source_bytes(
+        raw, _PAYLOAD_CODEC, preserve_raw=_PAYLOAD_PRESERVE_RAW)
 
 
 class Unsupported(Exception):
@@ -2243,8 +2241,9 @@ class BrowseWindow:
 
 @dataclass
 class Return:
-    expr: object         # None for bare RETURN
-    by_ref: bool = False # 'RETURN @<expr>' — the 04 marker (r50-sysapp)
+    expr: object                # None for bare RETURN
+    by_ref: bool = False        # 'RETURN @<expr>' — the 04 marker (r50-sysapp)
+    to_target: str | None = None  # 'RETURN TO <MASTER|proc> <expr>' (r326-returntoexpr)
 
 
 @dataclass
@@ -15370,6 +15369,15 @@ def _dec_statement(buf, syms):
             raise Unsupported("RETURN expr shape")
         if k < end and buf[k] == S.FD:
             k += 1
+        if not by_ref and k < end and buf[k] == S.TO_MARK:
+            # r326-returntoexpr: `RETURN TO <MASTER|proc> <expr>` wires the
+            # expression group ahead of `28 bc` / `28 f7 <sym>` (oracle
+            # round326_cells r01-r12).
+            if end == k + 2 and buf[k + 1] == S.RETURN_TO_MASTER_WORD:
+                return Return(es[0], to_target="MASTER")
+            if end == k + 4 and buf[k + 1] == S.SYM:
+                return Return(es[0], to_target=_sym(syms, S.u16(buf, k + 2)))
+            raise Unsupported("RETURN TO target unmeasured")
         if k != end:
             raise Unsupported("RETURN expr shape")
         return Return(es[0], by_ref=by_ref)
@@ -19747,7 +19755,10 @@ def _dec_statement(buf, syms):
                     return SetStmt("SET %s TO%s" % (name, additive))
                 if name == "PATH" and not additive:
                     lead = _leading_ascii_ident(es.text)
-                    if lead and _set_path_needs_quote(lead, syms):
+                    # r326-setpathleadsp: bare `SET PATH TO  a` strips leading
+                    # whitespace, so leading space/tab requires `'...', ''`.
+                    if es.text[0] in (" ", "\t") or (
+                            lead and _set_path_needs_quote(lead, syms)):
                         if "'" not in es.text:
                             return SetStmt("SET PATH TO '%s', ''" % es.text)
                         if "]" not in es.text:
@@ -22892,10 +22903,12 @@ def lift_section(sec, syms_override=None, keep_marks=False):
     # (round-40 lane E, _menu_bar_shifted_section). Module state for the same
     # reason dec_statement uses it: the reader sits deep under the walk and
     # statement decoding is single-threaded and never nested.
-    global _MENU_SHIFTED_BLOCK, _PAYLOAD_CODEC, _SYM_TABLE_HI, _SYM_SPELLED
+    global _MENU_SHIFTED_BLOCK, _PAYLOAD_CODEC, _PAYLOAD_PRESERVE_RAW
+    global _SYM_TABLE_HI, _SYM_SPELLED
     global _SQL_DISTINCT_N, _SQL_DISTINCT_NAMES, _SQL_COUNT_ABBR, _SYM_CLAIMED
     outer = _MENU_SHIFTED_BLOCK
     prev_codec = _PAYLOAD_CODEC
+    prev_preserve = _PAYLOAD_PRESERVE_RAW
     prev_hi = _SYM_TABLE_HI
     prev_spelled = _SYM_SPELLED
     prev_claimed = _SYM_CLAIMED
@@ -22904,6 +22917,7 @@ def lift_section(sec, syms_override=None, keep_marks=False):
     prev_count = _SQL_COUNT_ABBR
     _MENU_SHIFTED_BLOCK = _menu_bar_shifted_section(sec.statements)
     _PAYLOAD_CODEC = getattr(sec, "codec", None) or "latin1"
+    _PAYLOAD_PRESERVE_RAW = bool(getattr(sec, "preserve_raw", False))
     # r49-clauseorder: the walk runs in source order, so "used by an earlier
     # statement" is knowable here and nowhere else. Outside this window the
     # high-water is None and every canonicalised clause order stays canonical.
@@ -22942,6 +22956,7 @@ def lift_section(sec, syms_override=None, keep_marks=False):
         _SQL_DISTINCT_PLAN = prev_plan
         _MENU_SHIFTED_BLOCK = outer
         _PAYLOAD_CODEC = prev_codec
+        _PAYLOAD_PRESERVE_RAW = prev_preserve
         _SYM_TABLE_HI = prev_hi
         _SYM_SPELLED = prev_spelled
         _SYM_CLAIMED = prev_claimed
@@ -22975,12 +22990,65 @@ def _sql_distinct_prepass(sec, eff, code_base):
     return _sql_distinct_plan(tap.idx, words, eff, spelled_at)
 
 
-def _class_header_line(ident):
+def _leading_of_token(text: str) -> str:
+    """Leading identifier/non-ASCII token of an `OF <lib>` path, or ''."""
+    s = text.lstrip(" \t")
+    if not s:
+        return ""
+    c0 = s[0]
+    if not ((c0.isascii() and (c0.isalpha() or c0 == "_")) or ord(c0) >= 0x80):
+        return ""
+    j = 1
+    while j < len(s):
+        cj = s[j]
+        if (cj.isascii() and (cj.isalnum() or cj == "_")) or ord(cj) >= 0x80:
+            j += 1
+        else:
+            break
+    return s[:j]
+
+
+def _format_class_of_lib(of_lib: str, sec0_syms=None, is_first: bool = False) -> str:
+    """Format the library operand of `DEFINE CLASS ... AS <base> OF <lib>`.
+
+    r326-classofquote / r327-classofbounds (oracle round326_cells c01-c19,
+    round327_cells l01-l09):
+    - Quote whenever `of_lib` contains whitespace, parentheses, commas, quotes, or
+      brackets (unquoted forms are VFP9 compile errors).
+    - On the first class, bare `OF <lib>` interns its leading identifier/non-ASCII
+      token into section 0's symbol table (`OF lib.vcx` -> `LIB`, `OF c:\\d\\l.vcx`
+      -> `C`, `OF \\xd6\\xd0.vcx` -> `\\xd6\\xd0`), whereas quoted `OF "<lib>"`
+      interns nothing. Quote when that leading token is absent from `sec0_syms`.
+    - Refuse unquotable paths (containing `"`, `'`, and `[` or `]`) instead of
+      emitting raw invalid syntax.
+    """
+    needs_quote = any(ch in of_lib for ch in " \t(),\"'[]")
+    if not needs_quote and is_first and sec0_syms is not None:
+        lead = _leading_of_token(of_lib)
+        if lead:
+            lk = lead.casefold()
+            if not any(isinstance(s, str) and (
+                    s.casefold() == lk or s.casefold().startswith(lk))
+                    for s in sec0_syms):
+                needs_quote = True
+    if not needs_quote:
+        return of_lib
+    if '"' not in of_lib:
+        return '"%s"' % of_lib
+    if "'" not in of_lib:
+        return "'%s'" % of_lib
+    if "[" not in of_lib and "]" not in of_lib:
+        return "[%s]" % of_lib
+    raise Unsupported("DEFINE CLASS OF library path unquotable")
+
+
+def _class_header_line(ident, *, sec0_syms=None, is_first: bool = False):
     line = "DEFINE CLASS %s AS %s" % (ident.name, ident.as_base)
     if getattr(ident, "of_lib", ""):
-        # r323-classof: `<base>:<lib>` in the class directory comes from
-        # `DEFINE CLASS <name> AS <base> OF <lib>` (oracle round323_cells c01-c06).
-        line += " OF %s" % ident.of_lib
+        # r323-classof / r326-classofquote: `<base>:<lib>` in the class
+        # directory comes from `DEFINE CLASS <name> AS <base> OF <lib>`.
+        line += " OF %s" % _format_class_of_lib(
+            ident.of_lib, sec0_syms=sec0_syms, is_first=is_first)
     if ident.olepublic:
         line += " OLEPUBLIC"
     return line
@@ -23600,7 +23668,10 @@ def lift_program(mod):
     PROCEDURE bodies (r44-stmtcount).
     """
     span_end = mod.extent if mod.extent else len(mod.data)
-    ids = class_identities(mod.data, mod.offset, span_end)
+    c_codec = mod.sections[0].codec if mod.sections else None
+    c_preserve = bool(getattr(mod.sections[0], "preserve_raw", False)) if mod.sections else False
+    ids = class_identities(mod.data, mod.offset, span_end,
+                           codec=c_codec, preserve_raw=c_preserve)
     if not ids:
         procs = procedure_names(mod.data, mod.offset, span_end)
         secs = list(mod.sections)
@@ -23764,9 +23835,10 @@ def lift_program(mod):
     index_leads = (bytes([S.CLASS_INIT_METHOD]),
                    bytes([S.CLASS_INIT_PROTECTED]),
                    bytes([S.CLASS_INIT_HIDDEN]))
+    sec0_syms = secs[0].symbols if secs else None
     for ci, ident in enumerate(ids):
         span_start = len(out)
-        out.append(_class_header_line(ident))
+        out.append(_class_header_line(ident, sec0_syms=sec0_syms, is_first=(ci == 0)))
         methods = list(ident.methods)
         vis = list(ident.method_vis)
         init = inits[ci] if ci < len(inits) else None
@@ -23919,12 +23991,12 @@ def _index_placement(mod, secs, inits):
              bytes([S.CLASS_INIT_PROTECTED]),
              bytes([S.CLASS_INIT_HIDDEN]))
     if not entries:
-        # r323-nodebugplace: NODEBUG class modules omit the method-name
-        # directory, but class-init registration records still store exact
-        # 1-based ordinals into secs[1..first-1] (oracle round323_cells
-        # n02_between_classes_nodebug). Place free procedures between classes in
-        # source order whenever the indices strictly increase within a
-        # standalone module's procedure region.
+        # r323-nodebugplace / r326-nodebugplace: NODEBUG class modules omit the
+        # method-name directory, but class-init registration records still store
+        # exact 1-based ordinals into secs[1..first-1] (oracle round323_cells
+        # n02_between_classes_nodebug, round326_cells n01-n05). Place unowned
+        # free procedures before, between, and after classes in source order
+        # whenever the indices strictly increase within the procedure region.
         per, owner, flat = [], {}, []
         for ci, sec in enumerate(inits):
             ks = []
@@ -23940,10 +24012,8 @@ def _index_placement(mod, secs, inits):
             per.append(ks)
         if not flat or flat != sorted(set(flat)):
             return None
-        hi_idx = max(flat)
-        if first - 1 > hi_idx + 1:
-            return None
-        free = [k for k in range(1, hi_idx) if k not in owner]
+        free = [k for k in range(1, first)
+                if k not in owner and not secs[k].is_empty]
         if not free:
             return None
         walk = [(secs[k], "_p%d" % k, owner.get(k))
@@ -24646,36 +24716,56 @@ def _emit_vfp_string(text, dq):
         return "'" + text + "'"
     if "[" not in text and "]" not in text:
         return "[" + text + "]"
-    if dq and _PAYLOAD_CODEC == "gbk" and all(ord(c) < 256 for c in text):
-        # r319-gbkquote: on ACP-936 (GBK tables), a high byte 0x81..0xFE pairs
-        # with a following `"` (0x22) inside a double-quoted literal, so the
-        # lexer does not close the string there and compiles it to one d9
-        # literal (oracle round319_cells s07_gbk_b4_dq_probe).
-        # Emit `"..."` only when GBK lead-byte stepping leaves zero
-        # standalone `"` and ends on a pair boundary.
-        k = 0
-        n = len(text)
-        ok_gbk_dq = True
-        while k < n:
-            b = ord(text[k])
-            if 0x81 <= b <= 0xFE:
-                if k + 1 >= n:
+    if dq and _PAYLOAD_CODEC == "gbk":
+        # r319-gbkquote / r325-bytepreserve: on ACP-936 (GBK tables), a high
+        # byte 0x81..0xFE pairs with a following `"` (0x22) inside a
+        # double-quoted literal, so the lexer does not close the string there
+        # and compiles it to one d9 literal (oracle round319_cells
+        # s07_gbk_b4_dq_probe). Under preserve_raw=True, recover raw bytes via
+        # gbk+surrogateescape so strings mixing valid GBK characters with a
+        # lead-byte+`"` pair keep DBCS delimiter context.
+        try:
+            raw_b = (text.encode("gbk", "surrogateescape")
+                     if _PAYLOAD_PRESERVE_RAW
+                     else text.encode("latin1"))
+        except UnicodeEncodeError:
+            raw_b = None
+        if raw_b is not None:
+            k = 0
+            n = len(raw_b)
+            ok_gbk_dq = True
+            while k < n:
+                b = raw_b[k]
+                if 0x81 <= b <= 0xFE:
+                    if k + 1 >= n:
+                        ok_gbk_dq = False
+                        break
+                    k += 2
+                elif b == 0x22:
                     ok_gbk_dq = False
                     break
-                k += 2
-            elif b == 0x22:
-                ok_gbk_dq = False
-                break
-            else:
-                k += 1
-        if ok_gbk_dq:
-            return '"' + text + '"'
+                else:
+                    k += 1
+            if ok_gbk_dq:
+                return '"' + text + '"'
     # No delimiter spells this payload — a quote, an apostrophe and a bracket
     # all occur in it. VFP cannot write it as one literal at all, so the CHR()
-    # chain is the only source that compiles.
-    return " + ".join(
-        ("CHR(%d)" % ord(c)) if ord(c) < 256 else _emit_vfp_string(c, dq)
-        for c in text) or "''"
+    # chain is the only source that compiles. Under preserve_raw=True with a
+    # non-latin-1 codec, decoded characters in U+0080..U+00FF (e.g. GBK 2-byte
+    # U+00A7 '§') stay quoted strings so their multi-byte codec encoding is
+    # preserved, while surrogateescape bytes emit CHR(raw_byte).
+    non_latin = (_PAYLOAD_PRESERVE_RAW
+                 and (_PAYLOAD_CODEC or "latin1").lower().replace("-", "") != "latin1")
+    pieces = []
+    for c in text:
+        o = ord(c)
+        if o < 128 or (o < 256 and not non_latin):
+            pieces.append("CHR(%d)" % o)
+        elif 0xDC80 <= o <= 0xDCFF:
+            pieces.append("CHR(%d)" % (o - 0xDC00))
+        else:
+            pieces.append(_emit_vfp_string(c, dq))
+    return " + ".join(pieces) or "''"
 
 
 def _emit_run(node):
@@ -25616,6 +25706,8 @@ def _emit_line(ast):
     if isinstance(ast, Return):
         if ast.expr is None:
             return "RETURN"
+        if getattr(ast, "to_target", None):
+            return "RETURN TO %s %s" % (ast.to_target, _emit(ast.expr))
         return "RETURN %s%s" % ("@" if ast.by_ref else "", _emit(ast.expr))
     if isinstance(ast, Dim):
         return "DIMENSION " + _dim_declarator(ast.name, ast.dims, ast.bracket,

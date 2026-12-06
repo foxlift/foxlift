@@ -162,7 +162,11 @@ def _lift_module(m, mod_dir, meta, codec: str | None = None) -> tuple[bool, list
                 if stmt.text is not None:
                     dsi["kind"] = "verbatim"
                     dsi["text_len"] = len(stmt.text)
-                    src_lines.append(stmt.text)
+                    if stmt.raw_text is not None:
+                        src_lines.append(codepage.decode_source_bytes(
+                            stmt.raw_text, codec, preserve_raw=bool(codec)))
+                    else:
+                        src_lines.append(stmt.text)
                 else:
                     dsi["kind"] = "compiled"
                     dsi["stream_len"] = len(stmt.stream)
@@ -187,8 +191,10 @@ def _lift_module(m, mod_dir, meta, codec: str | None = None) -> tuple[bool, list
     meta["sections"] = sections_meta
 
     if m.symbols:
-        meta["symbols"] = m.symbols
-        (mod_dir / "symbols.txt").write_text(chr(10).join(m.symbols))
+        disp_syms = [codepage.display_surrogate_text(s) for s in m.symbols]
+        meta["symbols"] = disp_syms
+        (mod_dir / "symbols.txt").write_text(
+            chr(10).join(disp_syms), encoding="utf-8")
 
     # VFP-facing artifact: written through the ONE explicit byte-producing path so
     # stored GBK bytes reach disk unchanged regardless of any input code-page mark
@@ -202,7 +208,8 @@ def _lift_module(m, mod_dir, meta, codec: str | None = None) -> tuple[bool, list
         why = "source not encodable in one codepage (%s)" % e.reason
         reasons.append(why)
         meta["source_refused"] = why
-    (mod_dir / "meta.json").write_text(json.dumps(meta, indent=2))
+    (mod_dir / "meta.json").write_text(
+        json.dumps(meta, indent=2), encoding="utf-8")
     if raw is not None:
         (mod_dir / "source.prg").write_bytes(raw)
     return ok, reasons
@@ -245,7 +252,7 @@ def _decompile_table(path: Path, outdir: Path) -> _Tally:
             continue
         mod_dir = outdir / _record_dirname(ri, name)
         try:
-            m = container.parse(code, codec=codec)
+            m = container.parse(code, codec=codec, preserve_raw=bool(codec))
         except ValueError as e:
             # A record whose OBJCODE does not parse is REPORTED, never dropped.
             mod_dir.mkdir(parents=True, exist_ok=True)

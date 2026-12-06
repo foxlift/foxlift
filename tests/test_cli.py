@@ -248,3 +248,27 @@ class TestDecompileTable:
         assert d["reason"] == "no record's OBJCODE parsed"
         meta = json.loads((outdir / "record_0000_broken" / "meta.json").read_text())
         assert "parse_error" in meta
+
+    def test_scx_gbk_preserves_multibyte_and_raw_bytes(self, tmp_path):
+        """A GBK form preserves both valid 2-byte GBK (A1 EC) and raw undecodable A7 bytes."""
+        from foxlift import resync
+
+        # GBK A1 EC (U+00A7) and raw undecodable A7 must stay distinct bytes on disk.
+        statements = []
+        for payload in (b"\xa1\xec", b"\xa7x"):
+            body = b"\x54\xf7\x00\x00\x10\xfc\xd9\x02\x00" + payload + b"\xfd\xfe"
+            statements.append((len(body) + 2).to_bytes(2, "little") + body)
+        code = resync.build_module(groups=[statements], symbols=[["X"]])
+        scx = _write_table(tmp_path, [("form", b"", code)])
+        raw = bytearray(scx.read_bytes())
+        raw[29] = 0x7a  # GBK (CP936) DBF code-page mark
+        scx.write_bytes(raw)
+
+        outdir = tmp_path / "dec"
+        r = _run("decompile", str(scx), "-o", str(outdir), "--json")
+        assert r.returncode == 0, r.stdout[:300] + r.stderr[:300]
+        d = json.loads(r.stdout)
+        assert d["modules"] == 1 and d["verified"] is True
+        src_bytes = (outdir / "record_0000_form" / "source.prg").read_bytes()
+        assert src_bytes == b'X = "\xa1\xec"\nX = "\xa7x"\n', src_bytes
+        assert (outdir / "record_0000_form" / "symbols.txt").read_text(encoding="utf-8") == "X"

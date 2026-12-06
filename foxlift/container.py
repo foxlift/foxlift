@@ -4,6 +4,8 @@
 import struct
 from dataclasses import dataclass, field
 
+from foxlift import codepage as _codepage
+
 # Magic variants measured in the public corpus (docs/FORMAT.md §1):
 #
 #   fe f2 ff 20   dominant module, VFP8 and VFP9 alike            (24,518 OBJCODE records)
@@ -124,6 +126,7 @@ class Section:
     symbols: list[str] = field(default_factory=list)   # table following this section, if parsed
     symbols_parsed: bool = False
     codec: str | None = None   # table code-page for symbol names AND string payloads (I6/I11)
+    preserve_raw: bool = False # r325-bytepreserve: decode undecodable bytes via surrogateescape
 
     @property
     def end(self) -> int:
@@ -176,22 +179,27 @@ class ClassIdentity:
     of_lib: str = ""
 
 
-def _base_and_lib(raw: bytes) -> tuple[str, str] | None:
-    """Parse `<base>` or `<base>:<lib>` from a class-directory record (r323-classof).
+def _base_and_lib(raw: bytes, *, codec: str | None = None,
+                  preserve_raw: bool = False) -> tuple[str, str] | None:
+    """Parse `<base>` or `<base>:<lib>` from a class-directory record (r323/r326/r327).
 
-    VFP9 stores `DEFINE CLASS c AS b OF lib.prg` as `b:lib.prg` in the post-section
-    class directory (oracle round323_cells c01-c06). Returns `(base, of_lib)` or None.
+    VFP9 SP2 stores `DEFINE CLASS c AS b OF <lib>` as `b:<lib>` in the
+    post-section class directory up to `blen == 254` bytes (oracle
+    round326_cells c01-c19, round327_cells l01-l09). Returns `(base, of_lib)` or None.
     """
+    if len(raw) > 254:
+        return None
     if b":" not in raw:
         base = _ident_bytes(raw)
         return (base, "") if base is not None else None
     base_b, lib_b = raw.split(b":", 1)
     base = _ident_bytes(base_b)
-    if base is None or not (1 <= len(lib_b) <= 128):
+    if base is None or not (1 <= len(lib_b) <= 252):
         return None
-    if any(b < 0x21 or b > 0x7E or b in (0x22, 0x27) for b in lib_b):
+    if any(b < 0x20 or b == 0x7F for b in lib_b):
         return None
-    return base, lib_b.decode("ascii")
+    return base, _codepage.decode_source_bytes(
+        lib_b, codec, preserve_raw=preserve_raw)
 
 
 def _u16le(buf: bytes, i: int) -> int:
@@ -273,7 +281,8 @@ def _class_init_window(secs: list, nclass: int, footer: bool) -> list:
     return tail[-nclass:] if len(tail) >= nclass else []
 
 
-def _class_records(buf: bytes, off: int, end: int):
+def _class_records(buf: bytes, off: int, end: int, *,
+                   codec: str | None = None, preserve_raw: bool = False):
     """(module, class records, class-init sections) or (None, [], [])."""
     try:
         mod = parse(buf, off)
@@ -294,9 +303,11 @@ def _class_records(buf: bytes, off: int, end: int):
                 break
             j = pos + 2 + nlen
             blen = _u16le(buf, j)
-            if not (1 <= blen <= 192) or j + 2 + blen + 6 > end:
+            # r327-classofbounds: VFP9 SP2 caps `<base>:<lib>` at 254 bytes.
+            if not (1 <= blen <= 254) or j + 2 + blen + 6 > end:
                 break
-            parsed_base = _base_and_lib(buf[j + 2:j + 2 + blen])
+            parsed_base = _base_and_lib(
+                buf[j + 2:j + 2 + blen], codec=codec, preserve_raw=preserve_raw)
             if parsed_base is None:
                 break
             base, of_lib = parsed_base
@@ -336,11 +347,14 @@ def class_init_offsets(buf: bytes, off: int = 0,
 
 
 def class_identities(buf: bytes, off: int = 0,
-                     end: int | None = None) -> list[ClassIdentity]:
+                     end: int | None = None, *,
+                     codec: str | None = None,
+                     preserve_raw: bool = False) -> list[ClassIdentity]:
     """Read DEFINE CLASS identities from the post-section directory. No VM."""
     if end is None:
         end = len(buf)
-    mod, recs, inits = _class_records(buf, off, end)
+    mod, recs, inits = _class_records(
+        buf, off, end, codec=codec, preserve_raw=preserve_raw)
     if not recs:
         return []
     # Method names sit in one directory immediately before the first
@@ -850,7 +864,8 @@ def sections(buf: bytes, off: int = 0, end: int | None = None,
 
 
 def parse_symbol_table(buf: bytes, pos: int, end: int,
-                       codec: str | None = None) -> tuple[list[str], bool]:
+                       codec: str | None = None, *,
+                       preserve_raw: bool = False) -> tuple[list[str], bool]:
     """Try to read the symbol table documented in FORMAT.md §7 at pos:
 
         55 <u16 count> then count entries of <u16 len> <name bytes>
@@ -878,17 +893,16 @@ def parse_symbol_table(buf: bytes, pos: int, end: int,
         if not (1 <= nlen <= 4096) or cur + 2 + nlen > end:
             return [], False
         raw = buf[cur + 2:cur + 2 + nlen]
-        try:
-            names.append(raw.decode(codec or "latin1"))
-        except (UnicodeDecodeError, LookupError):
-            names.append(raw.decode("latin1"))
+        names.append(_codepage.decode_source_bytes(
+            raw, codec, preserve_raw=preserve_raw))
         cur += 2 + nlen
     return names, True
 
 
 def parse(buf: bytes, off: int = 0,
           reject_trace: list | None = None,
-          codec: str | None = None) -> Module:
+          codec: str | None = None, *,
+          preserve_raw: bool = False) -> Module:
     """Parse one module beginning at off. Raises ValueError if no accepted magic is there.
 
     The search span stops at the next accepted magic occurrence, so an embedded module's
@@ -912,10 +926,12 @@ def parse(buf: bytes, off: int = 0,
     # a section followed directly by another section simply has none.
     for sec in secs:
         tail = sec.end + 2
-        names, ok = parse_symbol_table(buf, tail, nxt, codec=codec)
+        names, ok = parse_symbol_table(buf, tail, nxt, codec=codec,
+                                       preserve_raw=preserve_raw)
         if ok:
             sec.symbols, sec.symbols_parsed = names, True
             mod.symbols.extend(names)
             mod.symbols_parsed = True
         sec.codec = codec
+        sec.preserve_raw = preserve_raw
     return mod

@@ -3,6 +3,13 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 0.9.8 — 2026-12-06
+
+- Preserve exact source bytes across mixed code-page and raw high-byte literals in form/class methods and CLI output, keeping multi-byte DBCS characters distinct from undecodable single bytes and preserving DBCS quote context.
+- Lift `RETURN TO <MASTER|procedure> <expr>` statements.
+- Quote `DEFINE CLASS ... OF <library>` paths containing spaces, punctuation, or non-ASCII bytes, support paths up to VFP9's 254-byte limit, and refuse unquotable library paths cleanly.
+- Place trailing free procedures in `NODEBUG` class modules, preserve leading whitespace in ungrouped `SET PATH TO` statements, and write CLI `symbols.txt` and `meta.json` explicitly as UTF-8.
+
 ## 0.9.7 — 2026-12-06
 
 - Recover SQL subqueries inside conditional expressions, UNION ordering, HAVING clauses, UPDATE aliases and chained ALTER TABLE operations.

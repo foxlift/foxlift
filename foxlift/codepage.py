@@ -39,21 +39,57 @@ def prg_bytes(lines) -> bytes:
     return b"\n".join(l.encode(CARRIER) for l in lines) + (b"\n" if lines else b"")
 
 
+def decode_source_bytes(raw: bytes, codec: str | None, *,
+                        preserve_raw: bool = False) -> str:
+    """Decode VFP symbol/payload/verbatim bytes under ``codec`` (or latin-1).
+
+    When ``preserve_raw`` is True and ``codec`` is a non-latin-1 codec, undecodable
+    raw high bytes are carried via ``surrogateescape`` (U+DC80..U+DCFF) so they
+    never collide with decoded Unicode characters in ``codec`` and re-encode back
+    to their exact original bytes via :func:`table_prg_bytes`.
+    When ``preserve_raw`` is False (display default), decode failures fall back to
+    latin-1. Unknown codec names always fall back to latin-1.
+    """
+    eff = codec or "latin1"
+    if preserve_raw and eff.lower().replace("-", "") != "latin1":
+        try:
+            return raw.decode(eff, "surrogateescape")
+        except LookupError:
+            return raw.decode("latin1")
+    try:
+        return raw.decode(eff)
+    except (UnicodeDecodeError, LookupError):
+        return raw.decode("latin1")
+
+
+def display_surrogate_text(text: str) -> str:
+    """Render any surrogateescape bytes (U+DC80..U+DCFF) as latin-1 for UTF-8 metadata."""
+    return "".join(
+        chr(ord(c) - 0xDC00) if 0xDC80 <= ord(c) <= 0xDCFF else c
+        for c in text
+    )
+
+
 def table_prg_bytes(lines, codec: str | None) -> bytes:
     """prg_bytes for a module parsed with a table's code page (container.parse codec=).
 
-    That codec decodes symbol names and string payloads, so a CJK identifier or a cp1252
-    quote arrives above U+00FF where CARRIER cannot hold it. Encoding the lines back
-    through the same codec restores the stored bytes. Raises UnicodeEncodeError when
-    neither carries every line: a latin-1-carried payload beside such a character.
+    When ``codec`` is set, encode through ``codec`` with ``surrogateescape`` first so:
+    - valid multi-byte characters in U+0080..U+00FF (e.g. GBK 0xA1 0xEC '§') restore
+      their original multi-byte sequence instead of collapsing to latin-1;
+    - undecodable raw high bytes carried via ``preserve_raw=True`` (U+DC80..U+DCFF)
+      restore their exact raw byte without colliding with Unicode characters in
+      ``codec`` (e.g. raw 0xA7 never silently transcodes to GBK 0xA1 0xEC).
+    Falls back to CARRIER (latin-1) only when ``codec`` is None or cannot encode a
+    plain latin-1-carried line; raises UnicodeEncodeError when neither carries every line.
     """
     lines = list(lines)
-    try:
-        return prg_bytes(lines)
-    except UnicodeEncodeError:
-        if not codec:
-            raise
-    return b"\n".join(l.encode(codec) for l in lines) + (b"\n" if lines else b"")
+    if codec:
+        try:
+            return (b"\n".join(l.encode(codec, "surrogateescape") for l in lines)
+                    + (b"\n" if lines else b""))
+        except UnicodeEncodeError:
+            pass
+    return prg_bytes(lines)
 
 
 def display_text(raw: bytes) -> str:
