@@ -674,6 +674,15 @@ CREATE_BANK = _prod.Bank(
                      operand=_prod.GROUP, word="DEFAULT %(default)s",
                      order=34,
                      refusal="CREATE CURSOR DEFAULT value unresolved"),
+        # r317-unique: UNIQUE is a bare `d3` behind the field, under both
+        # verbs, behind the size closer or the bare type, behind the
+        # nullability slot, AUTOINC and DEFAULT (oracle round317_cells
+        # c01, c04, c08, c10-c15, c18-c20). It sits ahead of NOCPTRANS on
+        # the wire (c09), which this list, NOCPTRANS ahead of DEFAULT, cannot
+        # say, so that pair keeps its refusal. PRIMARY KEY (cb 17), CHECK
+        # (cd) and REFERENCES (c9) stay refused.
+        _prod.Clause(key="unique", scope=CREATE_FIELD, marks=(0xD3,),
+                     word="UNIQUE", order=35),
     ),
 )
 
@@ -802,6 +811,11 @@ EXPORT_TYPE_WORDS = {0xC7: "XLS", 0xBB: "XL5", 0xBD: "FOXPLUS",
 # keyword in front (`56 28 <file> c7`). FOXPLUS and DELIMITED are compiler
 # diagnostics with the keyword left out, so they are not in this bank.
 EXPORT_BARE_TYPE_WORDS = {0xC7: "XLS", 0xBB: "XL5", 0xBF: "DIF"}
+# r317-importbare: IMPORT's type word standing alone after the FROM operand, with no
+# TYPE keyword in front (`57 15 <file> ba`, oracle round317_cells o02/o04-o14).
+IMPORT_BARE_TYPE_WORDS = {0xC7: "XLS", 0xBB: "XL5", 0xBA: "XL8", 0xC5: "WK1",
+                          0xCF: "PDOX", 0xC4: "MOD", 0xC9: "FW2", 0xC8: "RPD",
+                          0xCD: "WK3", 0xC6: "WKS", 0xCA: "WR1", 0xCB: "WRK"}
 DOCK_LEAD = 0xBF         # DOCK WINDOW <w> POSITION <n>
 DOCK_POSITION_KW = 0x64  # the POSITION word; the bare-number and AT
                          # forms are refused by this VFP9

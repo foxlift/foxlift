@@ -6,7 +6,7 @@ import contextlib as _contextlib
 import struct as _struct
 import math as _math
 import re as _re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 from datetime import date as _date
 
 from foxlift import fold_preimages, productions, schemas as S
@@ -725,6 +725,7 @@ class DeleteScopeStmt:
     in_before_all: bool = False  # r272-order: author spelled IN before ALL
     bracket_word: object = None  # r308-bracketword: the condition's lead string is bracketed
     while_bracket: object = None  # r312-bracketwhile: the WHILE condition's lead string is bracketed
+    while_before_for: bool = False  # r320-bracketext: DELETE WHILE w FOR c
 
 
 @dataclass
@@ -1010,6 +1011,7 @@ class ScatterStmt:
     fields_names: list | None = None    # FIELDS <list>, f7 items joined by 07
     fields_like: list | None = None     # FIELDS LIKE <skeletons> (11 18)
     fields_except: list | None = None   # FIELDS EXCEPT <skeletons> (11 bc)
+    fields_first: bool = False          # r322-scatterorder: FIELDS before TO/NAME
 
 
 @dataclass
@@ -1027,6 +1029,7 @@ class GatherStmt:
     fields_names: list | None = None    # FIELDS <list>, f7 items joined by 07
     fields_like: list | None = None     # FIELDS LIKE <skeletons> (11 18)
     fields_except: list | None = None   # FIELDS EXCEPT <skeletons> (11 bc)
+    fields_first: bool = False          # r322-scatterorder: FIELDS before FROM/NAME
 
 
 @dataclass
@@ -1714,6 +1717,8 @@ class ReplaceStmt:
     for_ahead_first: object = None  # r312-forscope: the word numbered first behind a FOR-ahead field list
     for_bracket: bool = False     # r312-bracketfor: the FOR condition's lead string is bracketed
     in_ahead: object = None       # r312-inahead: IN stood ahead of the fields: "lead", "before_all" or "for"
+    while_bracket: object = None  # r320-bracketext: bracketed lead string of REPLACE WHILE
+    cond_lo: object = None        # r320-bracketext: lowest new name in REPLACE FOR condition
 
 
 @dataclass
@@ -1915,6 +1920,7 @@ class Print:
     ee: bool
     args: list
     at: object = None   # r276-printat: the AT column, when the tail is one decimal
+    arg_at: dict = field(default_factory=dict)  # r317-printat: AT behind arg i
 
 
 @dataclass
@@ -2641,6 +2647,8 @@ def _scope_words(ast):
             first = "IN" if plain_in else None
         if first:
             words.append(first)
+        if getattr(ast, "while_bracket", None):
+            words.extend(ast.while_bracket)
     elif isinstance(ast, DeleteFor):
         if getattr(ast, "bracket_word", None) is not None:
             # r308-bracketword: the bracketed lead string's word took FOR's place
@@ -2665,6 +2673,8 @@ def _scope_words(ast):
             words.append("IN")
         elif ast.kind:
             words.append(ast.kind)
+        elif getattr(ast, "while_before_for", False):
+            words.append("WHILE")
         elif ast.cond is not None:
             words.append("FOR")
         elif ast.while_cond is None and ast.alias is not None:
@@ -2752,7 +2762,7 @@ def _delete_bracket_run(syms, text, slot=None):
     for w in m.group(2).upper().split("."):
         if w not in run:
             run.append(w)
-    if "FOR" in run:
+    if run and run[0] == "FOR":
         return None
 
     def free(i):
@@ -2807,6 +2817,51 @@ def _delete_while_bracket(syms, cond):
     while _spelled_earlier(syms, slot) or _claimed_earlier(slot):
         slot += 1
     return _delete_bracket_run(syms, lead.text, slot)
+
+
+def _replace_while_bracket(syms, ast):
+    """r320-bracketext: bracketed lead string of `REPLACE f WITH v WHILE [s] $ x`.
+
+    Oracle round 312 qr07: `REPLACE qa WITH 1 WHILE [qz] $ qb` interns WHILE
+    then QZ behind the fields (QA WHILE QZ QB), whereas quoted `'qz'` interns
+    WHILE alone. Returns the tuple of run names, or None."""
+    if ast.while_cond is None or ast.for_cond is not None or _SYM_TABLE_HI is None:
+        return None
+    if ast.all_scope or ast.nooptimize or ast.additive \
+            or ast.scope_word is not None or ast.in_spec is not None:
+        return None
+    lead = _lead_str(ast.while_cond)
+    if lead is None:
+        return None
+    w = _unclaimed_new_index(syms, "WHILE")
+    if w is None:
+        return None
+    slot = w + 1
+    while _spelled_earlier(syms, slot) or _claimed_earlier(slot):
+        slot += 1
+    m = _re.match(r"\s*((?:m\.)?)([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)",
+                  lead.text, _re.IGNORECASE)
+    if m is None:
+        return None
+    run = []
+    for nm in m.group(2).upper().split("."):
+        if nm not in run:
+            run.append(nm)
+    have = {x.upper() for x in syms if isinstance(x, str)}
+    new = []
+    for nm in run:
+        if nm not in have:
+            return None
+        i = _table_new_index(syms, nm)
+        if i is None or _spelled_earlier(syms, i) or _claimed_earlier(i):
+            continue
+        if i != slot:
+            return None
+        new.append(nm)
+        slot += 1
+        while _spelled_earlier(syms, slot) or _claimed_earlier(slot):
+            slot += 1
+    return tuple(new) if new else None
 
 
 def _claim_scope_words(syms, ast) -> None:
@@ -3032,17 +3087,21 @@ def _replace_noopt_first(syms, nooptimize, all_scope, all_first) -> bool:
     Oracle c10_noopt_all_mid_for and c10_noopt_for_last: `fa WITH 1 NOOPTIMIZE
     ALL FOR fb` and `fa WITH 1 NOOPTIMIZE FOR fb ALL` both intern NOOPTIMIZE
     and no ALL, so the ALL the source wrote follows the NOOPTIMIZE word.
+    r320-nooptorder: also applies without FOR (round 312 rn03) and when ALL
+    was claimed by an earlier statement (round 312 rn16).
     """
     return bool(nooptimize and all_scope and not all_first
-                and _table_new_index(syms, "NOOPTIMIZE") is not None
-                and _table_new_index(syms, "ALL") is None)
+                and _unclaimed_new_index(syms, "NOOPTIMIZE") is not None
+                and _unclaimed_new_index(syms, "ALL") is None)
 
 
 def _replace_tail(ast) -> str:
     """The WHILE and IN clauses that close a REPLACE, in source order."""
     text = ""
     if getattr(ast, "while_cond", None) is not None:
-        text += " WHILE " + _emit(ast.while_cond)
+        text += " WHILE " + (_emit_bracket_lead(ast.while_cond)
+                             if getattr(ast, "while_bracket", None)
+                             else _emit(ast.while_cond))
     spec = getattr(ast, "in_spec", None)
     if spec is not None and not getattr(ast, "in_ahead", None):   # r312-inahead
         if isinstance(spec, tuple):
@@ -3093,6 +3152,12 @@ def _replace_for_before_all(syms, all_scope, for_cond, *,
         # r305-scopeclaim: slots earlier statements' scope words took are numbered
         return for_new <= _scope_slot()
     if for_new is None and word_new is None:
+        if (word == "ALL" and _opens_with_paren(for_cond)
+                and "ALL" not in syms and "FOR" not in syms):
+            # r320-parenforwhole: `REPLACE f WITH v FOR (c) ... ALL` interns
+            # neither FOR nor ALL (oracle round 311 r13), while `ALL FOR (c)`
+            # interns ALL (r09).
+            return True
         return _keyword_once(syms, "FOR") and not _keyword_once(syms, word)
     return False
 
@@ -3100,7 +3165,8 @@ def _replace_for_before_all(syms, all_scope, for_cond, *,
 def _replace_in_before_for(syms, for_cond, in_spec, *,
                            all_scope, all_first,
                            nooptimize, additive,
-                           scope_word, while_cond) -> bool:
+                           scope_word, while_cond,
+                           cond_lo=None) -> bool:
     """Did the source write IN ahead of FOR on a REPLACE?
 
     Oracle r273-c2: `REPLACE f WITH e IN a FOR c` compiles to the
@@ -3125,6 +3191,24 @@ def _replace_in_before_for(syms, for_cond, in_spec, *,
     in_new = _unclaimed_new_index(syms, "IN")
     for_new = _unclaimed_new_index(syms, "FOR")
     if in_new is not None and for_new is None:
+        if _SYM_TABLE_HI is not None:
+            # r322-replaceinfor: when IN stands ahead of FOR in THIS statement,
+            # VFP9 interns IN before a newly introduced alias and before every
+            # symbol the FOR condition introduces (oracle round322_cells f01-f04).
+            # An IN sitting behind either belongs to a later statement.
+            alias_new = _table_new_index(syms, in_spec)
+            if alias_new is not None and in_new > alias_new:
+                return False
+            if cond_lo is not None and in_new > cond_lo:
+                return False
+        if all_scope and not all_first and _SYM_CLAIMED is not None:
+            # r319-replaceallfor: an ALL this statement interned ahead of a
+            # later statement's IN (past another symbol, so not the adjacent
+            # c08 tie) means ALL stood first behind the fields (oracle
+            # round319_cells e13).
+            all_new = _unclaimed_new_index(syms, "ALL")
+            if all_new is not None and all_new + 1 < in_new:
+                return False
         return True
     if in_new is None and for_new is None:
         if all_scope and not all_first and "ALL" in syms:
@@ -3148,8 +3232,15 @@ def _replace_in_before_all(syms, ast) -> bool:
     if not ast.all_scope or ast.all_first or ast.for_cond is not None:
         return False
     spec = ast.in_spec
-    if spec is None or isinstance(spec, tuple):
+    if spec is None:
         return False
+    if isinstance(spec, tuple):
+        # r319-replaceallinparen: `REPLACE f WITH v IN (m.x) ALL` interns IN
+        # and not ALL, identical to the bare-alias rule (oracle round319_cells
+        # t10 vs t02).
+        if not (len(spec) == 3 and spec[0] == "("
+                and isinstance(spec[1], (Sym, MemvarRef))):
+            return False
     if ast.nooptimize or ast.additive or ast.scope_word is not None \
             or ast.while_cond is not None:
         return False
@@ -3171,13 +3262,22 @@ def _replace_all_noopt_ahead(syms, ast) -> bool:
     the first slot no earlier statement numbered and NOOPTIMIZE in the next
     say ALL stood ahead. A new field between them is read by the stock arms
     (rn07). REST, WHILE, ADDITIVE and NEXT keep main's text."""
-    if not (ast.all_scope and ast.nooptimize) or ast.all_first or ast.additive \
-            or ast.scope_word is not None or ast.while_cond is not None:
+    if not ast.nooptimize or ast.all_first or ast.additive \
+            or ast.while_cond is not None:
+        return False
+    if ast.all_scope and ast.scope_word is None:
+        word = "ALL"
+    elif not ast.all_scope and ast.scope_word == "REST" and ast.for_cond is None \
+            and ast.in_spec is None:
+        # r320-nooptorder: `REPLACE REST f WITH v NOOPTIMIZE` with old fields
+        # numbers REST then NOOPTIMIZE (oracle round 312 rn09).
+        word = "REST"
+    else:
         return False
     if _SYM_CLAIMED is None or _SYM_TABLE_HI is None:
         # r305-scopeclaim's claim-blind pass reads the statement as main does
         return False
-    a = _unclaimed_new_index(syms, "ALL")
+    a = _unclaimed_new_index(syms, word)
     n = _unclaimed_new_index(syms, "NOOPTIMIZE")
     if a is None or n is None:
         return False
@@ -3205,7 +3305,16 @@ def _replace_for_bracket(syms, ast) -> bool:
     earlier statement numbered is a tie (qr13), and so is ALL behind the
     fields (qr05). FOR ahead of the fields (qr06) and WHILE (qr07) keep main's
     text."""
-    if ast.for_cond is None or _SYM_TABLE_HI is None or "FOR" in syms:
+    if ast.for_cond is None or _SYM_TABLE_HI is None:
+        return False
+    for_new = _unclaimed_new_index(syms, "FOR")
+    if for_new is not None:
+        # r320-bracketext: a FOR owned by a later statement sits past this
+        # statement's span (oracle round 312 qr21), so it does not block the
+        # bracketed FOR here.
+        if for_new <= max(_SYM_TABLE_HI, _SYM_STMT_HI) + 1:
+            return False
+    elif "FOR" in syms:
         return False
     if (ast.all_scope and not ast.all_first) or ast.additive \
             or ast.scope_word is not None or ast.while_cond is not None \
@@ -3377,29 +3486,44 @@ def _replace_for_ahead_scope(syms, ast):
                               ("NOOPTIMIZE", ast.nooptimize),
                               ("IN", ast.in_spec is not None)) if on]
     new = [w for w in behind if _unclaimed_new_index(syms, w) is not None]
-    if len(new) != 1:
-        return None
-    first = new[0]
-    if tuple(w for w in behind if w != first) not in _FOR_AHEAD_BEHIND[first]:
-        return None
-    f = _unclaimed_new_index(syms, "FOR")
-    if f is None:
-        return None
-
-    def free(i):
-        while _spelled_earlier(syms, i) or _claimed_earlier(i):
-            i += 1
-        return i
-
-    slot = free(_SYM_TABLE_HI + 1)
-    if ast.all_first:
-        if _unclaimed_new_index(syms, "ALL") != slot:
+    if len(new) == 1:
+        first = new[0]
+        if tuple(w for w in behind if w != first) not in _FOR_AHEAD_BEHIND[first]:
             return None
-        slot = free(slot + 1)
-    if f != slot or (_SYM_STMT_LO is not None and f > _SYM_STMT_LO):
-        return None
-    w = _unclaimed_new_index(syms, first)
-    return first if f < w <= max(_SYM_STMT_HI, f) + 1 else None
+        f = _unclaimed_new_index(syms, "FOR")
+        if f is None:
+            return None
+
+        def free(i):
+            while _spelled_earlier(syms, i) or _claimed_earlier(i):
+                i += 1
+            return i
+
+        slot = free(_SYM_TABLE_HI + 1)
+        if ast.all_first:
+            if _unclaimed_new_index(syms, "ALL") != slot:
+                return None
+            slot = free(slot + 1)
+        if f != slot or (_SYM_STMT_LO is not None and f > _SYM_STMT_LO):
+            return None
+        w = _unclaimed_new_index(syms, first)
+        return first if f < w <= max(_SYM_STMT_HI, f) + 1 else None
+    if not new and ast.all_scope and not ast.nooptimize and ast.in_spec is None \
+            and _unclaimed_new_index(syms, "ALL") is None and "ALL" in syms:
+        # r320-bracketext: ALL already claimed by an earlier statement, FOR
+        # ahead of new fields (oracle round 312 ra10). `_replace_all_first`
+        # may have read the earlier claimed ALL as this statement's, so clear
+        # all_first when FOR occupies the first free slot below fields_lo.
+        f = _unclaimed_new_index(syms, "FOR")
+        if f is None:
+            return None
+        slot = _SYM_TABLE_HI + 1
+        while _spelled_earlier(syms, slot) or _claimed_earlier(slot):
+            slot += 1
+        if f == slot and ast.fields_lo is not None and f < ast.fields_lo:
+            ast.all_first = False
+            return "ALL"
+    return None
 
 
 def _replace_for_ahead_new(syms, ast) -> bool:
@@ -3455,7 +3579,15 @@ def _replace_all_first_in(syms, ast) -> bool:
     if not ast.all_scope or ast.all_first or ast.for_cond is not None:
         return False
     spec = ast.in_spec
-    if not isinstance(spec, str) or not spec:
+    if isinstance(spec, str) and spec:
+        alias_name = spec
+    elif isinstance(spec, tuple) and len(spec) == 3 and spec[0] == "(" \
+            and isinstance(spec[1], (Sym, MemvarRef)):
+        # r319-replaceallinparen: `REPLACE ALL f WITH v IN (m.x)` interns ALL,
+        # field, IN (and x if new), while `REPLACE f WITH v ALL IN (m.x)` drops
+        # IN (oracle round319_cells t01-t13).
+        alias_name = spec[1].name
+    else:
         return False
     if ast.nooptimize or ast.additive or ast.scope_word is not None \
             or ast.while_cond is not None:
@@ -3464,7 +3596,7 @@ def _replace_all_first_in(syms, ast) -> bool:
     a = _unclaimed_new_index(syms, "ALL")
     if a is None:
         return False
-    t = _table_new_index(syms, spec)
+    t = _table_new_index(syms, alias_name)
     if "IN" in syms and syms.index("IN") < a:
         # An earlier statement interned IN (`REPLACE f WITH v IN t` does,
         # round 300 ci_in_only), so this one adds none: ALL first stands
@@ -3477,12 +3609,24 @@ def _replace_all_first_in(syms, ast) -> bool:
     if b is None or a > b:
         return False
     if t is not None and t > a:
-        return b == t - 1
-    # The alias was in the table before the ALL: IN follows the last name the
-    # statement introduces, and no name it introduces stands below the ALL.
+        if b == t - 1:
+            return True
+        # r322-replaceallin: when the target alias was already introduced
+        # inside this statement's WITH expression (a < _SYM_STMT_LO, a < t < b,
+        # and t appears in both the IN target and the pairs/WITH body, oracle
+        # round322_cells r01 vs r02/r03 and round298 w7), IN sits right above
+        # the statement's own high-water, just like a pre-existing alias.
+        if not (t < b and _SYM_STMT_LO is not None and a < _SYM_STMT_LO
+                and _SYM_SEEN.count(t) >= 2):
+            return False
+    # The alias was in the table before the IN: IN follows the last name the
+    # statement introduces, and no unspelled/unclaimed name stands below ALL
+    # (r322-replaceallin: an earlier DELETE FOR's claimed FOR is accounted for,
+    # oracle round322_cells r04/r07/r08).
     if b != max(a, _SYM_TABLE_HI, _SYM_STMT_HI) + 1:
         return False
-    return all(_spelled_earlier(syms, i) for i in range(_SYM_TABLE_HI + 1, a))
+    return all(_spelled_earlier(syms, i) or _claimed_earlier(i)
+               for i in range(_SYM_TABLE_HI + 1, a))
 
 
 def _table_new_index(syms, name):
@@ -3937,7 +4081,17 @@ def _dec_expr_run(buf, i, end, syms, stack, stop_at_one=False,
         if stop_at_one and len(stack) == 1 and not (i < end and buf[i] in _POSTFIX):
             break
         if buf[i] in stop_bytes:
-            break
+            # r318-groupsubq: `ea f6..f9` with a SqlSubquery on the stack is a
+            # SQL subquery operator (IN / EXISTS / ANY / ALL), never an ea
+            # builtin group closer. Oracle round318_cells g01-g16 (and round
+            # 317 s46/s47): IIF/ICASE/NVL arguments holding a subquery stay in
+            # this segment so the r54/r63 subquery arm below applies the op and
+            # any following NOT / comparison / short-circuit stays attached.
+            if not (buf[i] == S.ESCAPE and i + 1 < end
+                    and (buf[i + 1] in S.SQL_SUBQUERY_OPS
+                         or buf[i + 1] in S.SQL_SUBQUERY_QUANT)
+                    and any(isinstance(x, SqlSubquery) for x in stack)):
+                break
         op = buf[i]
         if op == S.INT8:
             # r38 M4: keep (op, width, value) verbatim — the width byte is
@@ -5793,6 +5947,36 @@ def _dec_param_name(buf, t, end, syms):
     raise Unsupported("parameter name form")
 
 
+def _dec_declarator_dims(buf, t, end, syms, what):
+    """A declarator's subscript groups at `t` (on fc): `fc <dim> fd (07 fc <dim>
+    fd)*` closed by 03 ('( ... )') or 16 ('[ ... ]'). Returns (dims, closer,
+    next_index)."""
+    dims = []
+    while True:
+        if t >= end or buf[t] != S.FC:
+            raise Unsupported("%s dimension unwrap" % what)
+        # Parse through the closing fd to keep compound subscripts intact.
+        des, dk = _dec_expr(buf, t + 1, end, syms, stop_bytes=_IF_COND_STOP)
+        if len(des) != 1 or dk >= end or buf[dk] != S.FD:
+            raise Unsupported("%s dimension shape" % what)
+        dims.append(_emit(des[0]))
+        t = dk + 1
+        if t < end and buf[t] == S.ARGJOIN:
+            t += 1
+            continue
+        if t < end and buf[t] in (S.PAREN, 0x16):
+            return dims, (")" if buf[t] == S.PAREN else "]"), t + 1
+        raise Unsupported("%s dimension tail" % what)
+
+
+def _dims_text(name, dims, close):
+    """A declarator with its subscripts in the source's own bracket spelling."""
+    # measured per-declarator spelling: the closer byte records whether
+    # the source used '( ... )' (03) or '[ ... ]' (16); see dec side
+    o, c = ("(", ")") if close == ")" else ("[", "]")
+    return "%s%s%s%s" % (name, o, ", ".join(dims), c)
+
+
 def _dec_move_name(buf, t, end, syms):
     """The MOVE bank's name operand (r138-move).
 
@@ -6211,12 +6395,13 @@ def _delete_in_before_all(alias, syms):
         return "IN" in have and "ALL" not in have
     hi = _SYM_TABLE_HI
     lo = _SYM_STMT_LO
+    slot = _scope_slot()
 
     def owned(idx):
-        if idx is None or idx <= hi:
+        if idx is None or idx <= hi or _claimed_earlier(idx):
             return False
         if lo is None:
-            return idx == hi + 1
+            return idx == slot
         return idx < lo
 
     inn = _delete_keyword_at(syms, "IN")
@@ -6225,7 +6410,17 @@ def _delete_in_before_all(alias, syms):
     all_owned = owned(all_at)
     if in_owned and all_owned:
         return inn < all_at
-    return in_owned
+    if in_owned:
+        return True
+    if all_owned:
+        return False
+    # r322-deleteinall: when an earlier statement already claimed IN and ALL is
+    # absent from the symbol table, emitting `DELETE IN a ALL FOR c` keeps the
+    # table clean whereas `DELETE ALL FOR c IN a` would add a phantom ALL
+    # (oracle round322_cells d01-d04).
+    if inn is not None and _claimed_earlier(inn) and all_at is None:
+        return True
+    return False
 
 
 def _dec_do_in(buf, t, end, syms):
@@ -6273,6 +6468,26 @@ def _dec_do_form_name(buf, t, end, syms):
     """
     if t + 3 <= end and buf[t] == S.SYM:
         return Sym(_sym(syms, S.u16(buf, t + 1))), t + 3
+    if t + 5 <= end and buf[t] == S.WORKAREA_REF and buf[t + 1] == 0x0D \
+            and buf[t + 2] == S.SYM:
+        # r320-doformname: `DO FORM qr NAME m.qy` wires `4a f5 0d f7 <sym>`
+        # (oracle round310_cells kn03, kn04).
+        return MemvarRef(_sym(syms, S.u16(buf, t + 3))), t + 5
+    if t < end and buf[t] == S.NAME:
+        # r320-doformname: `DO FORM qr NAME qy[1]` wires `4a f6 <sym> fc ...`
+        # (oracle round310_cells kn07, kn08).
+        try:
+            node, j2 = _dec_lvalue(buf, t, end, syms)
+        except Unsupported:
+            raise Unsupported("DO FORM NAME operand unwrapped")
+        if isinstance(node, ArrayRef):
+            return node, j2
+        raise Unsupported("DO FORM NAME operand unwrapped")
+    quoted, j2 = _dec_quoted_target(buf, t, end)
+    if quoted is not None:
+        # r320-doformname: `DO FORM qr NAME 'qy'` wires `4a fb/d9 <len> <text>`
+        # (oracle round310_cells kn09, kn10; round 83 t_doform_name_squoted).
+        return quoted, j2
     if t < end and buf[t] == S.MEMBER:
         jr = t
         hops = []
@@ -7394,15 +7609,30 @@ def _link_packet_expr(buf, i, end, syms, binops=False):
                 raise Unsupported("link packet closer arity")
             stack.append(Call(("bare_builtin", op), args))
             i += 1
-        elif binops and op in (S.ADD, S.SUB, S.MUL, S.DIV):
+        elif binops and op in (S.TRUE, S.FALSE, S.NULL):
+            # r318-linkcmp: logical and null literals inside IIF branches
+            # beside a multi-link chain (oracle round318_cells l09, l10).
+            stack.append(Bool(True) if op == S.TRUE
+                         else Bool(False) if op == S.FALSE else Null())
+            i += 1
+        elif binops and op in (S.SKIP_PARAM_ON_FALSE, S.SKIP_PARAM_ON_TRUE):
+            # r318-linkcmp: IIF skip-param navigation markers (f2/f3 <u16>;
+            # oracle round318_cells l01-l10, l12, l13; round 316 m13).
+            if i + 3 > end:
+                raise Unsupported("skip-param marker truncated")
+            i += 3
+        elif binops and op in (S.ADD, S.SUB, S.MUL, S.DIV,
+                               S.EQ, S.NE, S.LT, S.GT, S.LE, S.GE):
             # r316-linkbinop: an arithmetic operator between two finished
             # values. Oracle round316_cells m05 `qv = LEFT(qr.qa(qb).qc(qd).qp,
             # LEN(qr.qa(qb).qc(qd).qp) - LEN(ALLTRIM(STR(qn))))` wires the
             # subtraction `08` between the two LEN closes (m10 `+` 06, m11
             # `*` 04, m12 `/` 0c); the reader knew no operator and both
             # decode passes refused the statement as `unterminated 43
-            # group`. Read only where both passes refused. A comparison
-            # rides IIF's jumps (m13), which this reader does not read.
+            # group`. Read only where both passes or the emitter refused.
+            # r318-linkcmp: comparison operators (=, <>, <, >, <=, >=) inside
+            # IIF conditions (oracle round318_cells l01-l06, l09-l10, l12-l13;
+            # round 316 m13).
             if len(stack) < 2 or any(v is _LINK_MARK or isinstance(v, _LinkObject)
                                      for v in stack[-2:]):
                 raise Unsupported("link packet operator operands")
@@ -7460,7 +7690,7 @@ def _dec_link_packets_target(buf, syms):
         if not isinstance(lv, ArrayRef) or k + 1 >= end or buf[k] != 0x10 \
                 or buf[k + 1] != S.FC:
             return None
-        return Assign(lv, _link_packet_expr(buf, k + 2, end, syms))
+        return Assign(lv, _link_packet_expr(buf, k + 2, end, syms, binops=True))
     except Unsupported:
         return None
 
@@ -7492,6 +7722,15 @@ def _link_packets_or(buf, syms, ast):
         except Unsupported:
             # r316-lvpackets: only a value the emitter refuses is re-read
             packets = _dec_link_packets_target(buf, syms)
+            if packets is not None:
+                return packets
+    elif S.ARRAY_ELEM_CALL in buf:
+        try:
+            _emit_line(ast)
+        except Unsupported:
+            # r318-linkcmp: only a value the emitter refuses is re-read with
+            # comparison / IIF link-packet tokens (round 316 m13).
+            packets = _dec_link_packets(buf, syms, binops=True)
             if packets is not None:
                 return packets
     _SYM_SEEN[:] = seen
@@ -10136,6 +10375,14 @@ def _dec_define_bar(buf, end, syms):
             raise Unsupported("DEFINE BAR popup literal truncated")
         text, j = _dec_str_arg(buf, j, end)
         of_popup = _emit(Str(text, dq=True))
+    elif j < end and buf[j] == S.STR:
+        # r317-barlit: the single-quoted and bracketed spellings are one bare
+        # `fb <u16len> <bytes>` beside the OF mark (round317_cells o21/o22
+        # compile identically); it re-emits single-quoted.
+        if j + 3 > end or j + 3 + S.u16(buf, j + 1) > end:
+            raise Unsupported("DEFINE BAR popup literal truncated")
+        text, j = _dec_str_arg(buf, j, end)
+        of_popup = _emit(Str(text))
     elif j < end and buf[j] == S.FC:
         # r36-D1b: 'OF (m.lcMenuName)' — grouped spelling kept WITH parens
         # (bare f7 <sym> compiles differently, so the spellings are
@@ -11202,9 +11449,63 @@ def dec_set_value(buf, i, end, syms, sid=None):
         if i + 3 + n > end:
             raise Unsupported("SET variant outside forced subset")
         return Str(_payload_text(buf[i + 3:i + 3 + n])), i + 3 + n, True
+    # r324-setpathquote: SET PATH TO "<p>", "<q>" (or ';') wires an ungrouped
+    # d9 string without interning the path's leading identifier.
+    if i + 3 <= end and buf[i] == S.STR2 and sid == 0x29:
+        n = S.u16(buf, i + 1)
+        if i + 3 + n > end:
+            raise Unsupported("SET variant outside forced subset")
+        return Str(_payload_text(buf[i + 3:i + 3 + n]), dq=True), i + 3 + n, True
     if i + 3 <= end and buf[i] == S.SYM and sid in S.SET_SYMBOL_VALUE_IDS:
         return Sym(_sym(syms, S.u16(buf, i + 1))), i + 3, False
     raise Unsupported("SET variant outside forced subset")
+
+
+def _leading_ascii_ident(text: str) -> str:
+    """Leading ASCII identifier token of a bare path/list text, or ''."""
+    s = text.lstrip(" \t")
+    if not s or not (s[0].isascii() and (s[0].isalpha() or s[0] == "_")):
+        return ""
+    j = 1
+    while j < len(s) and s[j].isascii() and (s[j].isalnum() or s[j] == "_"):
+        j += 1
+    return s[:j]
+
+
+def _set_path_needs_quote(lead: str, syms) -> bool:
+    """r324-setpathquote: True when bare `SET PATH TO <text>` would intern
+    ``lead`` inconsistently with the section symbol table ``syms``.
+
+    Ungrouped `47 29 28 fb <text>` arises from both bare `SET PATH TO G:\\a`
+    (interns `G`) and multi-path quoted `SET PATH TO 'G:\\a', ''` (does NOT
+    intern `G`). Quote when `lead` is absent from `syms`, or (inside a section
+    walk) when `lead` sits strictly past at least one unaccounted earlier slot.
+    """
+    key = lead.casefold()
+    idx = None
+    for k, s in enumerate(syms):
+        if isinstance(s, str) and s.casefold() == key:
+            idx = k
+            break
+    if idx is None:
+        return True
+    if _SYM_TABLE_HI is None or idx <= _SYM_TABLE_HI:
+        return False
+    if _spelled_earlier(syms, idx) or _claimed_earlier(idx):
+        return False
+    spelled_leads = {
+        _leading_ascii_ident(t).casefold()
+        for t in (_SYM_SPELLED or ())
+        if isinstance(t, str)
+    }
+    for j in range(_SYM_TABLE_HI + 1, idx):
+        if _spelled_earlier(syms, j) or _claimed_earlier(j):
+            continue
+        sj = syms[j] if 0 <= j < len(syms) else None
+        if isinstance(sj, str) and sj.casefold() in spelled_leads:
+            continue
+        return True
+    return False
 
 
 def _dec_set_of_operand(buf, i, end, syms, grouped=False):
@@ -11535,6 +11836,9 @@ def _dec_scatter_gather(buf, end, syms, *, verb, what):
     # every selector is contextual, so an unresolvable operand means the shape
     # is not one of the measured spellings, and the census keeps one class per
     # verb instead of fragmenting into the inner readers' messages.
+    dest_mark = len(_SYM_SEEN)
+    dest_end = dest_mark
+    fields_mark = dest_mark
     try:
         if t < end and buf[t] == S.SCATTER_MEMVAR_MARK:
             memvar = True
@@ -11552,12 +11856,14 @@ def _dec_scatter_gather(buf, end, syms, *, verb, what):
             name_obj = _emit(node)
         else:
             raise Unsupported(what)
+        dest_end = len(_SYM_SEEN)
         # r58-additive: ADDITIVE is a 01 on the NAME destination and on that
         # destination only, sitting before any FIELDS clause.
         if scatter and name_obj is not None and t < end \
                 and buf[t] == S.SCATTER_ADDITIVE_MARK:
             additive = True
             t += 1
+        fields_mark = len(_SYM_SEEN)
         if t < end and buf[t] == S.FIELDS_MARK:
             names, like, excep, t = _sg_fields(buf, t, end, syms, what)
     except Unsupported as exc:
@@ -11570,14 +11876,36 @@ def _dec_scatter_gather(buf, end, syms, *, verb, what):
         raise Unsupported(what) from None
     if t != end:
         raise Unsupported(what)
+    # r322-scatterorder: `SCATTER/GATHER FIELDS [LIKE/EXCEPT] ... TO/FROM/NAME`
+    # compiles to the same frame as destination-first, but interns the FIELDS
+    # names (including identifier prefixes of LIKE/EXCEPT skeletons) before a
+    # newly introduced destination symbol (oracle round322_cells s01-s16).
+    fields_first = False
+    if (_SYM_TABLE_HI is not None and not memvar and not additive
+            and (names or like or excep)):
+        dest_idxs = [i for i in _SYM_SEEN[dest_mark:dest_end]
+                     if i > _SYM_TABLE_HI]
+        dest_lo = min(dest_idxs, default=None)
+        if dest_lo is not None:
+            field_idxs = [i for i in _SYM_SEEN[fields_mark:]
+                          if i > _SYM_TABLE_HI]
+            for sk in (like or []) + (excep or []):
+                m_sk = _re.match(r"([A-Za-z_][A-Za-z0-9_]*)", sk)
+                if not m_sk:
+                    continue
+                fidx = _table_new_index(syms, m_sk.group(1))
+                if fidx is not None:
+                    field_idxs.append(fidx)
+            if field_idxs and min(field_idxs) < dest_lo:
+                fields_first = True
     if scatter:
         return ScatterStmt(target=target, memvar=memvar, memo=memo,
                            blank=blank, name_obj=name_obj, additive=additive,
                            fields_names=names, fields_like=like,
-                           fields_except=excep)
+                           fields_except=excep, fields_first=fields_first)
     return GatherStmt(source=source, name_obj=name_obj, memvar=memvar,
                       memo=memo, fields_names=names, fields_like=like,
-                      fields_except=excep)
+                      fields_except=excep, fields_first=fields_first)
 
 
 def _sg_fields_text(ast) -> str:
@@ -11622,7 +11950,7 @@ def _emit_scatter_gather(ast):
         parts.append("MEMO")
     if scatter and ast.blank:
         parts.append("BLANK")
-    if additive and fields:
+    if (additive or ast.fields_first) and fields:
         parts.append(fields)
         fields = ""
     if scatter and ast.target is not None:
@@ -11746,6 +12074,10 @@ class AlterTableStmt:
     nextvalue: object = None  # r222-altautoinc: AUTOINC NEXTVALUE expression
     column_word: bool = True  # r222-altnocolumn: False when the wire holds
                               # no d5 behind ADD
+    default: object = None    # r317-alterchain: DEFAULT expression
+    more: list = field(default_factory=list)  # r317-alterchain: later clauses
+    fk_tag: str | None = None  # r317-alterchain: DROP FOREIGN KEY TAG <tag>
+    fk_save: bool = False      # r317-alterchain: ... SAVE
 
 
 @dataclass
@@ -12023,7 +12355,17 @@ def _dec_statement_flags(buf, syms):
         ast.for_bracket = _replace_for_bracket(syms, ast)
         if ast.for_bracket and ast.nooptimize:
             ast.noopt_after_for = True
+        ast.while_bracket = _replace_while_bracket(syms, ast)
         ast.for_ahead = _replace_for_ahead(syms, ast)
+        if (not ast.for_ahead and ast.for_bracket
+                and not ast.all_scope and not ast.nooptimize and not ast.additive
+                and ast.scope_word is None and ast.while_cond is None
+                and ast.in_spec is None
+                and ast.fields_lo is not None and ast.cond_lo is not None
+                and ast.cond_lo < ast.fields_lo):
+            # r320-bracketext: `REPLACE FOR [qz] $ qb qa WITH 1` numbers QB
+            # ahead of QA with neither FOR nor QZ in the table (round 312 qr06).
+            ast.for_ahead = True
         if not ast.for_ahead:
             first = _replace_for_ahead_scope(syms, ast)
             if first is not None:
@@ -12857,6 +13199,23 @@ def _dec_sql_from_table(buf, j, end, syms):
             if p + 3 <= end and buf[p] == S.SYM:
                 names.append(_sym(syms, S.u16(buf, p + 1)))
                 p += 3
+                if p < end and buf[p] != 0x03:
+                    # r317-frommember: the m.-rooted path is the first operand
+                    # of a longer name expression, `(m.o.p + "x")` is
+                    # `fc f5 0d f4 <o> f7 <p> d9 <x> 06 03 fd` (oracle
+                    # round317_cells s25). The path seeds the operand stack and
+                    # the ordinary decoder reads the rest of the group.
+                    stack = [MemberPath(names)]
+                    _ARENA.append(stack)
+                    try:
+                        es, k = _dec_expr_run(buf, p, end, syms, stack,
+                                              stop_bytes=_IF_COND_STOP)
+                    finally:
+                        _ARENA.pop()
+                    if len(es) != 1 or not isinstance(es[0], Paren) \
+                            or k >= end or buf[k] != S.FD:
+                        raise Unsupported("SQL FROM table unresolved")
+                    return _emit(es[0]), k + 1
                 if p >= end or buf[p] != 0x03:
                     raise Unsupported("SQL FROM table unresolved")
                 p += 1
@@ -13008,27 +13367,46 @@ def _sql_trailing_keywords(distinct, top_n, has_cols, order_terms, to_txt,
 
 
 _SQL_GROUP_NEW = []
-"""r303-groupwhere: the indexes the SELECT being decoded first resolved in its
-GROUP BY, above the section high-water. Set by the reader just before the
-statement text is built."""
+_SQL_GH_SHARED = []
+"""r303-groupwhere / r321-groupwhereext: the indexes the SELECT being decoded
+first resolved in its GROUP BY / HAVING, above the section high-water. Set by
+the reader just before the statement text is built. `_SQL_GROUP_NEW` holds
+names exclusive to GROUP BY / HAVING; `_SQL_GH_SHARED` also includes names
+shared with WHERE (not seen ahead of WHERE)."""
 
 
 def _sql_group_before_where(group_terms, where_new, having_expr, syms) -> bool:
-    """r303-groupwhere: was GROUP BY written ahead of WHERE?
+    """r303-groupwhere / r321-groupwhereext: was GROUP BY [HAVING] written ahead of WHERE?
 
-    Oracle round 303 w01/w02/w03: `... FROM t WHERE e = 0 GROUP BY a, d` and
-    `... FROM t GROUP BY a, d WHERE e = 0` compile to one frame and the table
-    numbers each clause's names where the source wrote them. A name both
-    clauses use belongs to whichever came first, so each is read by the names
-    only it introduces. HAVING was not measured and keeps WHERE first.
+    Oracle round 303 w01/w02/w03 and round 321 g01-g12: `... FROM t GROUP BY
+    ... [HAVING ...] WHERE ...` compiles to one frame with WHERE-first order,
+    while the symbol table numbers each clause's names where the source wrote
+    them. Two non-overlapping proofs trigger GROUP BY [HAVING] first:
+    1. A name exclusive to GROUP BY or HAVING sits below every new WHERE name
+       (g01, g07, g11; controls g02, g08 keep WHERE first).
+    2. A name shared between GROUP BY/HAVING and WHERE appears in WHERE after
+       another new WHERE-only name, yet carries a lower symbol index than that
+       earlier WHERE name (g03, g05, g10, g12; controls g04, g06, g09 stay
+       WHERE-first).
     """
-    if not group_terms or not where_new or having_expr is not None \
-            or _SYM_TABLE_HI is None:
+    if not group_terms or not where_new or _SYM_TABLE_HI is None:
         return False
-    # A name the WHERE already resolved is not in the GROUP BY's list, and
-    # a projection name is in neither.
+    # 1. Exclusive GROUP BY / HAVING name introduced ahead of WHERE.
     g = _unspelled(syms, _SQL_GROUP_NEW)
-    return bool(g) and min(g) < min(where_new)
+    if g and min(g) < min(where_new):
+        return True
+    # 2. Shared GROUP BY / HAVING name sitting ahead of an earlier WHERE-only name.
+    gh_shared = set(_unspelled(syms, _SQL_GH_SHARED))
+    if gh_shared:
+        where_only_min = None
+        for w in where_new:
+            if w in gh_shared:
+                if where_only_min is not None and w < where_only_min:
+                    return True
+            else:
+                if where_only_min is None or w < where_only_min:
+                    where_only_min = w
+    return False
 
 
 def _sql_select_result(distinct, top_n, cols, star_leading, star_extra,
@@ -13158,7 +13536,7 @@ def _sql_select_result(distinct, top_n, cols, star_leading, star_extra,
     if order_before_where:
         rest = order_txt + where_txt + group_txt + having_txt
     elif _sql_group_before_where(group_terms, where_new, having_expr, syms):
-        rest = group_txt + where_txt + having_txt + order_txt
+        rest = group_txt + having_txt + where_txt + order_txt
     else:
         rest = where_txt + group_txt + having_txt + order_txt
     # r49-clauseorder: the compiler stores the INTO clause behind the WHERE
@@ -13697,24 +14075,30 @@ def _dec_browse(buf, end, syms, word="BROWSE"):
 _FOREACH_SUB_STOP = frozenset({S.FD, S.ARGJOIN})
 
 
-def _foreach_leaf(node) -> bool:
+def _foreach_leaf(node, calls=False) -> bool:
     """Collection-subscript operands the matrix certifies: leaf literals,
     names and member paths (round-101 matrix: int, sym, string, memvar
-    and path subscripts)."""
+    and path subscripts). r317-foreachcall: with `calls`, a one-argument
+    builtin call over a member path is one operand too (round317_cells
+    o25/o26/raw_o27/raw_o29-o31: 'THIS.qa.qb[RECNO(THIS.qc)].qd' =
+    .. e5 <qb> fc 43 f4 f7 4f fd 16 f7 <qd>)."""
+    if calls and isinstance(node, Call) and node.func[0] == "bare_builtin":
+        return len(node.args) == 1 and isinstance(node.args[0], MemberPath)
     return isinstance(node, (Num, Str, Sym, MemvarRef, MemberPath))
 
 
-def _dec_foreach_subscripts(buf, t, end, syms):
+def _dec_foreach_subscripts(buf, t, end, syms, calls=False):
     """One fc-group per subscript; the group holds exactly one leaf
     operand and closes with fd, groups join by 07 (round-101 matrix
-    q_arrelem/q_objelem2/q_strsub/q_memsub). Anything else refuses."""
+    q_arrelem/q_objelem2/q_strsub/q_memsub). Anything else refuses.
+    `calls` admits r317-foreachcall's builtin-call subscript."""
     subs = []
     while True:
         if t >= end or buf[t] != S.FC:
             raise Unsupported("FOR EACH collection form")
         es, k = _dec_expr(buf, t + 1, end, syms,
                           stop_bytes=_FOREACH_SUB_STOP)
-        if len(es) != 1 or not _foreach_leaf(es[0]):
+        if len(es) != 1 or not _foreach_leaf(es[0], calls):
             raise Unsupported("FOR EACH collection form")
         subs.append(es[0])
         if k >= end or buf[k] != S.FD:
@@ -13772,7 +14156,10 @@ def _dec_foreach_element(buf, t, end, syms):
         raise Unsupported("FOR EACH collection form")
     elem = buf[k]
     name = _sym(syms, S.u16(buf, k + 1))
-    subs, k = _dec_foreach_subscripts(buf, k + 3, end, syms)
+    # r317-foreachcall: measured only on the e5 link behind an f4 run
+    subs, k = _dec_foreach_subscripts(
+        buf, k + 3, end, syms,
+        calls=elem == S.ARRAY_ELEM_CALL and bool(hops) and not memvar)
     # r287-foreachbracket: an element link's subscript list closes on the 16
     # bracket marker as well as 03 (oracle a_br2_prop, a_br1_prop: the e5 is
     # followed by `fc .. fd 07 fc .. fd 16 f7 <prop>`), and the MidCall
@@ -14395,6 +14782,7 @@ def _dec_statement(buf, syms):
         n = buf[j + 2]
         t = j + 3
         args = []
+        arg_at = {}
         for k in range(n):
             last = k == n - 1
             if t >= end:
@@ -14435,6 +14823,22 @@ def _dec_statement(buf, syms):
                 args.append(es[0]); t = t2
             else:
                 raise Unsupported("print arg form")
+            if not last and lead == S.PRINTQ and t < end \
+                    and buf[t] == S.PRINT_AT_MARK:
+                # r317-printat: an AT clause on a non-final argument rides
+                # behind that argument as r276's `05 fc <INT8>`, closed by its
+                # own fd ahead of the 07 joiner (round317_cells p01/p02:
+                # '? "qx", qa AT 30, qb' = .. f70100 05 fcf8021efd 07 f70200).
+                if t + 1 >= end or buf[t + 1] != S.FC:
+                    raise Unsupported("print arg joiner")
+                es, u = _dec_expr(buf, t + 2, end, syms,
+                                  stop_bytes=_IF_COND_STOP)
+                if (len(es) != 1 or u >= end or buf[u] != S.FD
+                        or not isinstance(es[0], Num) or es[0].op != S.INT8
+                        or _emit(es[0]) != es[0].spelling):
+                    raise Unsupported("print arg joiner")
+                arg_at[k] = es[0]
+                t = u + 1
             if not last:
                 if t >= end or buf[t] != S.ARGJOIN:
                     raise Unsupported("print arg joiner")
@@ -14459,7 +14863,7 @@ def _dec_statement(buf, syms):
                                 and _emit(node) == node.spelling):
                             return Print(False, args, node)
             raise Unsupported("print trailing bytes")
-        return Print(lead == S.PRINTEE, args)
+        return Print(lead == S.PRINTEE, args, arg_at=arg_at)
     if lead in (S.PUBLIC_LEAD, 0x35):
         if lead == 0x35 and end >= 2 and buf[1] == 0x03:
             # r50-leadsweep: the bare ALL is `35 03` and the qualifier bank is
@@ -14621,28 +15025,8 @@ def _dec_statement(buf, syms):
             dims = None
             dim_close = None
             if t < end and buf[t] == S.FC:
-                dims = []
-                while True:
-                    if t >= end or buf[t] != S.FC:
-                        raise Unsupported("LOCAL dimension unwrap")
-                    # full-token parse (stop at the closing fd): compound dims
-                    # are measured — 'aef63100 fc f40500 f73200 f8010106 fd'
-                    # = 'lnTop + 1'-style subscripts (foxcharts.vcx::foxcharts
-                    # sec65 stmt38) — which stop_at_one could never span.
-                    des, dk = _dec_expr(buf, t + 1, end, syms,
-                                        stop_bytes=_IF_COND_STOP)
-                    if len(des) != 1 or dk >= end or buf[dk] != S.FD:
-                        raise Unsupported("LOCAL dimension shape")
-                    dims.append(_emit(des[0]))
-                    t = dk + 1
-                    if t < end and buf[t] == S.ARGJOIN:
-                        t += 1
-                        continue
-                    if t < end and buf[t] in (S.PAREN, 0x16):
-                        dim_close = ")" if buf[t] == S.PAREN else "]"
-                        t += 1
-                        break
-                    raise Unsupported("LOCAL dimension tail")
+                dims, dim_close, t = _dec_declarator_dims(buf, t, end, syms,
+                                                          "LOCAL")
             if dims is None:
                 if of_lib is None:
                     names.append((name, typ))
@@ -14662,7 +15046,22 @@ def _dec_statement(buf, syms):
     if lead == S.LPARAMS:
         names, t = [], j
         while True:
+            is_name = t < end and buf[t] == S.NAME
             name, t = _dec_param_name(buf, t, end, syms)
+            if is_name and t < end and buf[t] == S.FC:
+                # r317-lparamarray: an array parameter is an f6 declarator with
+                # LOCAL's subscript groups and closer, `f6 <name> fc <dim> fd
+                # (07 fc <dim> fd)* 16|03`, joined to the next name by 07
+                # (round317_cells raw_l01..l07: 'qc[1]' -> fc f80101 fd 16).
+                dims, close, t = _dec_declarator_dims(buf, t, end, syms,
+                                                      "LPARAMETERS")
+                names.append(_dims_text(name, dims, close))
+                if t == end:
+                    break
+                if buf[t] != S.ARGJOIN:
+                    raise Unsupported("LPARAMETERS joiner")
+                t += 1
+                continue
             name, t = _typed_extension(name, buf, t, end, syms, "LPARAMETERS")
             names.append(name)
             if t == end:
@@ -15415,9 +15814,12 @@ def _dec_statement(buf, syms):
         # diagnostic, not a longer frame), so the trailing-03 branch keeps its
         # TABLES / DATABASES guard and cannot see this key. The same compile
         # measured ALTERNATE bc, FORMAT 14 and MEMO ALL '1b 03'; no corpus
-        # section holds any of the three, so all three stay refused.
+        # section holds any of the three, so FORMAT and MEMO ALL stay refused.
+        # r317-closealt: bc is ALTERNATE, the two-byte frame `0f bc`
+        # (round317_cells o01 'CLOSE ALTERNATE').
         words = {0x03: "ALL", 0x31: "TABLES", 0xC2: "DATABASES",
-                 0xC1: "INDEXES", 0xBE: "PROCEDURE", 0xCA: "DEBUGGER"}
+                 0xC1: "INDEXES", 0xBE: "PROCEDURE", 0xCA: "DEBUGGER",
+                 0xBC: "ALTERNATE"}
         if end == 2 and buf[1] in words:
             return ("CLOSE " + words[buf[1]],)
         if end == 3 and buf[1] in (0x31, 0xC2) and buf[2] == S.PAREN:
@@ -17651,6 +18053,40 @@ def _dec_statement(buf, syms):
             if len(mes) != 1 or mk != end:
                 raise Unsupported("WAIT message unresolved")
             return WaitStmt(mes[0], bare_wait=True, timeout=ts[0])
+        if buf[1] in (0xD0, 0x3A):
+            # r317-waitbare: NOCLEAR / NOWAIT without WINDOW open the bare
+            # WAIT's own bank, in the WINDOW bank's wire order —
+            # 52 [d0] [3a] [ce fc <n> fd] [fc <msg>] (round317_cells w01-w10:
+            # "WAIT 'qx' NOWAIT TIMEOUT 1" = 52 3a ce fc f80101 fd fc fb..;
+            # "WAIT NOWAIT" = 52 3a). A statement-final group's fd is
+            # reader-stripped.
+            j = 1
+            noclear = buf[j] == 0xD0
+            if noclear:
+                j += 1
+            nowait = j < end and buf[j] == 0x3A
+            if nowait:
+                j += 1
+            timeout = None
+            if j < end and buf[j] == 0xCE:
+                if j + 1 >= end or buf[j + 1] != S.FC:
+                    raise Unsupported("WAIT TIMEOUT unwrapped")
+                ts, tk = _dec_expr(buf, j + 2, end, syms,
+                                   stop_bytes=frozenset({S.FD}))
+                if len(ts) != 1 or (tk != end and buf[tk] != S.FD):
+                    raise Unsupported("WAIT TIMEOUT unresolved")
+                timeout = ts[0]
+                j = min(tk + 1, end)
+            if j == end:
+                return WaitStmt(None, bare_wait=True, timeout=timeout,
+                                noclear=noclear, nowait=nowait)
+            if buf[j] != S.FC:
+                raise Unsupported("WAIT message missing")
+            mes, mk = _dec_expr(buf, j + 1, end, syms)
+            if len(mes) != 1 or mk != end:
+                raise Unsupported("WAIT message unresolved")
+            return WaitStmt(mes[0], bare_wait=True, timeout=timeout,
+                            noclear=noclear, nowait=nowait)
         # r115 (probes/oracle_harvest/round115_waitwin_batch.py): WAIT WINDOW
         # <msg> TO <memvar> wires the TO operand between the lead and the 2c
         # WINDOW marker — 52 28 f7<var> 2c [modifiers] [fc <msg>] — wire order
@@ -17781,6 +18217,15 @@ def _dec_statement(buf, syms):
                     j += 3
                 elif not arms:
                     raise Unsupported("SQL SELECT header mismatch")
+                # r317-unionall: an arm the source spelled SELECT ALL carries
+                # r308-selectall's `03` ahead of its `15` (oracle
+                # round317_cells s29-s32: the first source arm, stored last on
+                # the wire, as `03 15`; a later arm behind its header).
+                arm_select_all = False
+                if j + 1 < end and buf[j] == S.SQL_SELECT_ALL_MARK \
+                        and buf[j + 1] == 0x15:
+                    arm_select_all = True
+                    j += 1
                 distinct = False
                 if j < end and buf[j] == S.SQL_DISTINCT_MARK:
                     distinct = True
@@ -17901,7 +18346,8 @@ def _dec_statement(buf, syms):
                     j = hk + 1
                 arms.append((all_flag, distinct, tbl_a, arm_cols, arm_star,
                              arm_where, arm_groups, arm_having,
-                             arm_star_leading, arm_star_extra, arm_star_tail))
+                             arm_star_leading, arm_star_extra, arm_star_tail,
+                             arm_select_all))
                 if j < end and buf[j] == 0xC7 and j + 1 < end \
                         and buf[j + 1] in (0x15, S.SQL_DISTINCT_MARK,
                                            S.SQL_UNION_SUBLEAD):
@@ -17910,6 +18356,9 @@ def _dec_statement(buf, syms):
                 if j < end and buf[j] in (0x15, S.SQL_DISTINCT_MARK,
                                           S.SQL_UNION_SUBLEAD):
                     continue
+                if j + 1 < end and buf[j] == S.SQL_SELECT_ALL_MARK \
+                        and buf[j + 1] == 0x15:
+                    continue        # r317-unionall: the next arm's SELECT ALL
                 break
             if j < end and buf[j] == 0xC7 and j + 1 < end \
                     and buf[j + 1] == S.C3_ORDER:
@@ -17923,9 +18372,14 @@ def _dec_statement(buf, syms):
                     raise Unsupported("SQL ORDER unwrapped")
                 oes, ok = _dec_expr(buf, j + 1, end, syms,
                                     stop_bytes=_IF_COND_STOP)
-                if len(oes) != 1 or ok >= end or buf[ok] != S.FD:
+                # r317-unionorderend: a UNION's ORDER BY that ends an INSERT ...
+                # SELECT closes its last term on the reader-stripped closer
+                # (oracle round317_cells s07, s08, s14), the plain arm's
+                # r229-sqlorder reading.
+                ok = _clause_group_close(buf, ok, end)
+                if len(oes) != 1 or ok is None:
                     raise Unsupported("SQL ORDER unresolved")
-                j = ok + 1
+                j = ok
                 tdesc = False
                 if j < end and buf[j] == S.SQLSEL_DESC_MARK:
                     tdesc = True
@@ -17934,9 +18388,10 @@ def _dec_statement(buf, syms):
                 while j + 1 < end and buf[j] == S.ARGJOIN and buf[j + 1] == S.FC:
                     mes, mk = _dec_expr(buf, j + 2, end, syms,
                                         stop_bytes=_IF_COND_STOP)
-                    if len(mes) != 1 or mk >= end or buf[mk] != S.FD:
+                    mk = _clause_group_close(buf, mk, end)
+                    if len(mes) != 1 or mk is None:
                         raise Unsupported("SQL ORDER unresolved")
-                    j = mk + 1
+                    j = mk
                     mdesc = False
                     if j < end and buf[j] == S.SQLSEL_DESC_MARK:
                         mdesc = True
@@ -17962,8 +18417,8 @@ def _dec_statement(buf, syms):
             ops = []
             for (all_flag, distinct, tbl_a, arm_cols, arm_star, arm_where,
                  arm_groups, arm_having, arm_star_leading, arm_star_extra,
-                 arm_star_tail) in ordered:
-                seg = "SELECT "
+                 arm_star_tail, arm_select_all) in ordered:
+                seg = "SELECT ALL " if arm_select_all else "SELECT "
                 if distinct:
                     # r74-distinctname: the whole statement spells ONE entry —
                     # the table records the first arm's word and nothing else,
@@ -18098,6 +18553,17 @@ def _dec_statement(buf, syms):
                     alias = _emit(Str(_payload_text(buf[k + 4:k + 4 + n]),
                                       dq=buf[k + 1] == S.STR2))
                     k += 4 + n
+                elif k + 2 < end and buf[k] == 0x51 and buf[k + 1] == S.FC:
+                    # r317-aliasgroup: an alias the source parenthesises is its
+                    # own group behind 51 — `AS (n)` is `51 fc f7 <n> 03 fd`,
+                    # `AS (m.n)` `51 fc f5 0d f7 <n> 03 fd` (oracle
+                    # round317_cells s22-s24). Only the parenthesised name
+                    # is measured; any other group keeps the walk's stop.
+                    anode, ak = _fc_group(buf, k + 1, end, syms)
+                    if isinstance(anode, Paren) and isinstance(
+                            anode.x, (Sym, MemvarRef)):
+                        alias = _emit(anode)
+                        k = ak
                 (cols_after if star_mid else cols).append((es[0], alias))
                 if k + 1 < end and buf[k] == S.ARGJOIN and buf[k + 1] == 0xC7:
                     # r37 P3 follow-up (review F1): '07 c7' directly after a
@@ -18267,8 +18733,9 @@ def _dec_statement(buf, syms):
         # r42-selgroup: GROUP BY is bf fc <n> fd [07 fc <n> fd]* after WHERE
         # and before ORDER BY. The INTO scanner used to skip bf and drop it.
         group_terms = []
-        # r303-groupwhere: the names GROUP BY introduces, for the WHERE order.
-        global _SQL_GROUP_NEW
+        # r303-groupwhere / r321-groupwhereext: the names GROUP BY / HAVING
+        # introduce (and share with WHERE), for the WHERE order.
+        global _SQL_GROUP_NEW, _SQL_GH_SHARED
         _group_mark = len(_SYM_SEEN)
         _group_already = set(_SYM_SEEN)
         if pos < end and buf[pos] == S.SQLSEL_GROUP_MARK:
@@ -18289,12 +18756,16 @@ def _dec_statement(buf, syms):
                                         stop_bytes=_IF_COND_STOP)
                 except Unsupported:
                     break
-                if len(mes) != 1 or mk >= end or buf[mk] != S.FD:
+                # r317-groupend: a continuation term that runs to statement
+                # end takes the reader-stripped closer the first term takes
+                # (oracle round317_cells s01-s04, s06: `GROUP BY 1, 2` ending
+                # an INSERT ... SELECT or a destination-less SELECT), as
+                # r229-sqlorder reads ORDER BY.
+                mk = _clause_group_close(buf, mk, end)
+                if len(mes) != 1 or mk is None:
                     break
-                pos = mk + 1
+                pos = mk
                 group_terms.append(mes[0])
-        _SQL_GROUP_NEW = _introduced(_SYM_SEEN[_group_mark:], _group_already,
-                                     _SYM_TABLE_HI)
         # r47-having: HAVING is `c0 fc <cond> fd`, between GROUP BY and ORDER
         # BY. With no c0 arm the INTO scanner skipped the group AND every
         # clause behind it, so the statement lifted without its HAVING and
@@ -18312,6 +18783,14 @@ def _dec_statement(buf, syms):
                 raise Unsupported("SQL HAVING unresolved")
             having_expr = hes[0]
             pos = hk
+        _gh_slice = _SYM_SEEN[_group_mark:]
+        _gh_excl = _introduced(_gh_slice, _group_already, _SYM_TABLE_HI)
+        _gh_all = _introduced(_gh_slice, _where_already, _SYM_TABLE_HI)
+        if _where_at >= 0:
+            _gh_excl = _without_spelled_earlier(buf, _where_at, syms, _gh_excl)
+            _gh_all = _without_spelled_earlier(buf, _where_at, syms, _gh_all)
+        _SQL_GROUP_NEW = _gh_excl
+        _SQL_GH_SHARED = _gh_all
         # ORDER BY section. r37 sql-closure: a comma-separated term list rides
         # 'c3 fc <term> fd [3c] (07 fc <term> fd [3c])*' — measured fresh
         # (oracle s0101-s0105) and on the 'ORDER BY 1 desc,2' carriers
@@ -19137,12 +19616,27 @@ def _dec_statement(buf, syms):
             # writes for junk behind the first name stay refused. The
             # joined names ride one Str so the shared tail (ADDITIVE gate,
             # emission) reads them unchanged.
-            if name in ("PROCEDURE", "INDEX") and ungrouped \
-                    and isinstance(es, Str) and es.text \
-                    and k < end and buf[k] == S.ARGJOIN:
-                names = [es.text]
+            # r317-proclist: behind PROCEDURE the list also joins
+            # unparenthesised expression groups, `fc <expr> fd`, in any slot
+            # (round317_cells e09-e13: 'SET PROCEDURE TO LOCFILE("qa"),
+            # LOCFILE("qb") ADDITIVE' = 47 2b 28 fc 43..ea16 fd 07 fc 43..ea16
+            # fd 01). Quoted and parenthesised groups stay refused.
+            def _proc_group(node, grouped):
+                return grouped and name == "PROCEDURE" \
+                    and not isinstance(node, (Str, Paren))
+            if name in ("PROCEDURE", "INDEX") and k < end \
+                    and buf[k] == S.ARGJOIN \
+                    and (ungrouped and isinstance(es, Str) and es.text
+                         or _proc_group(es, not ungrouped)):
+                names = [es.text if ungrouped else _emit(es)]
                 while k < end and buf[k] == S.ARGJOIN:
                     k += 1
+                    if name == "PROCEDURE" and k < end and buf[k] == S.FC:
+                        v, k, _u = dec_set_value(buf, k, end, syms, sid=buf[1])
+                        if not _proc_group(v, True):
+                            raise Unsupported("SET trailing bytes")
+                        names.append(_emit(v))
+                        continue
                     if k + 3 > end or buf[k] != S.STR:
                         raise Unsupported("SET trailing bytes")
                     n = S.u16(buf, k + 1)
@@ -19151,6 +19645,7 @@ def _dec_statement(buf, syms):
                     names.append(_payload_text(buf[k + 3:k + 3 + n]))
                     k += 3 + n
                 es = Str(", ".join(names))
+                ungrouped = True
             # r71-classlib: extra libraries on 07, then ALIAS 02, then IN 16.
             # ADDITIVE stays last, as the generic tail below already reads it.
             # Source order is IN then ALIAS then ADDITIVE; the wire stores
@@ -19244,8 +19739,19 @@ def _dec_statement(buf, syms):
             # compiler never produced. An EMPTY payload is the bare TO with an
             # operand slot the compiler spends anyway (PATH, TOPIC).
             if ungrouped and isinstance(es, Str):
+                if name == "PATH" and es.dq:
+                    if additive or '"' in es.text:
+                        raise Unsupported("SET PATH ungrouped double-quoted payload")
+                    return SetStmt('SET PATH TO "%s", ""' % es.text)
                 if not es.text:
                     return SetStmt("SET %s TO%s" % (name, additive))
+                if name == "PATH" and not additive:
+                    lead = _leading_ascii_ident(es.text)
+                    if lead and _set_path_needs_quote(lead, syms):
+                        if "'" not in es.text:
+                            return SetStmt("SET PATH TO '%s', ''" % es.text)
+                        if "]" not in es.text:
+                            return SetStmt("SET PATH TO [%s], ''" % es.text)
                 return SetStmt("SET %s TO %s%s" % (name, es.text, additive))
             return SetStmt("SET %s TO %s%s%s"
                            % (name, _emit(es), rollover + pair, additive))
@@ -19379,12 +19885,14 @@ def _dec_statement(buf, syms):
             pairs.append((lv, es[0]))
             if k == end:
                 scope = all_scope or (strip_all and not final_paren)
+                af = _replace_all_first(syms, scope, in_spec, None)
                 return ReplaceStmt(
                     pairs, all_scope=scope, in_spec=in_spec,
-                    all_first=_replace_all_first(syms, scope, in_spec, None),
+                    all_first=af,
                     while_cond=while_cond, scope_word=scope_word,
                     scope_count=scope_count, additive=additive,
-                    nooptimize=nooptimize)
+                    nooptimize=nooptimize,
+                    noopt_first=_replace_noopt_first(syms, nooptimize, scope, af))
             if buf[k] == S.REPLACE_NOOPTIMIZE and not nooptimize:
                 # r223-replacenoopt: NOOPTIMIZE rides ahead of the scope
                 # word (`REPLACE f WITH e NOOPTIMIZE [ALL|REST|NEXT|…]
@@ -19398,13 +19906,14 @@ def _dec_statement(buf, syms):
                     # value-byte retract case (an fd-less `…<expr> 03`)
                     # cannot arise here and final_paren must not fire.
                     scope = all_scope or strip_all
+                    af = _replace_all_first(syms, scope, in_spec, None)
                     return ReplaceStmt(
                         pairs, all_scope=scope, in_spec=in_spec,
-                        all_first=_replace_all_first(syms, scope, in_spec,
-                                                     None),
+                        all_first=af,
                         while_cond=while_cond, scope_word=scope_word,
                         scope_count=scope_count, additive=additive,
-                        nooptimize=True)
+                        nooptimize=True,
+                        noopt_first=_replace_noopt_first(syms, True, scope, af))
             if buf[k] == 0x03:
                 # ALL scope: forced 9/9 against stored 'REPLACE ... ALL' sources;
                 # round-28 W4: the byte may also PRECEDE a trailing FOR clause
@@ -19413,13 +19922,14 @@ def _dec_statement(buf, syms):
                 all_scope = True
                 k += 1
                 if k == end:
+                    af = _replace_all_first(syms, True, in_spec, None)
                     return ReplaceStmt(
                         pairs, all_scope=True, in_spec=in_spec,
-                        all_first=_replace_all_first(syms, True, in_spec,
-                                                     None),
+                        all_first=af,
                         while_cond=while_cond, scope_word=scope_word,
                         scope_count=scope_count, additive=additive,
-                        nooptimize=nooptimize)
+                        nooptimize=nooptimize,
+                        noopt_first=_replace_noopt_first(syms, nooptimize, True, af))
             if buf[k] == 0x24 and not all_scope and scope_word is None \
                     and not additive:
                 # r107-replace: REST scope rides the ALL slot
@@ -19460,9 +19970,16 @@ def _dec_statement(buf, syms):
                 fields_lo = min((i for i in _SYM_SEEN[pairs_mark:]
                                  if _SYM_TABLE_HI is not None and i > _SYM_TABLE_HI),
                                 default=None)
+                # r319-replaceallfor: cond_lo is the lowest symbol newly
+                # introduced by the FOR condition itself — exclude names the
+                # WITH expression already introduced ahead of FOR (oracle
+                # round319_cells e12).
+                before_cond = set(_SYM_SEEN)
                 with _sym_tap() as cond_tap:
                     fes, fk = _dec_expr(buf, k + 2, end, syms, stop_bytes=_IF_COND_STOP)
-                cond_lo = cond_tap.first_new()
+                cond_lo = min((i for i in cond_tap.idx
+                               if _SYM_TABLE_HI is not None and i > _SYM_TABLE_HI
+                               and i not in before_cond), default=None)
                 if len(fes) != 1:
                     raise Unsupported("REPLACE FOR clause unresolved")
                 if fk < end and buf[fk] == S.FD:
@@ -19492,8 +20009,17 @@ def _dec_statement(buf, syms):
                     # parenthesis, which is exactly what r47-replaceall's
                     # fd-precedes test says: here the byte before it is the
                     # condition's last operator, not an fd.
+                    # r320-parenforwhole: `REPLACE ALL qa WITH 1 FOR (qb > 0)`
+                    # interns ALL ahead of QA and no FOR (oracle round 311 r09).
+                    pcond = Paren(fes[0])
+                    all_first = _replace_all_first(
+                        syms, all_scope, in_spec, pcond, field_lo=field_lo,
+                        cond_lo=cond_lo) or _replace_all_first(
+                        syms, scope_word == "REST", in_spec, pcond, word="REST",
+                        field_lo=field_lo, cond_lo=cond_lo)
                     return ReplaceStmt(pairs, all_scope=all_scope,
-                                       for_cond=Paren(fes[0]), in_spec=in_spec,
+                                       for_cond=pcond, in_spec=in_spec,
+                                       all_first=all_first,
                                        while_cond=while_cond,
                                        scope_word=scope_word,
                                        scope_count=scope_count,
@@ -19510,7 +20036,7 @@ def _dec_statement(buf, syms):
                     while_cond=while_cond, scope_word=scope_word,
                     scope_count=scope_count, additive=additive,
                     nooptimize=nooptimize, all_first=all_first,
-                    fields_lo=fields_lo,
+                    fields_lo=fields_lo, cond_lo=cond_lo,
                     for_before_all=_replace_for_before_all(
                         syms, scope, fes[0], nooptimize=nooptimize,
                         additive=additive, scope_word=scope_word,
@@ -19519,7 +20045,7 @@ def _dec_statement(buf, syms):
                         syms, fes[0], in_spec, all_scope=scope,
                         all_first=all_first, nooptimize=nooptimize,
                         additive=additive, scope_word=scope_word,
-                        while_cond=while_cond),
+                        while_cond=while_cond, cond_lo=cond_lo),
                     noopt_first=_replace_noopt_first(
                         syms, nooptimize, scope, all_first),
                     noopt_after_for=_replace_noopt_after_for(
@@ -20265,13 +20791,25 @@ def _dec_statement(buf, syms):
                 and while_cond is None and not nooptimize and count is None):
             in_before_all = _delete_in_before_all(alias, syms)
         while_bracket = None
-        if cond is None and while_cond is not None and scope is None \
-                and count is None and alias is None and not nooptimize:
-            while_bracket = _delete_while_bracket(syms, while_cond)
+        while_before_for = False
+        if while_cond is not None and scope is None and count is None \
+                and alias is None and not nooptimize:
+            if cond is None:
+                while_bracket = _delete_while_bracket(syms, while_cond)
+            elif _SYM_TABLE_HI is not None and "FOR" not in syms:
+                # r320-bracketext: `DELETE WHILE w FOR c` puts WHILE at the
+                # first free slot with no FOR entry (oracle round 312 qw05).
+                w_slot = _SYM_TABLE_HI + 1
+                while _spelled_earlier(syms, w_slot) or _claimed_earlier(w_slot):
+                    w_slot += 1
+                if _unclaimed_new_index(syms, "WHILE") == w_slot:
+                    while_before_for = True
+                    while_bracket = _delete_while_bracket(syms, while_cond)
         return DeleteScopeStmt(scope or "", count, cond=cond, alias=alias,
                                while_cond=while_cond, nooptimize=nooptimize,
                                in_before_all=in_before_all,
-                               bracket_word=bracket, while_bracket=while_bracket)
+                               bracket_word=bracket, while_bracket=while_bracket,
+                               while_before_for=while_before_for)
     if lead == S.ERASE_LEAD:
         # ERASE — two measured operand spellings, then an optional clause tail.
         #
@@ -20552,6 +21090,21 @@ def _dec_statement(buf, syms):
                 if t >= end or buf[t] != S.ON_SELECTION_OF:
                     raise Unsupported("ON SELECTION kind 0xbc unmeasured")
                 t += 1
+                if t < end and buf[t] == S.FC:
+                    # r317-onselpad: an OF menu the source parenthesises is
+                    # its own group with the 03 postfix, `c3 fc <expr> 03 fd`
+                    # (round317_cells o18 'OF (m.qm)'). A bare, quoted or
+                    # other system menu keeps the refusal.
+                    es, k = _dec_expr(buf, t + 1, end, syms,
+                                      stop_bytes=_IF_COND_STOP)
+                    if len(es) != 1 or not isinstance(es[0], Paren) \
+                            or k >= end or buf[k] != S.FD:
+                        raise Unsupported("ON SELECTION kind 0xbc unmeasured")
+                    menu = _emit(es[0])
+                    t = k + 1
+                    handler, t = _on_handler_text(buf, t, end)
+                    return OnStmt("SELECTION PAD", handler, popup=pad,
+                                  of_menu=menu)
                 if t + 2 > end or buf[t] != S.MENU_BAR_ID_MARK:
                     raise Unsupported("ON SELECTION kind 0xbc unmeasured")
                 menu = S.MENU_POPUP_IDS.get(buf[t + 1])
@@ -20928,104 +21481,146 @@ def _dec_statement(buf, syms):
             t = tk + 1
         else:
             raise Unsupported("statement lead 0x69")
-        kw = None
-        if t < end:
-            kw = S.ALTER_TABLE_KEYWORDS.get(buf[t])
-        if kw is None:
-            raise Unsupported("ALTER TABLE keyword 0x%02x unmeasured"
-                              % buf[t] if t < end else "ALTER TABLE truncated")
-        t += 1
-        column_word = t < end and buf[t] == 0xD5
-        if column_word:
+        # r317-alterchain: one ALTER TABLE carries several ADD / ALTER / DROP
+        # COLUMN clauses back to back, each `<kw> d5 ...` in source order
+        # (oracle round317_cells a01-a07, a35-a37), and a column clause may
+        # end in DEFAULT `0e fc <expr> [fd]`, behind NULL when both are
+        # written (a08-a11, a27-a29, a33); the group's closer is stripped at
+        # statement end and present ahead of a next clause (a29).
+        clauses = []
+        while True:
+            kw = None
+            if t < end:
+                kw = S.ALTER_TABLE_KEYWORDS.get(buf[t])
+            if kw is None:
+                raise Unsupported("ALTER TABLE keyword 0x%02x unmeasured"
+                                  % buf[t] if t < end else "ALTER TABLE truncated")
             t += 1
-        elif not (kw == "ADD" and t + 3 <= end and buf[t] == S.SYM):
-            # r222-altnocolumn: ADD without the COLUMN word spends a bare
-            # symbol column; ALTER or DROP without it, and a grouped column
-            # without it, stay refused.
-            raise Unsupported("ALTER TABLE COLUMN clause missing")
-        if t + 3 <= end and buf[t] == S.SYM:
-            col = _sym(syms, S.u16(buf, t + 1))
-            t += 3
-        elif column_word and t < end and buf[t] == S.FC:
-            # r49-valsweep: the column name is a name EXPRESSION as readily as
-            # a name — `ALTER TABLE (m.a) ADD COLUMN (m.b) M` groups both
-            ces, ck = _dec_expr(buf, t + 1, end, syms, stop_bytes=_IF_COND_STOP)
-            if len(ces) != 1 or ck >= end or buf[ck] != S.FD:
-                raise Unsupported("ALTER TABLE column missing")
-            col = _emit(ces[0])
-            t = ck + 1
-        else:
-            raise Unsupported("ALTER TABLE column missing"
-                              if column_word
-                              else "ALTER TABLE COLUMN clause missing")
-        if kw in S.ALTER_TABLE_BARE_KEYWORDS:
-            # DROP COLUMN spends the column and nothing else. A type or
-            # NOVALIDATE tail falls to the trailing-bytes refusal below.
-            typ = None
-        elif t < end and buf[t] in (S.STR, S.STR2):
-            n = S.u16(buf, t + 1)
-            if t + 3 + n > end:
-                raise Unsupported("ALTER TABLE type truncated")
-            typ = _payload_text(buf[t + 3:t + 3 + n])
-            t += 3 + n
-        else:
-            raise Unsupported("ALTER TABLE type missing")
-        widths = []
-        if t < end and buf[t] == 0x02:
-            # width/decimal group, the CREATE CURSOR field-argument grammar
-            t += 1
-            while True:
-                if t >= end or buf[t] != S.FC:
-                    raise Unsupported("ALTER TABLE width group unresolved")
-                wes, wk = _dec_expr(buf, t + 1, end, syms,
-                                    stop_bytes=_IF_COND_STOP)
-                if len(wes) != 1:
-                    raise Unsupported("ALTER TABLE width group unresolved")
-                wk += 1 if wk < end and buf[wk] == S.FD else 0
-                widths.append(wes[0])
-                if wk < end and buf[wk] == S.ARGJOIN:
-                    t = wk + 1
-                    continue
-                t = wk
-                break
-            if t >= end or buf[t] != 0x03:
-                raise Unsupported("ALTER TABLE width group unterminated")
-            t += 1
-        if not column_word:
-            # r222-altnocolumn: the carried envelope is a sized type and
-            # nothing else — a bare or empty type, and any tail behind the
-            # widths (NULL included), stay refused.
-            if not typ or not widths or t != end:
+            if (kw == "DROP" and not clauses and t + 6 <= end
+                    and buf[t:t + 3] == b"\xcc\x17\xca" and buf[t + 3] == S.SYM):
+                # r317-alterchain: DROP FOREIGN KEY TAG <tag> [SAVE] is
+                # `c2 cc 17 ca f7 <tag> [25]` (oracle round317_cells a17,
+                # a18); it ends the statement. The other DROP words (UNIQUE
+                # TAG d3, PRIMARY KEY cb 17, CHECK cd) stay refused.
+                tag = _sym(syms, S.u16(buf, t + 4))
+                t += 6
+                save = t < end and buf[t] == 0x25
+                if save:
+                    t += 1
+                if t != end:
+                    raise Unsupported("ALTER TABLE trailing bytes")
+                return AlterTableStmt(table, kw, None, None, [], fk_tag=tag,
+                                      fk_save=save)
+            column_word = t < end and buf[t] == 0xD5
+            if column_word:
+                t += 1
+            elif not (kw == "ADD" and t + 3 <= end and buf[t] == S.SYM):
+                # r222-altnocolumn: ADD without the COLUMN word spends a bare
+                # symbol column; ALTER or DROP without it, and a grouped column
+                # without it, stay refused.
                 raise Unsupported("ALTER TABLE COLUMN clause missing")
-            return AlterTableStmt(table, kw, col, typ, widths, False, None,
-                                  False)
-        null = False
-        nextvalue = None
-        if (kw == "ALTER" and not widths and typ == "I"
-                and t < end and buf[t] == 0xD8):
-            # r222-altautoinc: AUTOINC NEXTVALUE behind a size-less I
-            # ALTER COLUMN — the CREATE-field d8/d4 pair. Bare AUTOINC, a
-            # missing NEXTVALUE group, STEP, the pair under ADD, NULL on
-            # either side, and sized or non-I types all compile but stay
-            # refused: no carrier holds them.
-            t += 1
-            if t >= end or buf[t] != 0xD4:
-                raise Unsupported("ALTER TABLE trailing bytes")
-            if t + 1 >= end or buf[t + 1] != S.FC:
-                raise Unsupported("ALTER TABLE trailing bytes")
-            ves, vk = _dec_expr(buf, t + 2, end, syms,
-                                stop_bytes=_IF_COND_STOP)
-            if len(ves) != 1:
-                raise Unsupported("ALTER TABLE trailing bytes")
-            vk += 1 if vk < end and buf[vk] == S.FD else 0
-            nextvalue = ves[0]
-            t = vk
-        elif t < end and buf[t] == 0xD6:
-            null = True
-            t += 1
+            if t + 3 <= end and buf[t] == S.SYM:
+                col = _sym(syms, S.u16(buf, t + 1))
+                t += 3
+            elif column_word and t < end and buf[t] == S.FC:
+                # r49-valsweep: the column name is a name EXPRESSION as readily as
+                # a name — `ALTER TABLE (m.a) ADD COLUMN (m.b) M` groups both
+                ces, ck = _dec_expr(buf, t + 1, end, syms, stop_bytes=_IF_COND_STOP)
+                if len(ces) != 1 or ck >= end or buf[ck] != S.FD:
+                    raise Unsupported("ALTER TABLE column missing")
+                col = _emit(ces[0])
+                t = ck + 1
+            else:
+                raise Unsupported("ALTER TABLE column missing"
+                                  if column_word
+                                  else "ALTER TABLE COLUMN clause missing")
+            if kw in S.ALTER_TABLE_BARE_KEYWORDS:
+                # DROP COLUMN spends the column and nothing else. A type or
+                # NOVALIDATE tail falls to the trailing-bytes refusal below.
+                typ = None
+            elif t < end and buf[t] in (S.STR, S.STR2):
+                n = S.u16(buf, t + 1)
+                if t + 3 + n > end:
+                    raise Unsupported("ALTER TABLE type truncated")
+                typ = _payload_text(buf[t + 3:t + 3 + n])
+                t += 3 + n
+            else:
+                raise Unsupported("ALTER TABLE type missing")
+            widths = []
+            if t < end and buf[t] == 0x02:
+                # width/decimal group, the CREATE CURSOR field-argument grammar
+                t += 1
+                while True:
+                    if t >= end or buf[t] != S.FC:
+                        raise Unsupported("ALTER TABLE width group unresolved")
+                    wes, wk = _dec_expr(buf, t + 1, end, syms,
+                                        stop_bytes=_IF_COND_STOP)
+                    if len(wes) != 1:
+                        raise Unsupported("ALTER TABLE width group unresolved")
+                    wk += 1 if wk < end and buf[wk] == S.FD else 0
+                    widths.append(wes[0])
+                    if wk < end and buf[wk] == S.ARGJOIN:
+                        t = wk + 1
+                        continue
+                    t = wk
+                    break
+                if t >= end or buf[t] != 0x03:
+                    raise Unsupported("ALTER TABLE width group unterminated")
+                t += 1
+            if not column_word:
+                # r222-altnocolumn: the carried envelope is a sized type and
+                # nothing else — a bare or empty type, and any tail behind the
+                # widths (NULL included), stay refused.
+                if clauses or not typ or not widths or t != end:
+                    raise Unsupported("ALTER TABLE COLUMN clause missing")
+                return AlterTableStmt(table, kw, col, typ, widths, False, None,
+                                      False)
+            null = False
+            nextvalue = None
+            if (kw == "ALTER" and not widths and typ == "I"
+                    and t < end and buf[t] == 0xD8):
+                # r222-altautoinc: AUTOINC NEXTVALUE behind a size-less I
+                # ALTER COLUMN — the CREATE-field d8/d4 pair. Bare AUTOINC, a
+                # missing NEXTVALUE group, STEP, the pair under ADD, NULL on
+                # either side, and sized or non-I types all compile but stay
+                # refused: no carrier holds them.
+                t += 1
+                if t >= end or buf[t] != 0xD4:
+                    raise Unsupported("ALTER TABLE trailing bytes")
+                if t + 1 >= end or buf[t + 1] != S.FC:
+                    raise Unsupported("ALTER TABLE trailing bytes")
+                ves, vk = _dec_expr(buf, t + 2, end, syms,
+                                    stop_bytes=_IF_COND_STOP)
+                if len(ves) != 1:
+                    raise Unsupported("ALTER TABLE trailing bytes")
+                vk += 1 if vk < end and buf[vk] == S.FD else 0
+                nextvalue = ves[0]
+                t = vk
+            elif t < end and buf[t] == 0xD6:
+                null = True
+                t += 1
+
+            default = None
+            if (nextvalue is None and typ is not None and t + 1 < end
+                    and buf[t] == 0x0E and buf[t + 1] == S.FC):
+                des, dk = _dec_expr(buf, t + 2, end, syms,
+                                    stop_bytes=_IF_COND_STOP)
+                if len(des) != 1:
+                    raise Unsupported("ALTER TABLE trailing bytes")
+                if dk < end and buf[dk] == S.FD:
+                    dk += 1
+                default = des[0]
+                t = dk
+            clauses.append(AlterTableStmt(table, kw, col, typ, widths, null,
+                                          nextvalue, default=default))
+            if (t + 1 < end and buf[t] in S.ALTER_TABLE_KEYWORDS
+                    and buf[t + 1] == 0xD5):
+                continue
+            break
         if t != end:
             raise Unsupported("ALTER TABLE trailing bytes")
-        return AlterTableStmt(table, kw, col, typ, widths, null, nextvalue)
+        clauses[0].more = clauses[1:]
+        return clauses[0]
     if lead == 0x2F:
         # MODIFY <kind> [<name>] [clauses]. The byte behind the lead names the
         # subcommand and nothing else: r76-modify authored every MODIFY VFP9
@@ -21646,6 +22241,10 @@ def _dec_statement(buf, syms):
                     and buf[t + 1] in S.FILE_TYPE_WORDS and t + 2 == end:
                 return CommandLine("IMPORT FROM %s TYPE %s"
                                    % (name, S.FILE_TYPE_WORDS[buf[t + 1]]))
+            if t + 1 == end and buf[t] in S.IMPORT_BARE_TYPE_WORDS:
+                # r317-importbare: the type word with no TYPE keyword
+                return CommandLine("IMPORT FROM %s %s"
+                                   % (name, S.IMPORT_BARE_TYPE_WORDS[buf[t]]))
         raise Unsupported("statement lead 0x57")
     if lead == S.JOIN_LEAD:
         # r50-leadsweep: `JOIN WITH <alias> TO <file> FOR <cond>` — WITH is the
@@ -21846,8 +22445,17 @@ def _dec_statement(buf, syms):
         # (r89-updateset).
         table, t = _r50_operand(buf, 1, end, syms, "UPDATE")
         src = None
+        alias = None
         if t < end and buf[t] == S.FROM_MARK:
             src, t = _r50_operand(buf, t + 1, end, syms, "UPDATE FROM")
+            if t + 4 <= end and buf[t] == 0x51 and buf[t + 1] == S.SYM:
+                # r317-updalias: the FROM source's alias rides `51 f7 <alias>`
+                # behind it, the SELECT column-alias unit (oracle
+                # round317_cells s15-s20, s36: `FROM (m.s) x` and `FROM (m.s)
+                # AS x` are one frame, FROM written first or last).
+                alias_idx = S.u16(buf, t + 2)
+                alias = _sym(syms, alias_idx)
+                t += 4
         if t >= end or buf[t] != S.SQL_SET_MARK:
             raise Unsupported("UPDATE SET clause missing")
         t += 1
@@ -21907,7 +22515,15 @@ def _dec_statement(buf, syms):
         # source recompiles to a shifted table (matrix referee: all 17
         # FROM rows). The emission keeps the author's order, recovered
         # from the section table.
-        from_first = _update_from_first(syms, table, src, col_idxs)
+        if alias is None:
+            from_first = _update_from_first(syms, table, src, col_idxs)
+        else:
+            # r317-updalias: the alias is the FROM clause's own entry. Written
+            # first, FROM numbers it ahead of every SET column (s18); written
+            # last, a SET value naming the alias numbers it behind the first
+            # column (s15, s19, s36).
+            from_first = bool(col_idxs) and alias_idx < min(col_idxs)
+            src = "%s %s" % (src, alias)
         if from_first and src is not None:
             line = "UPDATE %s FROM %s SET %s" % (table, src, ", ".join(sets))
         else:
@@ -22236,6 +22852,23 @@ def _blank_or_payload(line):
     return line != "" or line.startswith(VERBATIM_MARK)
 
 
+def _restore_jump_high_byte(st):
+    """r317-jumpfd: a frame whose jump word ends the statement and whose target
+    sits in fd00..fdff ends on `fd fe`, and the reader takes that fd as part of
+    the terminator. The statement's declared length says it did (prefix 2 +
+    stream + fd + fe), so on the measured jump frames — DO CASE, CASE, IF,
+    ELSE, each ending `f9 05 <lo>` — the fd is put back as the word's high
+    byte (round317_cells o32/o33 ENDCASE at 0xfd0f / 0xfd02, o35/o36 ENDIF at
+    0xfd05 / 0xfd1a). Statement-level decoding never sees a short word."""
+    s = st.stream
+    if (st.text is None and len(s) >= 4 and s[-3] == S.INT16
+            and s[-2] == 0x05 and getattr(st, "declared", None) == len(s) + 4
+            and (s[0] in (S.CASE_CLAUSE, S.IF_LEAD, S.ELSE_LEAD)
+                 or (s[0] == S.DO_CASE_LEAD and s[1] == S.DO_CASE_FRAME_MARK))):
+        return _dc_replace(st, stream=s + bytes([S.FD]))
+    return st
+
+
 def lift_section(sec, syms_override=None, keep_marks=False):
     """Lift one Section into canonical source lines; raises Unsupported outside the slice.
 
@@ -22303,8 +22936,8 @@ def lift_section(sec, syms_override=None, keep_marks=False):
             _SYM_CLAIMED = set()
             _SQL_DISTINCT_N = 0
             _SQL_DISTINCT_NAMES = _sql_distinct_names(sec.statements, eff)
-        out, _ = _walk_block(sec.statements, 0, len(sec.statements), eff,
-                             code_base=code_base)
+        stmts = [_restore_jump_high_byte(st) for st in sec.statements]
+        out, _ = _walk_block(stmts, 0, len(stmts), eff, code_base=code_base)
     finally:
         _SQL_DISTINCT_PLAN = prev_plan
         _MENU_SHIFTED_BLOCK = outer
@@ -22344,6 +22977,10 @@ def _sql_distinct_prepass(sec, eff, code_base):
 
 def _class_header_line(ident):
     line = "DEFINE CLASS %s AS %s" % (ident.name, ident.as_base)
+    if getattr(ident, "of_lib", ""):
+        # r323-classof: `<base>:<lib>` in the class directory comes from
+        # `DEFINE CLASS <name> AS <base> OF <lib>` (oracle round323_cells c01-c06).
+        line += " OF %s" % ident.of_lib
     if ident.olepublic:
         line += " OLEPUBLIC"
     return line
@@ -23278,6 +23915,41 @@ def _index_placement(mod, secs, inits):
         return None
     entries = _member_directory(mod.data, secs[first - 1].end + 2,
                                 inits[0].offset)
+    leads = (bytes([S.CLASS_INIT_METHOD]),
+             bytes([S.CLASS_INIT_PROTECTED]),
+             bytes([S.CLASS_INIT_HIDDEN]))
+    if not entries:
+        # r323-nodebugplace: NODEBUG class modules omit the method-name
+        # directory, but class-init registration records still store exact
+        # 1-based ordinals into secs[1..first-1] (oracle round323_cells
+        # n02_between_classes_nodebug). Place free procedures between classes in
+        # source order whenever the indices strictly increase within a
+        # standalone module's procedure region.
+        per, owner, flat = [], {}, []
+        for ci, sec in enumerate(inits):
+            ks = []
+            for st in sec.statements:
+                if st.stream[:1] not in leads or len(st.stream) < 7:
+                    continue
+                n = int.from_bytes(st.stream[3:7], "little")
+                if not 1 <= n < first:
+                    return None
+                ks.append(n)
+                owner[n] = ci
+                flat.append(n)
+            per.append(ks)
+        if not flat or flat != sorted(set(flat)):
+            return None
+        hi_idx = max(flat)
+        if first - 1 > hi_idx + 1:
+            return None
+        free = [k for k in range(1, hi_idx) if k not in owner]
+        if not free:
+            return None
+        walk = [(secs[k], "_p%d" % k, owner.get(k))
+                for k in range(1, first)
+                if k in owner or not secs[k].is_empty]
+        return [[secs[k] for k in ks] for ks in per], walk
     at = {sec.offset: k for k, sec in enumerate(secs)}
     # r306b-dirbase: the entry's u32 counts from 37 bytes ahead of the first
     # code section, not from a fixed 40: a u16 module's first section at 77
@@ -23293,9 +23965,6 @@ def _index_placement(mod, secs, inits):
         bound[k] = (name, member, cls)
     if len(bound) != first - 1:
         return None
-    leads = (bytes([S.CLASS_INIT_METHOD]),
-             bytes([S.CLASS_INIT_PROTECTED]),
-             bytes([S.CLASS_INIT_HIDDEN]))
     per, owner, flat = [], {}, []
     for ci, sec in enumerate(inits):
         ks = []
@@ -23977,9 +24646,33 @@ def _emit_vfp_string(text, dq):
         return "'" + text + "'"
     if "[" not in text and "]" not in text:
         return "[" + text + "]"
+    if dq and _PAYLOAD_CODEC == "gbk" and all(ord(c) < 256 for c in text):
+        # r319-gbkquote: on ACP-936 (GBK tables), a high byte 0x81..0xFE pairs
+        # with a following `"` (0x22) inside a double-quoted literal, so the
+        # lexer does not close the string there and compiles it to one d9
+        # literal (oracle round319_cells s07_gbk_b4_dq_probe).
+        # Emit `"..."` only when GBK lead-byte stepping leaves zero
+        # standalone `"` and ends on a pair boundary.
+        k = 0
+        n = len(text)
+        ok_gbk_dq = True
+        while k < n:
+            b = ord(text[k])
+            if 0x81 <= b <= 0xFE:
+                if k + 1 >= n:
+                    ok_gbk_dq = False
+                    break
+                k += 2
+            elif b == 0x22:
+                ok_gbk_dq = False
+                break
+            else:
+                k += 1
+        if ok_gbk_dq:
+            return '"' + text + '"'
     # No delimiter spells this payload — a quote, an apostrophe and a bracket
-    # all occur in it (gridtree.vcx KeyPress charset). VFP cannot write it as
-    # one literal at all, so the CHR() chain is the only source that compiles.
+    # all occur in it. VFP cannot write it as one literal at all, so the CHR()
+    # chain is the only source that compiles.
     return " + ".join(
         ("CHR(%d)" % ord(c)) if ord(c) < 256 else _emit_vfp_string(c, dq)
         for c in text) or "''"
@@ -24197,14 +24890,31 @@ def _emit(node):
                 node.width, node.decimals, node.marked, v)
             if synthesised is not None:
                 return synthesised
-            # r306-powfold: a power folds to `fa 0a <left decimals> <v> cc`
-            # whatever its operands, so an integral value under fa 0a 00 cc is
-            # written back as `v^1` (oracle round306_cells: `(32766^1)`,
-            # `32766^1`, `(0032766^1)` and `(2**1)` store one frame per value;
-            # measured to 2^53 - 1, `(9007199254740991^1)`).
+            # r306-powfold / r321-powfoldbig: a power folds to `fa 0a <left
+            # decimals> <v> cc` whatever its operands. Below 2^53 an integer
+            # writes back as `v^1` (oracle round306_cells). At or above 2^53,
+            # exact powers of 10 write back as `10^k` (or `(-10)^k` for odd k)
+            # because VFP9's `pow(10, k)` matches IEEE `1e+k` bit-exact while
+            # its `1e+27` literal parser lands 1 ULP low (oracle round321_cells
+            # p01-p16); other marked width-10 0-dec floats write back as
+            # `<repr>^1` / `(<repr>)^1`.
             if (node.marked and node.width == 10 and node.decimals == 0
-                    and _math.isfinite(v) and v == int(v) and abs(v) < 2 ** 53):
-                return "%d^1" % v
+                    and _math.isfinite(v)):
+                if v == int(v) and abs(v) < 2 ** 53:
+                    return "%d^1" % v
+                if abs(v) >= 2 ** 53:
+                    k10 = round(_math.log10(abs(v)))
+                    if 16 <= k10 <= 308 and abs(v) == float("1e%d" % k10):
+                        if v > 0:
+                            return "10^%d" % k10
+                        if k10 % 2 == 1:
+                            return "(-10)^%d" % k10
+                    return "%r^1" % v if v > 0 else "(%r)^1" % v
+            if (not node.marked and node.width == 11 and node.decimals == 0
+                    and _math.isfinite(v) and v <= -(2 ** 53)):
+                k10 = round(_math.log10(-v))
+                if 16 <= k10 <= 308 and -v == float("1e%d" % k10):
+                    return "-(10^%d)" % k10
             return node.spelling
         return "(%s)" % s if node.marked else s
     if isinstance(node, ByrefMemberPath):
@@ -24396,6 +25106,15 @@ def _emit(node):
         return (node.prefix + " " if node.prefix else "") + node.text
     if isinstance(node, Bin):
         p = _PREC[node.op]
+        if (node.op in ("=", "==") and isinstance(node.r, Not)
+                and not (isinstance(node.r.x, Bin) and node.r.x.op == "IN"
+                         and isinstance(node.r.x.r, InList))):
+            # r321-notrhs: VFP9 parses `a = !b` and `a == !b` with NO `03`
+            # paren byte (oracle round321_cells n01, n04, n08, n12-n14,
+            # n16-n17, n21), while `a = (NOT b)` emits `03` (n03) and
+            # `a = NOT b` or `a != !b` fails compilation (n02, n05-n07, n19).
+            return "%s %s %s" % (_side(node.l, p), node.op,
+                                 _emit_bang_not(node.r))
         return "%s %s %s" % (_side(node.l, p), node.op, _side(node.r, p + 1))
     if isinstance(node, ShortCircuit):
         # r37 sql-closure: precedence-aware left side, symmetric with the
@@ -24425,6 +25144,15 @@ def _emit(node):
     raise Unsupported(f"emitter node {type(node).__name__}")
 
 
+def _emit_bang_not(node):
+    """Render a Not chain with `!` for `r321-notrhs` (`a = !b`, `a = !!b`)."""
+    if isinstance(node, Not) and not (
+            isinstance(node.x, Bin) and node.x.op == "IN"
+            and isinstance(node.x.r, InList)):
+        return "!" + _emit_bang_not(node.x)
+    return _side(node, 3)
+
+
 def _emit_select_col(e):
     """One SELECT-list column. A negated column spells `!`: the word NOT in
     field position makes the compiler intern a dead NOT symbol (r205-row2
@@ -24448,6 +25176,13 @@ def _forces_paren(node, min_prec):
 def _side(node, min_prec):
     """Render a child, parenthesizing when its own precedence is below what this slot demands.
     Explicit Paren nodes always render with their parens (they carry measured provenance)."""
+    if isinstance(node, Mod) and min_prec > 6:
+        # r319-modcall: `MOD(a, b)` and `a % b` share `43 <a> <b> 47` with no
+        # `03` paren byte. Inside a slot needing prec > 6 (`*`, `/`, `^`, unary
+        # `-`), wrapping `%` in parens emits a phantom `03` byte (oracle
+        # round319_cells m01-m06, m11). Spelling `MOD(a, b)`
+        # needs no parens at all.
+        return "MOD(%s, %s)" % (_emit(node.a), _emit(node.b))
     txt = _emit(node)
     if not _forces_paren(node, min_prec):
         return txt
@@ -24527,7 +25262,9 @@ def _emit_line(ast):
         return "STORE %s TO %s" % (_emit(ast.expr), ", ".join(_emit(t) for t in ast.targets))
     if isinstance(ast, Print):
         head = "??" if ast.ee else "?"
-        line = (head + " " + ", ".join(_emit(a) for a in ast.args)).rstrip()
+        line = (head + " " + ", ".join(
+            _emit(a) + (" AT " + _emit(ast.arg_at[i]) if i in ast.arg_at else "")
+            for i, a in enumerate(ast.args))).rstrip()
         if ast.at is not None:
             line += " AT " + _emit(ast.at)
         return line
@@ -24539,10 +25276,7 @@ def _emit_line(ast):
             of_lib = entry[3] if len(entry) > 3 else None
             if pack:
                 dims, close = pack
-                # measured per-declarator spelling: the closer byte records whether
-                # the source used '( ... )' (03) or '[ ... ]' (16); see dec side
-                o, c = ("(", ")") if close == ")" else ("[", "]")
-                txt = "%s%s%s%s" % (n, o, ", ".join(dims), c)
+                txt = _dims_text(n, dims, close)
             else:
                 txt = n
             if typ:
@@ -24817,12 +25551,19 @@ def _emit_line(ast):
             out += " " + ast.kind
             if ast.target is not None:
                 out += " " + _emit(ast.target)
-        if ast.cond is not None:
-            out += " FOR " + _emit_delete_cond(ast)
-        if ast.while_cond is not None:
+        if getattr(ast, "while_before_for", False) and ast.while_cond is not None:
             out += " WHILE " + (_emit_bracket_lead(ast.while_cond)
                                 if getattr(ast, "while_bracket", None)
                                 else _emit(ast.while_cond))
+            if ast.cond is not None:
+                out += " FOR " + _emit_delete_cond(ast)
+        else:
+            if ast.cond is not None:
+                out += " FOR " + _emit_delete_cond(ast)
+            if ast.while_cond is not None:
+                out += " WHILE " + (_emit_bracket_lead(ast.while_cond)
+                                    if getattr(ast, "while_bracket", None)
+                                    else _emit(ast.while_cond))
         if ast.alias is not None:
             out += " IN " + ast.alias
         if ast.nooptimize:
@@ -24943,7 +25684,7 @@ def _emit_line(ast):
             # r305-forahead: FOR stood ahead of the fields, IN after them
             # (r312-inahead: or ahead of them, behind the FOR)
             text = ("REPLACE " + (lead + " " if lead else "") + "FOR "
-                    + _emit(ast.for_cond) + " "
+                    + _emit_replace_for(ast) + " "
                     + ("IN " + str(ast.in_spec) + " "
                        if getattr(ast, "in_ahead", None) == "for" else "")
                     + body)
@@ -25453,6 +26194,8 @@ def _emit_line(ast):
                 "VALIDATE DATABASE",
                 # r139-close: the CLOSE bank's DEBUGGER word
                 "CLOSE DEBUGGER",
+                # r317-closealt: the CLOSE bank's ALTERNATE word
+                "CLOSE ALTERNATE",
                 "READ", "REINDEX", "REINDEX COMPACT",
                 "WAIT", "DEBUG",
                 "CONTINUE", "LIST", "ENDTEXT", "ENDEACH", "ENDPRINTJOB",
@@ -25911,17 +26654,23 @@ def _emit_line(ast):
         return text
     if isinstance(ast, AlterTableStmt):
         table = ast.table if isinstance(ast.table, str) else _emit(ast.table)
-        text = "ALTER TABLE %s %s %s%s" % (
-            table, ast.action, "COLUMN " if ast.column_word else "",
-            ast.column)
-        if ast.type is not None:
-            text += " " + ast.type
-        if ast.widths:
-            text += "(%s)" % ", ".join(_emit(w) for w in ast.widths)
-        if ast.null:
-            text += " NULL"
-        if ast.nextvalue is not None:
-            text += " AUTOINC NEXTVALUE %s" % _emit(ast.nextvalue)
+        if ast.fk_tag is not None:
+            return "ALTER TABLE %s DROP FOREIGN KEY TAG %s%s" % (
+                table, ast.fk_tag, " SAVE" if ast.fk_save else "")
+        text = "ALTER TABLE " + table
+        for c in [ast] + ast.more:
+            text += " %s %s%s" % (c.action, "COLUMN " if c.column_word else "",
+                                  c.column)
+            if c.type is not None:
+                text += " " + c.type
+            if c.widths:
+                text += "(%s)" % ", ".join(_emit(w) for w in c.widths)
+            if c.null:
+                text += " NULL"
+            if c.nextvalue is not None:
+                text += " AUTOINC NEXTVALUE %s" % _emit(c.nextvalue)
+            if c.default is not None:
+                text += " DEFAULT %s" % _emit(c.default)
         return text
     if isinstance(ast, ModifyStmt):
         text = "MODIFY " + ast.kind

@@ -38,9 +38,25 @@ def methods_bytes_from_objcode(code: bytes, codec: str | None = None) -> bytes:
         try:
             raw = ("\n".join(lines) + "\n").encode("gbk")
         except UnicodeEncodeError as exc:
-            raise lifter.Unsupported(
-                "METHODS source not encodable in one codepage (%s)"
-                % exc.reason) from None
+            if codec is not None:
+                # r323-loginfallback: when a table code-page decode produces
+                # Unicode CJK alongside raw latin-1 fallback bytes (e.g. 0x80
+                # in an obfuscated string beside GBK strings, oracle
+                # round323_cells m01-m02), re-lift
+                # under the lossless latin-1 byte carrier (`codec=None`) so
+                # every original byte is restored verbatim.
+                try:
+                    m_raw = container.parse(code, codec=None)
+                    lines_raw = lifter.lift_program(m_raw)
+                    raw = codepage.prg_bytes(lines_raw)
+                except UnicodeEncodeError as exc2:
+                    raise lifter.Unsupported(
+                        "METHODS source not encodable in one codepage (%s)"
+                        % exc2.reason) from None
+            else:
+                raise lifter.Unsupported(
+                    "METHODS source not encodable in one codepage (%s)"
+                    % exc.reason) from None
     return raw.replace(b"\n", b"\r\n")
 
 

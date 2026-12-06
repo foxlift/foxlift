@@ -3,6 +3,13 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 0.9.7 — 2026-12-06
+
+- Recover SQL subqueries inside conditional expressions, UNION ordering, HAVING clauses, UPDATE aliases and chained ALTER TABLE operations.
+- Preserve comparisons across object and array references, large folded powers, negation and clause order in record operations.
+- Reconstruct class library references and procedure placement in modules built without debug information. Recover more form methods containing mixed text encodings.
+- Preserve SET PATH quoting and handle additional DO FORM, parameter, cursor and control-flow statements.
+
 ## 0.9.6 — 2026-12-04
 
 Member chains that run through an array element holding an object. Each rule was measured with

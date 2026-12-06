@@ -173,6 +173,25 @@ class ClassIdentity:
     olepublic: bool
     methods: list[str] = field(default_factory=list)
     method_vis: list[str] = field(default_factory=list)
+    of_lib: str = ""
+
+
+def _base_and_lib(raw: bytes) -> tuple[str, str] | None:
+    """Parse `<base>` or `<base>:<lib>` from a class-directory record (r323-classof).
+
+    VFP9 stores `DEFINE CLASS c AS b OF lib.prg` as `b:lib.prg` in the post-section
+    class directory (oracle round323_cells c01-c06). Returns `(base, of_lib)` or None.
+    """
+    if b":" not in raw:
+        base = _ident_bytes(raw)
+        return (base, "") if base is not None else None
+    base_b, lib_b = raw.split(b":", 1)
+    base = _ident_bytes(base_b)
+    if base is None or not (1 <= len(lib_b) <= 128):
+        return None
+    if any(b < 0x21 or b > 0x7E or b in (0x22, 0x27) for b in lib_b):
+        return None
+    return base, lib_b.decode("ascii")
 
 
 def _u16le(buf: bytes, i: int) -> int:
@@ -275,14 +294,16 @@ def _class_records(buf: bytes, off: int, end: int):
                 break
             j = pos + 2 + nlen
             blen = _u16le(buf, j)
-            if not (1 <= blen <= 128) or j + 2 + blen + 6 > end:
+            if not (1 <= blen <= 192) or j + 2 + blen + 6 > end:
                 break
-            base = _ident_bytes(buf[j + 2:j + 2 + blen])
-            if base is None:
+            parsed_base = _base_and_lib(buf[j + 2:j + 2 + blen])
+            if parsed_base is None:
                 break
+            base, of_lib = parsed_base
             k = j + 2 + blen
             ole = _u16le(buf, k + 4)
-            out.append(ClassIdentity(name=name, as_base=base, olepublic=ole == 1))
+            out.append(ClassIdentity(name=name, as_base=base,
+                                     olepublic=ole == 1, of_lib=of_lib))
             pos = k + 6
         return out
 
@@ -647,6 +668,31 @@ def _symbol_table_span(buf: bytes, tail: int, end: int) -> int | None:
     return cur - tail
 
 
+def _symbol_table_heads(buf: bytes, tail: int, end: int) -> frozenset:
+    """Offsets of every entry's ``<u16 nlen>`` in the clean strict table at tail.
+
+    r317-entryhead: used only by :func:`sections`. A candidate whose prologue
+    sits on an entry's own length field reads the length's low byte as its
+    marker and ``00`` plus the name's first letter as its u16 length, so it
+    declares ``letter * 256`` bytes, and the name's second and third letters
+    are its first statement's length. Authored class programs that put that
+    span's end on the next method's terminator and its first statement's end
+    on one of that method's statement boundaries (oracle round317_frame_cells
+    f_a, f_l, f_q) validate there and swallow the method; one plain statement
+    more or fewer, or a pad one byte longer, and nothing validates. No scored
+    module of either corpus has a section there (round317_frame.json).
+    """
+    names, ok = parse_symbol_table(buf, tail, end)
+    if not ok:
+        return frozenset()
+    heads, cur = [], tail + 3
+    for _ in range(len(names)):
+        heads.append(cur)
+        (nlen,) = struct.unpack_from("<H", buf, cur)
+        cur += 2 + nlen
+    return frozenset(heads)
+
+
 def _prologue_is_ascii_carve(buf: bytes, pos: int, framing: str) -> bool:
     """True when the candidate's LENGTH FIELD reads as name LETTERS, not binary.
 
@@ -754,6 +800,7 @@ def sections(buf: bytes, off: int = 0, end: int | None = None,
     end = len(buf) if end is None else end
     found, pos = [], off + 8
     excl_hi = -1          # exclusive upper bound of the active symbol-table window
+    heads = frozenset()   # r317-entryhead: that table's entry length fields
     first = _declared_first_section(buf, off, end)
     while pos < end - 4:
         sec, reason16 = (first, None) if first is not None and pos == first.offset \
@@ -782,10 +829,21 @@ def sections(buf: bytes, off: int = 0, end: int | None = None,
                               "inside previous section's symbol table"))
                 pos += 1
                 continue
+            if pos < excl_hi and pos in heads:
+                # r317-entryhead: a prologue on a table entry's own length field
+                # is that entry read as a section, not a section start.
+                if reject_trace is not None:
+                    reject_trace.append(
+                        (pos, "implausible anchor: a symbol-table entry's length "
+                              "field inside previous section's symbol table"))
+                pos += 1
+                continue
             found.append(sec)
             pos = sec.end + 2
             span = _symbol_table_span(buf, pos, end)
             excl_hi = (pos + span - 1) if span is not None else -1
+            heads = _symbol_table_heads(buf, pos, end) if span is not None \
+                else frozenset()
             continue
         pos += 1
     return found
