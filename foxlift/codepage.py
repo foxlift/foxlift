@@ -116,3 +116,94 @@ def cpid_for_source_bytes(raw: bytes) -> int:
             return CPID_LATIN
         return CPID_GBK
     return CPID_LATIN
+
+
+# High bytes in CP-1250 that represent Romanian/Polish/Central-European letters
+# (Ş/ş/Ţ/ţ/Ă/ă/Ł/ł/Ś/ś/Ź/ź/Ż/ż/Ć/ć/Ę/ę/Ń/ń) while colliding with punctuation or
+# different characters in CP-1252. Used strictly for advisory ambiguity warnings.
+_CP1250_OVERLAP_BYTES = frozenset({
+    0x8C, 0x8F, 0x9C, 0x9F, 0xA3, 0xAA, 0xAF, 0xB3,
+    0xBA, 0xBF, 0xC3, 0xDE, 0xE3, 0xE6, 0xEA, 0xF1, 0xFE,
+})
+_CANDIDATE_CODECS = ("cp1252", "cp1250", "cp852", "cp936")
+
+
+def _strict_decodes_all(blobs: list[bytes], codec: str) -> bool:
+    for b in blobs:
+        try:
+            b.decode(codec)
+        except (UnicodeDecodeError, LookupError):
+            return False
+    return True
+
+
+def encoding_diagnostics(blobs, declared_codec: str | None) -> dict:
+    """Advisory encoding check over raw text/code blobs from a VFP table or file.
+
+    Never mutates or transcodes bytes. Reports whether non-ASCII bytes are present,
+    whether they decode strictly under ``declared_codec``, which common VFP codecs
+    accept every blob strictly, and whether the declared-vs-content encoding is
+    ambiguous (e.g. unmarked 0x00 table with high bytes, CP-1250 bytes undefined in
+    declared CP-1252 such as 0x8D/0x8F/0x9D, GBK stored inside a 0x03 table, or
+    0x03/CP-1252 content containing CP-1250 Central/Eastern European overlap bytes).
+    """
+    non_ascii = [b for b in blobs if b and not b.isascii()]
+    if not non_ascii:
+        return {
+            "has_non_ascii": False,
+            "declared_codec": declared_codec,
+            "declared_valid": True,
+            "ambiguous": False,
+            "candidate_codecs": [],
+            "warnings": [],
+        }
+
+    declared_valid = (
+        _strict_decodes_all(non_ascii, declared_codec)
+        if declared_codec is not None
+        else False
+    )
+    candidates: list[str] = []
+    if declared_codec and declared_valid:
+        candidates.append(declared_codec)
+    for c in _CANDIDATE_CODECS:
+        if c not in candidates and _strict_decodes_all(non_ascii, c):
+            candidates.append(c)
+
+    warnings: list[str] = []
+    ambiguous = False
+    if declared_codec is None:
+        ambiguous = True
+        warnings.append(
+            "non-ASCII bytes present with no mapped DBF code-page mark; "
+            "raw bytes preserved without transcoding"
+        )
+    elif not declared_valid:
+        ambiguous = True
+        warnings.append(
+            "non-ASCII bytes are invalid under declared codec %s; "
+            "raw bytes preserved without transcoding" % declared_codec
+        )
+    elif declared_codec == "cp1252":
+        if "cp936" in candidates:
+            ambiguous = True
+            warnings.append(
+                "declared cp1252 non-ASCII bytes also decode strictly as cp936 (GBK); "
+                "raw bytes preserved without transcoding"
+            )
+        raw_bytes = set().union(*non_ascii)
+        if raw_bytes & _CP1250_OVERLAP_BYTES:
+            ambiguous = True
+            warnings.append(
+                "declared cp1252 contains high bytes shared with cp1250 "
+                "(Central/Eastern European letters); raw bytes preserved without transcoding"
+            )
+
+    return {
+        "has_non_ascii": True,
+        "declared_codec": declared_codec,
+        "declared_valid": declared_valid,
+        "ambiguous": ambiguous,
+        "candidate_codecs": candidates,
+        "warnings": warnings,
+    }

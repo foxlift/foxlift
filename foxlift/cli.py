@@ -89,6 +89,14 @@ def cmd_inspect(args):
         result["code_page_mark"] = hex(cpm)
         codec = foxdbf.CODE_PAGE_MARKS.get(cpm)
         result["code_page_codec"] = codec
+        diag_blobs = []
+        for row in t.records():
+            if row.get("_deleted"):
+                continue
+            for fld in ("OBJNAME", "NAME", "PROPERTIES", "METHODS", "EXPR", "TAG"):
+                val = row.get(fld)
+                if isinstance(val, bytes) and val and not val.isascii():
+                    diag_blobs.append(val)
         recs = []
         for name, code, deleted in foxdbf.code_records(path):
             if deleted:
@@ -96,13 +104,22 @@ def cmd_inspect(args):
             r = {"name": name, "objcode_size": len(code) if code else 0}
             if code and len(code) >= 8:
                 try:
-                    m = container.parse(code, codec=codec)
+                    m = container.parse(code, codec=codec, preserve_raw=bool(codec))
                     r["statements"] = len(m.statements)
                     r["known"] = sum(1 for s in m.statements if s.known)
                     r["verbatim"] = sum(1 for s in m.statements if s.text is not None)
+                    for sec in m.sections:
+                        if sec.symbols:
+                            raw_syms = codepage.table_prg_bytes(sec.symbols, codec)
+                            if not raw_syms.isascii():
+                                diag_blobs.append(raw_syms)
+                        for st in sec.statements:
+                            if st.raw_text and not st.raw_text.isascii():
+                                diag_blobs.append(st.raw_text)
                 except ValueError:
                     r["parse_error"] = True
             recs.append(r)
+        result["encoding_diagnostics"] = codepage.encoding_diagnostics(diag_blobs, codec)
         result["records"] = recs
 
     elif fmt == "binary":
@@ -477,6 +494,30 @@ def cmd_extract(args):
     sys.exit(0 if result["landed"] == result["n_entries"] and not result["misses"] else 2)
 
 
+def cmd_assemble(args):
+    from foxlift.project import VFP_DEFAULT_TIMESTAMP, assemble_project
+
+    result = assemble_project(
+        Path(args.tree),
+        Path(args.out),
+        startup_prg=args.startup,
+        timestamp=args.timestamp if args.timestamp is not None else VFP_DEFAULT_TIMESTAMP,
+    )
+    _emit(result, args.json)
+    ok = bool(result["member_count"]) and (
+        not args.startup or result["startup_matched"] is not None
+    )
+    sys.exit(0 if ok else 2)
+
+
+def cmd_verify(args):
+    from foxlift.project import compare_apps
+
+    result = compare_apps(Path(args.orig), Path(args.rebuilt))
+    _emit(result, args.json)
+    sys.exit(0 if result["full_parity"] else 2)
+
+
 # --- main --------------------------------------------------------------------------------
 
 def main():
@@ -510,11 +551,31 @@ def main():
                      help="replace pre-existing files in output directory")
     p_e.add_argument("--json", action="store_true", help="JSON output")
 
+    p_a = sub.add_parser(
+        "assemble",
+        help="assemble a VFP9 .pjx/.pjt project from an extracted tree",
+    )
+    p_a.add_argument("tree", help="extracted project directory")
+    p_a.add_argument("-o", "--out", required=True, help="output .pjx path")
+    p_a.add_argument("--startup", default=None, help="relative path of startup program")
+    p_a.add_argument("--timestamp", type=int, default=None, help="VFP packed PJX timestamp pin")
+    p_a.add_argument("--json", action="store_true", help="JSON output")
+
+    p_v = sub.add_parser(
+        "verify",
+        help="strict path-preserving comparison of an original and rebuilt APP/EXE",
+    )
+    p_v.add_argument("orig", help="original .exe or .app")
+    p_v.add_argument("rebuilt", help="rebuilt .app or .exe")
+    p_v.add_argument("--json", action="store_true", help="JSON output")
+
     args = parser.parse_args()
     dispatch = {
         "inspect": cmd_inspect,
         "decompile": cmd_decompile,
         "extract": cmd_extract,
+        "assemble": cmd_assemble,
+        "verify": cmd_verify,
     }
     fn = dispatch.get(args.command)
     if fn is None:

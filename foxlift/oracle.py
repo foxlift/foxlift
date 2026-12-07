@@ -67,45 +67,97 @@ class CompileResult:
         return bool(self.fxp) and not self.err and not self.timed_out
 
 
-def dangling_dbcs_lead_lines(raw: bytes) -> list[int]:
-    """Return 1-based line numbers ending with an unpaired GBK DBCS lead byte.
+# Exact Windows IsDBCSLeadByteEx(cp, b) lead-byte ranges verified on Windows VM.
+# Note: CP-932 (Shift-JIS) excludes single-byte half-width katakana (0xA1..0xDF)
+# as well as 0xA0 and 0xFD..0xFE.
+DBCS_LEAD_RANGES: dict[int, tuple[tuple[int, int], ...]] = {
+    932: ((0x81, 0x9F), (0xE0, 0xFC)),
+    936: ((0x81, 0xFE),),
+    949: ((0x81, 0xFE),),
+    950: ((0x81, 0xFE),),
+}
+DBCS_CODE_PAGES = frozenset(DBCS_LEAD_RANGES)
 
-    Under VFP9 SP2 on an ACP-936 (GBK) host, COMPILE hangs indefinitely
-    (CPU ~0.23s, 0-byte .fxp/.err) whenever a non-comment source line ends
-    with an unpaired lead byte in 0x81..0xFE directly before CR, LF, or EOF
-    (even with COMPILE ... AS 1252). Comment lines (`*`, `NOTE`, inline `&&`
-    outside quotes) and lead bytes followed by any non-EOL byte do not hang.
+
+def is_dbcs_lead_byte(b: int, acp: int | None = 936) -> bool:
+    """True iff byte ``b`` is a DBCS lead byte under Windows active code page ``acp``."""
+    ranges = DBCS_LEAD_RANGES.get(acp) if acp is not None else None
+    if not ranges:
+        return False
+    return any(lo <= b <= hi for lo, hi in ranges)
+
+
+def _scan_line_dbcs(line: bytes, acp: int) -> tuple[bool, bool]:
+    """Return (has_dangling_lead, certain_compile_error) for one source line under ``acp``.
+
+    VFP9 SP2's pre-lexer strips ``&&`` comments unconditionally (even inside quotes)
+    and advances 2 bytes across any DBCS lead byte plus the following non-EOL byte.
+    When an unpaired lead byte sits directly before CR/LF/EOF, VFP9 hangs inside its
+    .ERR writer ONLY if the line triggers a compile error (e.g. bare lead-byte garbage
+    or an unclosed string literal); syntactically valid lines like ``x = <lead>`` or
+    ``RETURN <lead>`` compile cleanly without hanging.
     """
+    stripped = line.lstrip(b" \t")
+    if not stripped or stripped.startswith((b"*", b"&&")):
+        return False, False
+    low = stripped[:5].lower()
+    if low == b"note" or (low.startswith(b"note") and low[4:5] in (b" ", b"\t")):
+        return False, False
+    in_quote: int | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        b = line[i]
+        if is_dbcs_lead_byte(b, acp):
+            if i + 1 == n:
+                # Certain error if inside an unclosed quote, or bare lead-byte line with no '='.
+                bare_lead = is_dbcs_lead_byte(stripped[0], acp) and b"=" not in stripped
+                return True, (in_quote is not None or bare_lead)
+            i += 2
+            continue
+        if b == 0x26 and i + 1 < n and line[i + 1] == 0x26:
+            break  # VFP9 strips && comments even inside quotes
+        if in_quote is None:
+            if b in (0x22, 0x27):
+                in_quote = b
+            elif b == 0x5B:
+                in_quote = 0x5D
+        elif b == in_quote:
+            in_quote = None
+        i += 1
+    return False, False
+
+
+def dangling_dbcs_lead_lines(raw: bytes, acp: int | None = 936) -> list[int]:
+    """Return 1-based line numbers ending with an unpaired DBCS lead byte under ``acp``.
+
+    Uses exact Windows ``IsDBCSLeadByteEx`` lead-byte ranges per code page (so CP-932
+    single-byte half-width katakana ``0xA1..0xDF`` are never falsely flagged, and
+    single-byte code pages like 1250/1252 always return ``[]``).
+    """
+    if acp not in DBCS_LEAD_RANGES:
+        return []
     bad: list[int] = []
     for lineno, line in enumerate(raw.splitlines(), 1):
-        stripped = line.lstrip(b" \t")
-        if not stripped or stripped.startswith((b"*", b"&&")):
-            continue
-        low = stripped[:5].lower()
-        if low == b"note" or (low.startswith(b"note") and low[4:5] in (b" ", b"\t")):
-            continue
-        in_quote: int | None = None
-        i = 0
-        n = len(line)
-        while i < n:
-            b = line[i]
-            if 0x81 <= b <= 0xFE:
-                if i + 1 == n:
-                    bad.append(lineno)
-                    break
-                i += 2
-                continue
-            if in_quote is None:
-                if b == 0x26 and i + 1 < n and line[i + 1] == 0x26:
-                    break  # inline && comment skips rest of line
-                if b in (0x22, 0x27):
-                    in_quote = b
-                elif b == 0x5B:
-                    in_quote = 0x5D
-            elif b == in_quote:
-                in_quote = None
-            i += 1
+        dangling, _ = _scan_line_dbcs(line, acp)
+        if dangling:
+            bad.append(lineno)
     return bad
+
+
+def _dangling_dbcs_classification(raw: bytes, acp: int | None) -> tuple[list[int], bool]:
+    """Return (dangling_line_numbers, certain_hang) for ``raw`` under ``acp``."""
+    if acp not in DBCS_LEAD_RANGES:
+        return [], False
+    bad: list[int] = []
+    certain = False
+    for lineno, line in enumerate(raw.splitlines(), 1):
+        dangling, is_certain = _scan_line_dbcs(line, acp)
+        if dangling:
+            bad.append(lineno)
+            if is_certain:
+                certain = True
+    return bad, certain
 
 
 def driver_script(bench: str, in_zip: str, out_zip: str, driver: str,
@@ -165,10 +217,10 @@ Remove-Item -Recurse -Force '{bench}' -EA SilentlyContinue
 """
 
 
-# Windows DBCS active code pages where a dangling lead byte before CR/LF/EOF hangs VFP9 COMPILE.
-DBCS_CODE_PAGES = frozenset({932, 936, 949, 950})
 # Default per-batch wall-clock cap (seconds) for ordinary compile_dir callers.
 DEFAULT_BATCH_TIMEOUT = 120
+# Short isolation timeout (seconds) for DBCS-suspect files that may still compile cleanly.
+DEFAULT_QUARANTINE_TIMEOUT = 10
 
 
 def default_timeout_seconds(file_count: int) -> int:
@@ -179,12 +231,19 @@ def default_timeout_seconds(file_count: int) -> int:
     return max(DEFAULT_BATCH_TIMEOUT, 2 * max(1, int(file_count)))
 
 
+def _effective_dbcs_acp(preflight_dbcs: bool | None) -> int | None:
+    """Return the DBCS code page to check, or None when DBCS preflight should not run."""
+    if preflight_dbcs is False:
+        return None
+    acp = oracle_cache.guest_acp()
+    if preflight_dbcs is True:
+        return acp if acp in DBCS_LEAD_RANGES else 936
+    return acp if acp in DBCS_LEAD_RANGES else None
+
+
 def _should_preflight_dbcs(preflight_dbcs: bool | None) -> bool:
     """Apply DBCS dangling-lead preflight only when explicitly requested or when guest ACP is DBCS."""
-    if preflight_dbcs is not None:
-        return bool(preflight_dbcs)
-    acp = oracle_cache.guest_acp()
-    return acp in DBCS_CODE_PAGES
+    return _effective_dbcs_acp(preflight_dbcs) is not None
 
 
 def compile_dir(
@@ -233,14 +292,16 @@ def compile_dir(
             else:
                 results[prg.stem] = CompileResult(name=prg.stem, fxp=got[0], err=got[1])
 
-    if _should_preflight_dbcs(preflight_dbcs) and misses:
+    dbcs_acp = _effective_dbcs_acp(preflight_dbcs)
+    quarantined: list[tuple[Path, list[int]]] = []
+    if dbcs_acp is not None and misses:
         safe_misses = []
         for prg in misses:
             raw = raws.get(prg)
             if raw is None:
                 raws[prg] = raw = prg.read_bytes()
-            bad_lines = dangling_dbcs_lead_lines(raw)
-            if bad_lines:
+            bad_lines, certain_hang = _dangling_dbcs_classification(raw, dbcs_acp)
+            if bad_lines and (preflight_dbcs is True or certain_hang):
                 shown = ",".join(str(n) for n in bad_lines[:5])
                 results[prg.stem] = CompileResult(
                     name=prg.stem,
@@ -248,29 +309,51 @@ def compile_dir(
                     err="ORACLE PREFLIGHT: dangling DBCS lead byte before EOL on line(s) %s" % shown,
                     timed_out=True,
                 )
+            elif bad_lines:
+                quarantined.append((prg, bad_lines))
             else:
                 safe_misses.append(prg)
         misses = safe_misses
 
     stored = 0
-    if misses:
+    if misses or quarantined:
         with vmlock.hold(label="compile_dir %s" % src_dir.name):
-            if timeout_seconds is not None and timeout_seconds > 0:
-                fresh = _compile_batch_bounded(src_dir, misses, compile_as, timeout_seconds)
-            elif timeout_seconds == 0:
-                fresh, _ = _run_guest_batch(src_dir, misses, compile_as, timeout_seconds=None)
-            else:
-                fresh = _compile_batch(src_dir, misses, compile_as)
+            fresh: dict[str, CompileResult] = {}
+            if misses:
+                if timeout_seconds is not None and timeout_seconds > 0:
+                    fresh.update(_compile_batch_bounded(src_dir, misses, compile_as, timeout_seconds))
+                elif timeout_seconds == 0:
+                    batch_out, _ = _run_guest_batch(src_dir, misses, compile_as, timeout_seconds=None)
+                    fresh.update(batch_out)
+                else:
+                    fresh.update(_compile_batch(src_dir, misses, compile_as))
+            q_cap = (min(timeout_seconds, DEFAULT_QUARANTINE_TIMEOUT)
+                     if (timeout_seconds is not None and timeout_seconds > 0)
+                     else DEFAULT_QUARANTINE_TIMEOUT)
+            for prg, bad_lines in quarantined:
+                q_out = _compile_batch_bounded(src_dir, [prg], compile_as, q_cap)
+                q_res = q_out.get(prg.stem)
+                if q_res is not None and q_res.timed_out:
+                    shown = ",".join(str(n) for n in bad_lines[:5])
+                    q_res = CompileResult(
+                        name=prg.stem,
+                        fxp=None,
+                        err="ORACLE TIMEOUT: dangling DBCS lead byte before EOL on line(s) %s" % shown,
+                        timed_out=True,
+                    )
+                if q_res is not None:
+                    fresh[prg.stem] = q_res
         results.update(fresh)
         if store is not None:
-            for prg in misses:
+            for prg in list(misses) + [p for p, _ in quarantined]:
                 res = fresh.get(prg.stem)
                 if res is None or res.timed_out or not oracle_cache.cacheable(raws[prg]):
                     continue
                 if store.save(prg.stem, raws[prg], res.fxp, res.err):
                     stored += 1
 
-    print(oracle_cache.receipt(len(prgs), len(prgs) - len(misses), len(misses),
+    compiled_count = len(misses) + len(quarantined)
+    print(oracle_cache.receipt(len(prgs), len(prgs) - compiled_count, compiled_count,
                                stored, off), flush=True)
     return results
 

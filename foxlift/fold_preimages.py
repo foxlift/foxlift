@@ -27,7 +27,9 @@ then alphabetical order.
 
 from __future__ import annotations
 
+import math
 import struct
+from fractions import Fraction
 
 _PREC = {"+": 5, "-": 5, "*": 6, "/": 6, "^": 7}
 
@@ -226,11 +228,103 @@ def bits_of(value: float) -> str:
     return struct.pack("<d", float(value)).hex()
 
 
+def _shortest_pow_offset(iv: int, value: float) -> str | None:
+    """Shortest `B^E+K` or `B^E-K` (width 11, decimals 0) equal to exact integer ``iv``."""
+    best: str | None = None
+    for b in range(2, 17):
+        p = b
+        for e in range(2, 53):
+            p *= b
+            if p > (1 << 53):
+                break
+            delta = iv - p
+            if delta == 0 or abs(delta) > 9999:
+                continue
+            if float(p + delta) != value:
+                continue
+            cand = "%d^%d%s%d" % (b, e, "+" if delta > 0 else "-", abs(delta))
+            if best is None or (len(cand), cand) < (len(best), best):
+                best = cand
+    return best
+
+
+def synthesize_float(width: int, decimals: int, marked: bool, value: float) -> str | None:
+    """General algebraic preimage for marked `fa <w> 00 <double> cc` constant folds (r342).
+
+    Uses only exact integer-token arithmetic (immune to VFP9's 1-ULP decimal-parser
+    quirk) following the VFP9 SP2 fold-width laws measured in Round 81 and verified
+    on the oracle in Round 342:
+      - Non-integral `N/D` (`D >= 2`): compiles to `fa <len(N)> 00 <N/D> cc` where
+        `len(N)` includes `-` for negative numerators and leading zero-padding.
+      - Exact integer at `width == 11`: `B^E±K` (shortest when near a small power)
+        or `N^1+0` / `(N)^1+0` (`fa 0b 00 <N> cc`).
+      - Exact integer at `12 <= width <= 20`: `0..1*N^1` / `0..1*(N)^1`
+        (`i1 + 10 + 1 == width`, `fa <width> 00 <N> cc`).
+    Returns None when no exact IEEE-754 bit-matching preimage exists within bounds.
+    """
+    if decimals != 0 or not (1 <= width <= 20):
+        return None
+    v = float(value)
+    if not math.isfinite(v):
+        return None
+    # Guard negative zero (-0.0): integer-operand arithmetic yields +0.0.
+    if v == 0.0 and math.copysign(1.0, v) < 0:
+        return None
+    want_bits = bits_of(v)
+
+    if not marked:
+        # Unary negation of a positive marked rational fold `-(N/D)` strips `cc`
+        # and adds 1 to the width byte (oracle r342: `-(1/3)` -> `fa 02 00 <-1/3>`).
+        if v >= 0 or v == int(v):
+            return None
+        frac = Fraction(-v).limit_denominator(100_000)
+        p, q = frac.numerator, frac.denominator
+        if q < 2 or p >= (1 << 53):
+            return None
+        if bits_of(-(float(p) / float(q))) != want_bits:
+            return None
+        if len(str(p)) + 1 <= width:
+            return "-(%0*d/%d)" % (width - 1, p, q)
+        return None
+
+    # 1. Exact integer value at width >= 11 (width 10 is handled by lifter's `v^1` rule).
+    if v == int(v) and abs(v) < (1 << 53):
+        iv = int(v)
+        if width == 11:
+            short = _shortest_pow_offset(iv, v)
+            if short is not None:
+                return short
+            return ("%d^1+0" % iv) if iv >= 0 else ("(%d)^1+0" % iv)
+        if 12 <= width <= 20:
+            pad = width - 11
+            base = ("%d^1" % iv) if iv >= 0 else ("(%d)^1" % iv)
+            return "%0*d*%s" % (pad, 1, base)
+        return None
+
+    # 2. Non-integral rational `N / D` with exact IEEE-754 bit match.
+    frac = Fraction(v).limit_denominator(100_000)
+    p, q = frac.numerator, frac.denominator
+    if q < 2 or abs(p) >= (1 << 53):
+        return None
+    if bits_of(float(p) / float(q)) != want_bits:
+        return None
+    if p > 0:
+        if len(str(p)) <= width:
+            return "%0*d/%d" % (width, p, q)
+    elif p < 0:
+        if len(str(-p)) + 1 <= width:
+            return "-%0*d/%d" % (width - 1, -p, q)
+    return None
+
+
 def for_float(width, decimals, marked, value):
-    """The confirmed preimage of an `fa <w> <d> <double> [cc]` frame, or None."""
+    """The confirmed or algebraically exact preimage of `fa <w> <d> <double> [cc]`, or None."""
     if width is None:
         return None
-    return TABLE.get((width, decimals, bool(marked), bits_of(value)))
+    hit = TABLE.get((width, decimals, bool(marked), bits_of(value)))
+    if hit is not None:
+        return hit
+    return synthesize_float(width, decimals, bool(marked), value)
 
 
 def for_int(opcode, width, value):

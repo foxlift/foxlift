@@ -3,6 +3,13 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 0.9.11 — 2026-12-07
+
+- Add standalone `foxlift assemble` (pure-Python VFP9 `.pjx`/`.pjt` project synthesis with no template file required, preserving nested same-basename members, relative startup matching past 32 characters, and valid VFP9 precompiled member metadata) and `foxlift verify` (path-preserving, multiplicity-preserving container comparison separating empty-only table records explicitly).
+- Replace the fixed DBCS preflight byte range in `foxlift.oracle` with per-codepage Windows `IsDBCSLeadByteEx` lead-byte ranges (`932`/`936`/`949`/`950`, leaving Shift-JIS half-width katakana and single-byte Windows code pages unblocked) and isolate ambiguous trailing-lead lines with bounded quarantine instead of false-blocking syntactically valid files.
+- Add general algebraic preimage synthesis in `foxlift.fold_preimages` for marked zero-decimal constant-folded floating-point literals (`N/D`, unmarked `-(N/D)`, `B^E±K`, `N^1+0`, and `0..1*N^1`) using exact integer-token arithmetic, recovering folded floats beyond the static table.
+- Add advisory `encoding_diagnostics` in `foxlift.codepage` and `foxlift inspect` for DBF-family tables to flag unmarked or ambiguous declared-vs-content encodings (such as CP-1250 or GBK bytes inside `0x03`-marked tables) while preserving raw bytes without transcoding.
+
 ## 0.9.10 — 2026-12-07
 
 - Read the startup program from the application header when extracting a project. Include additional resource types such as icons, images and configuration files in generated projects.

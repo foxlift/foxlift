@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-# ABOUTME: Assemble a VFP project table from an extracted tree using the builder template.
-# ABOUTME: TIMESTAMP is builder-pinned; MAINPROG is the measured startup program; extras via append_clone.
+# ABOUTME: Assemble a VFP project table from an extracted tree (standalone or from template).
+# ABOUTME: Preserves nested paths, matches startup by relative path, and verifies rebuilt APP containers.
 
 from __future__ import annotations
 
+from collections import Counter
+import struct
+import tempfile
 from pathlib import Path
 
+from foxlift import appcontainer, compare, container, dbf, extract
 from foxlift.dbf import Table, refuse_corpus_dest, write_table
 
 # TYPE codes from docs/FORMAT.md plus D-family native APPEND (M menu, D table, B label).
@@ -45,6 +49,56 @@ SKIP_SUFFIX = {
     ".pjx", ".pjt", ".app", ".exe", ".fxp", ".mpx", ".qpx", ".spx", ".err",
     ".sct", ".vct", ".frt", ".lbt", ".mnt", ".fpt", ".cdx",
 }
+_COMPILED_OBJ_EXT = {".prg": ".fxp", ".mpr": ".mpx", ".spr": ".spx"}
+
+# Documented 28-field VFP9 PJX table layout (header_len=1192, record_len=130).
+PJX_FIELDS = (
+    ("NAME", "M", 4, 0),
+    ("TYPE", "C", 1, 0),
+    ("ID", "N", 10, 0),
+    ("TIMESTAMP", "N", 10, 0),
+    ("OUTFILE", "M", 4, 0),
+    ("HOMEDIR", "M", 4, 0),
+    ("EXCLUDE", "L", 1, 0),
+    ("MAINPROG", "L", 1, 0),
+    ("SAVECODE", "L", 1, 0),
+    ("DEBUG", "L", 1, 0),
+    ("ENCRYPT", "L", 1, 0),
+    ("NOLOGO", "L", 1, 0),
+    ("CMNTSTYLE", "N", 1, 0),
+    ("OBJREV", "N", 5, 0),
+    ("DEVINFO", "M", 4, 0),
+    ("SYMBOLS", "M", 4, 0),
+    ("OBJECT", "M", 4, 0),
+    ("CKVAL", "N", 6, 0),
+    ("CPID", "N", 5, 0),
+    ("OSTYPE", "C", 4, 0),
+    ("OSCREATOR", "C", 4, 0),
+    ("COMMENTS", "M", 4, 0),
+    ("RESERVED1", "M", 4, 0),
+    ("RESERVED2", "M", 4, 0),
+    ("SCCDATA", "M", 4, 0),
+    ("LOCAL", "L", 1, 0),
+    ("KEY", "C", 32, 0),
+    ("USER", "M", 4, 0),
+)
+
+# Default packed DOS/VFP timestamp (2026-08-29 12:00:00, verified against VFP9 SP2).
+VFP_DEFAULT_TIMESTAMP = 1562204160
+
+
+def vfp_timestamp(
+    year: int, month: int, day: int, hour: int = 12, minute: int = 0, second: int = 0
+) -> int:
+    """Pack a calendar datetime into VFP's PJX TIMESTAMP integer."""
+    return (
+        ((year - 1980) << 25)
+        | (month << 21)
+        | (day << 16)
+        | (hour << 11)
+        | (minute << 5)
+        | (second >> 1)
+    )
 
 
 def _row_name(row: dict) -> str:
@@ -89,11 +143,61 @@ def members_from_tree(tree: Path) -> list[dict]:
 
 
 def _norm_rel(name: str) -> str:
-    return name.replace("\\", "/").lstrip("./").lower()
+    s = name.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lstrip("/").lower()
 
 
 def _norm_base(name: str) -> str:
     return name.replace("\\", "/").split("/")[-1].lower()
+
+
+def _find_sibling_object(src_path: Path) -> bytes:
+    """Read a compiled .fxp/.mpx/.spx sibling (case-insensitively) if non-empty."""
+    ext = _COMPILED_OBJ_EXT.get(src_path.suffix.lower())
+    if not ext:
+        return b""
+    want = src_path.with_suffix(ext)
+    if want.is_file():
+        data = want.read_bytes()
+        return data if data else b""
+    want_l = want.name.lower()
+    if want.parent.is_dir():
+        for cand in want.parent.iterdir():
+            if cand.name.lower() == want_l and cand.is_file():
+                data = cand.read_bytes()
+                return data if data else b""
+    return b""
+
+
+def _select_startup_index(rows: list[dict], startup_prg: str) -> int | None:
+    """Choose the single TYPE=='P' row matching startup_prg (relative path first, never >1)."""
+    if not startup_prg:
+        return None
+    target_rel = _norm_rel(startup_prg)
+    p_rows = [(i, r) for i, r in enumerate(rows) if _row_type(r) == "P"]
+    # 1. Exact normalized relative path match (handles nested same-basename & >32-char stems).
+    for i, r in p_rows:
+        if _norm_rel(_row_name(r)) == target_rel:
+            return i
+    # 2. Bare basename match (when startup_prg gave no directory, or template row is root-relative).
+    target_base = _norm_base(startup_prg)
+    if "/" not in target_rel:
+        base_hits = [i for i, r in p_rows if _norm_base(_row_name(r)) == target_base]
+        if len(base_hits) == 1:
+            return base_hits[0]
+    # 3. Stem/key fallback only when unique (supports legacy callers passing bare stem or
+    #    relative path against a root-flattened template row).
+    target_stem = Path(target_base).stem.upper()[:32]
+    stem_hits = [
+        i for i, r in p_rows
+        if Path(_norm_base(_row_name(r))).stem.upper()[:32] == target_stem
+        or _row_key(r).upper() == target_stem
+    ]
+    if len(stem_hits) == 1:
+        return stem_hits[0]
+    return None
 
 
 def write_generated_pjx(
@@ -103,29 +207,38 @@ def write_generated_pjx(
     timestamp: int,
     startup_prg: str,
 ) -> Path:
-    """Copy the FROM-prg builder template and append non-program members.
+    """Copy a builder PJX template and append all tree members not already present at that path.
 
-    Programs already in the template keep their rows; MAINPROG is set on
-    startup_prg's KEY. TIMESTAMP is the builder pin for every non-H row.
+    Deduplicates strictly by normalized relative path (never collapsing distinct folders that
+    share a basename), attaches compiled .fxp/.mpx/.spx siblings into OBJECT when present,
+    sets TIMESTAMP on every non-H row, and pins MAINPROG on the exact startup_prg row.
     """
     refuse_corpus_dest(dest)
     t = Table(template)
-    p_idx = next(i for i, r in enumerate(t.records()) if _row_type(r) == "P")
-    present_rel = {_norm_rel(_row_name(r)) for r in t.records()}
-    present_base = {_norm_base(_row_name(r)) for r in t.records()}
-    startup_key = Path(startup_prg.replace("\\", "/")).stem.upper()
+    recs = list(t.records())
+    p_idx = next(i for i, r in enumerate(recs) if _row_type(r) == "P")
+    # Normalize template paths relative to HOMEDIR when present so exact relative matching works.
+    homedir = ""
+    for r in recs:
+        if _row_type(r) == "H":
+            hd = r.get("HOMEDIR") or b""
+            homedir = (hd.split(b"\x00")[0].decode("latin1") if isinstance(hd, bytes)
+                       else str(hd).split("\x00")[0]).replace("\\", "/").rstrip("/").lower()
+            break
+
+    def _tmpl_rel(name: str) -> str:
+        n = name.replace("\\", "/").lower()
+        if homedir and n.startswith(homedir + "/"):
+            n = n[len(homedir) + 1:]
+        return _norm_rel(n)
+
+    present_rel = {_tmpl_rel(_row_name(r)) for r in recs if _row_type(r) != "H"}
     for mem in members_from_tree(tree):
         rel_l = _norm_rel(mem["filename"])
-        base_l = _norm_base(mem["filename"])
-        if rel_l in present_rel or base_l in present_base:
+        if rel_l in present_rel:
             continue
-        if mem["type"] == "P" and base_l.endswith(".prg"):
-            continue
-        obj = b""
-        if base_l.endswith(".mpr"):
-            sib = mem["path"].with_suffix(".mpx")
-            if sib.is_file():
-                obj = sib.read_bytes()
+        present_rel.add(rel_l)
+        obj = _find_sibling_object(mem["path"])
         t.append_clone(
             p_idx,
             NAME=(mem["filename"] + "\x00").encode("latin1"),
@@ -135,11 +248,340 @@ def write_generated_pjx(
             OBJECT=obj,
             TIMESTAMP=timestamp,
         )
-    for i, row in enumerate(list(t.records())):
+    final_recs = list(t.records())
+    startup_idx = _select_startup_index(final_recs, startup_prg)
+    for i, row in enumerate(final_recs):
         if _row_type(row) == "H":
             continue
         t.set_field(i, "TIMESTAMP", timestamp)
         if _row_type(row) == "P":
-            t.set_field(i, "MAINPROG", _row_key(row).upper() == startup_key)
+            t.set_field(i, "MAINPROG", i == startup_idx)
     write_table(t, dest)
     return dest
+
+
+def _write_synth_pjx(dest: Path, rows: list[dict], cpm: int = 0x03) -> None:
+    """Serialize a VFP9-compatible .pjx/.pjt pair directly from row dicts."""
+    refuse_corpus_dest(dest)
+    block_size = 64
+    fpt = bytearray(512)
+    struct.pack_into(">I", fpt, 0, 8)
+    struct.pack_into(">H", fpt, 6, block_size)
+
+    def add_memo(data: bytes) -> int:
+        if not data:
+            return 0
+        blk = len(fpt) // block_size
+        fpt.extend(struct.pack(">II", 1, len(data)))
+        fpt.extend(data)
+        rem = len(fpt) % block_size
+        if rem:
+            fpt.extend(b"\x00" * (block_size - rem))
+        struct.pack_into(">I", fpt, 0, len(fpt) // block_size)
+        return blk
+
+    rec_len = 1 + sum(fl for _, _, fl, _ in PJX_FIELDS)
+    hdr_len = 32 + 32 * len(PJX_FIELDS) + 1 + 263
+    hdr = bytearray(hdr_len)
+    hdr[0] = 0x30
+    hdr[1], hdr[2], hdr[3] = 26, 8, 29
+    struct.pack_into("<I", hdr, 4, len(rows))
+    struct.pack_into("<H", hdr, 8, hdr_len)
+    struct.pack_into("<H", hdr, 10, rec_len)
+    hdr[28] = 0x02
+    hdr[29] = cpm
+    off = 1
+    offsets = {}
+    for fi, (fn, ft, fl, fd) in enumerate(PJX_FIELDS):
+        p = 32 + 32 * fi
+        hdr[p:p + len(fn)] = fn.encode("ascii")
+        hdr[p + 11] = ord(ft)
+        struct.pack_into("<I", hdr, p + 12, off)
+        hdr[p + 16] = fl
+        hdr[p + 17] = fd
+        offsets[fn] = (ft, off, fl)
+        off += fl
+    hdr[32 + 32 * len(PJX_FIELDS)] = 0x0D
+
+    body = bytearray()
+    for row in rows:
+        rec = bytearray(b" " * rec_len)
+        for fn, (ft, foff, fl) in offsets.items():
+            val = row.get(fn)
+            if ft == "M":
+                blk = add_memo(val if isinstance(val, (bytes, bytearray)) else b"")
+                struct.pack_into("<I", rec, foff, blk)
+            elif ft == "L":
+                rec[foff] = ord("T") if val else (ord("F") if val is False else 0x20)
+            elif ft == "N":
+                if val is not None:
+                    s = str(int(val)).rjust(fl, " ")[-fl:].encode("ascii")
+                    rec[foff:foff + fl] = s
+            elif ft == "C":
+                if val:
+                    b = val.encode("latin1") if isinstance(val, str) else bytes(val)
+                    rec[foff:foff + fl] = b[:fl].ljust(fl, b" ")
+        body.extend(rec)
+    body.append(0x1A)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(bytes(hdr) + bytes(body))
+    pjt = dest.with_suffix(".pjt")
+    refuse_corpus_dest(pjt)
+    pjt.write_bytes(bytes(fpt))
+
+
+# Clean-room VFP9 SP2-measured minimal SYMBOLS memo and matching CKVAL for an
+# already-compiled member row (from authored 1-line `m.prg` `RETURN 1`: SYMLEN=14,
+# CKVAL=22339, OBJREV=544). Setting this pair alongside TIMESTAMP + OBJECT lets
+# VFP9 BUILD APP pack precompiled member objects directly without forcing an
+# unnecessary recompile (and avoids ERR:1685 from mismatched SYMBOLS/CKVAL).
+_PRECOMPILED_SYMBOLS = bytes.fromhex("02000000014d660300014d500300")
+_PRECOMPILED_CKVAL = 22339
+
+
+def assemble_project(
+    tree: Path,
+    dest: Path,
+    *,
+    startup_prg: str | None = None,
+    timestamp: int = VFP_DEFAULT_TIMESTAMP,
+    cpm: int = 0x03,
+    cpid: int = 1252,
+    homedir: str = ".",
+) -> dict:
+    """Build a standalone VFP9 .pjx/.pjt directly from an extracted tree (no template required).
+
+    Preserves every member's relative path, attaches precompiled .fxp/.mpx/.spx siblings into
+    OBJECT when present, marks MAINPROG on the exact startup_prg row, and reports duplicate
+    basenames that VFP9 BUILD APP may collide or reject (ERR:2001).
+    """
+    tree = Path(tree)
+    dest = Path(dest)
+    refuse_corpus_dest(dest)
+    members = members_from_tree(tree)
+    if not members:
+        raise ValueError(f"no project members found under {tree}")
+
+    if startup_prg is None:
+        p_mems = [m for m in members if m["type"] == "P"]
+        startup_prg = p_mems[0]["filename"] if p_mems else ""
+
+    rows: list[dict] = [
+        {
+            "NAME": (dest.name + "\x00").encode("latin1"),
+            "TYPE": "H",
+            "TIMESTAMP": timestamp,
+            "OUTFILE": b"<Source>\x00",
+            "HOMEDIR": (homedir + "\x00").encode("latin1"),
+            "SAVECODE": True,
+            "DEBUG": True,
+            "ENCRYPT": False,
+            "NOLOGO": False,
+            "CMNTSTYLE": 1,
+            "OBJREV": 260,
+            "OBJECT": (homedir + "\x00").encode("latin1"),
+            "KEY": dest.stem.upper()[:32],
+        }
+    ]
+    by_base: dict[str, list[str]] = {}
+    attached_objects = 0
+    for mem in members:
+        fn = mem["filename"]
+        by_base.setdefault(_norm_base(fn), []).append(fn)
+        obj = _find_sibling_object(mem["path"])
+        if obj:
+            attached_objects += 1
+        has_precompiled = bool(obj) or mem["type"] != "P"
+        rows.append({
+            "NAME": (fn + "\x00").encode("latin1"),
+            "TYPE": mem["type"],
+            "ID": timestamp,
+            "TIMESTAMP": timestamp if has_precompiled else 0,
+            "SYMBOLS": _PRECOMPILED_SYMBOLS if has_precompiled else b"",
+            "EXCLUDE": False,
+            "MAINPROG": False,
+            "ENCRYPT": False,
+            "OBJREV": 544,
+            "OBJECT": obj,
+            "CKVAL": _PRECOMPILED_CKVAL if has_precompiled else None,
+            "CPID": cpid,
+            "LOCAL": False,
+            "KEY": mem["key"],
+        })
+
+    startup_idx = _select_startup_index(rows, startup_prg)
+    matched_startup = None
+    if startup_idx is not None:
+        rows[startup_idx]["MAINPROG"] = True
+        matched_startup = _row_name(rows[startup_idx])
+
+    _write_synth_pjx(dest, rows, cpm=cpm)
+
+    dup_basenames = {b: paths for b, paths in sorted(by_base.items()) if len(paths) > 1}
+    type_counts = dict(Counter(m["type"] for m in members))
+    return {
+        "pjx": str(dest),
+        "pjt": str(dest.with_suffix(".pjt")),
+        "tree": str(tree),
+        "member_count": len(members),
+        "type_counts": type_counts,
+        "attached_objects": attached_objects,
+        "startup_requested": startup_prg,
+        "startup_matched": matched_startup,
+        "duplicate_basenames": dup_basenames,
+        "timestamp": timestamp,
+    }
+
+
+def _index_app_entries(app: appcontainer.AppContainer, buf: bytes):
+    """Index entries by normalized relative path, preserving multiplicity."""
+    by_path: dict[str, list[tuple[appcontainer.Entry, bytes]]] = {}
+    for e in app.entries:
+        p = _norm_rel(e.name)
+        by_path.setdefault(p, []).append((e, app.extract(buf, e)))
+    return by_path
+
+
+def compare_apps(orig_path: Path, rebuilt_path: Path) -> dict:
+    """Strict path-preserving, multiplicity-preserving comparison of two APP/EXE containers.
+
+    Compares member sets by normalized relative path (never collapsing distinct directories
+    to basenames), flags duplicate paths inside either container, verifies startup identity
+    via AppContainer.word_b, checks raw resources byte-for-byte, and compares every compiled
+    .fxp/.mpx/.qpx/.spx and table code record (.scx/.vcx/.frx/.lbx) via compare_compiled.
+    """
+    obuf = Path(orig_path).read_bytes()
+    rbuf = Path(rebuilt_path).read_bytes()
+    oapp = appcontainer.load(obuf, path=str(orig_path))
+    rapp = appcontainer.load(rbuf, path=str(rebuilt_path))
+
+    omap = _index_app_entries(oapp, obuf)
+    rmap = _index_app_entries(rapp, rbuf)
+
+    orig_dups = {p: len(v) for p, v in sorted(omap.items()) if len(v) > 1}
+    reb_dups = {p: len(v) for p, v in sorted(rmap.items()) if len(v) > 1}
+
+    missing_paths = sorted(set(omap) - set(rmap))
+    extra_paths = sorted(set(rmap) - set(omap))
+    multiplicity_diffs = {
+        p: {"orig": len(omap[p]), "rebuilt": len(rmap[p])}
+        for p in sorted(set(omap) & set(rmap))
+        if len(omap[p]) != len(rmap[p])
+    }
+
+    o_start = (_norm_rel(oapp.entries[oapp.word_b].name)
+               if 0 <= oapp.word_b < len(oapp.entries) else None)
+    r_start = (_norm_rel(rapp.entries[rapp.word_b].name)
+               if 0 <= rapp.word_b < len(rapp.entries) else None)
+    startup_match = o_start is not None and o_start == r_start
+
+    prg_eq = prg_diff = 0
+    tbl_recs_orig = tbl_recs_eq = tbl_recs_empty_only = tbl_recs_diff = 0
+    res_eq = res_diff = 0
+    memo_pairs_checked = 0
+    memo_pairs_missing = 0
+
+    for rel_path in sorted(set(omap) & set(rmap)):
+        for (oe, opay), (re_e, rpay) in zip(omap[rel_path], rmap[rel_path]):
+            ext = Path(rel_path).suffix.lower()
+            okind = extract.payload_kind(opay, oe.name)
+            if okind in ("compiled_without_module_magic", "standalone_module_magic"):
+                rkind = extract.payload_kind(rpay, re_e.name)
+                oblob = opay if okind == "standalone_module_magic" else extract.restore_compiled(opay)
+                rblob = rpay if rkind == "standalone_module_magic" else extract.restore_compiled(rpay)
+                try:
+                    c = compare.compare_compiled(oblob, rblob)
+                    if c.equal:
+                        prg_eq += 1
+                    else:
+                        prg_diff += 1
+                except Exception:
+                    prg_diff += 1
+            elif ext in (".scx", ".vcx", ".frx", ".lbx"):
+                mext = dbf.MEMO_EXT[ext]
+                mpath = rel_path[:-len(ext)] + mext
+                om = omap[mpath][0][1] if mpath in omap else b""
+                rm = rmap[mpath][0][1] if mpath in rmap else b""
+                if om and rm:
+                    memo_pairs_checked += 1
+                elif om and not rm:
+                    memo_pairs_missing += 1
+                with tempfile.TemporaryDirectory() as td:
+                    td_p = Path(td)
+                    op = td_p / f"o{ext}"
+                    rp = td_p / f"r{ext}"
+                    op.write_bytes(opay)
+                    if om:
+                        op.with_suffix(mext).write_bytes(om)
+                    rp.write_bytes(rpay)
+                    if rm:
+                        rp.with_suffix(mext).write_bytes(rm)
+                    orecs = [(n, c) for n, c, d in dbf.code_records(op) if not d and c]
+                    rrecs = [(n, c) for n, c, d in dbf.code_records(rp) if not d and c]
+                    tbl_recs_orig += len(orecs)
+                    for (_, oc), (_, rc) in zip(orecs, rrecs):
+                        try:
+                            c = compare.compare_compiled(oc, rc)
+                            if c.equal:
+                                tbl_recs_eq += 1
+                            else:
+                                mo = container.parse(oc)
+                                mr = container.parse(rc)
+                                if (all(s.is_empty for s in mo.sections)
+                                        and all(s.is_empty for s in mr.sections)):
+                                    tbl_recs_empty_only += 1
+                                else:
+                                    tbl_recs_diff += 1
+                        except Exception:
+                            tbl_recs_diff += 1
+                    if len(orecs) != len(rrecs):
+                        tbl_recs_diff += abs(len(orecs) - len(rrecs))
+            elif ext in (".sct", ".vct", ".frt", ".lbt", ".mnt", ".fpt", ".cdx"):
+                pass
+            else:
+                if opay == rpay:
+                    res_eq += 1
+                else:
+                    res_diff += 1
+
+    exact_member_parity = (
+        not missing_paths
+        and not extra_paths
+        and not multiplicity_diffs
+        and not memo_pairs_missing
+    )
+    full_parity = (
+        exact_member_parity
+        and startup_match
+        and prg_diff == 0
+        and tbl_recs_diff == 0
+        and res_diff == 0
+    )
+    return {
+        "orig_members": len(oapp.entries),
+        "rebuilt_members": len(rapp.entries),
+        "missing_count": len(missing_paths),
+        "missing_paths": missing_paths,
+        "missing_exts": dict(Counter(Path(p).suffix.lower() for p in missing_paths)),
+        "extra_count": len(extra_paths),
+        "extra_paths": extra_paths,
+        "extra_exts": dict(Counter(Path(p).suffix.lower() for p in extra_paths)),
+        "orig_duplicate_paths": orig_dups,
+        "rebuilt_duplicate_paths": reb_dups,
+        "multiplicity_diffs": multiplicity_diffs,
+        "startup_orig": o_start,
+        "startup_rebuilt": r_start,
+        "startup_match": startup_match,
+        "prg_eq": prg_eq,
+        "prg_diff": prg_diff,
+        "tbl_recs_orig": tbl_recs_orig,
+        "tbl_recs_eq": tbl_recs_eq,
+        "tbl_recs_empty_only": tbl_recs_empty_only,
+        "tbl_recs_diff": tbl_recs_diff,
+        "res_eq": res_eq,
+        "res_diff": res_diff,
+        "memo_pairs_checked": memo_pairs_checked,
+        "memo_pairs_missing": memo_pairs_missing,
+        "exact_member_parity": exact_member_parity,
+        "full_parity": full_parity,
+    }
