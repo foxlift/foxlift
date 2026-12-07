@@ -50,6 +50,7 @@ DEFAULT_DIR = "~/.foxlift-oracle-cache"
 _UNCACHEABLE = re.compile(rb"#\s*include|set\s+procedure", re.IGNORECASE)
 
 _IDENTITY: str | None = None  # read once per process, on first success
+_GUEST_ACP: int | None = None  # Windows active code page from guest_identity, if reported
 
 
 def store_dir() -> Path:
@@ -67,21 +68,34 @@ def cacheable(raw: bytes) -> bool:
 
 
 def guest_identity(powershell, vfp_path: str) -> str:
-    """`<vfp9 sha256> <vfp9 size> <config.fpw base64>`, read from the guest."""
+    """`<vfp9 sha256> <vfp9 size> <config.fpw base64> [<acp>]`, read from the guest."""
+    global _GUEST_ACP
     out = powershell(
         "$f = Get-Item -LiteralPath '%s'\n"
         "$h = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash\n"
         "$c = [Convert]::ToBase64String([IO.File]::ReadAllBytes('%s'))\n"
-        "Write-Output ($h + ' ' + $f.Length + ' ' + $c)\n"
+        "$cp = [System.Text.Encoding]::Default.CodePage\n"
+        "Write-Output ($h + ' ' + $f.Length + ' ' + $c + ' ' + $cp)\n"
         % (vfp_path, CONFIG_FPW))
     lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
     if not lines:
         raise ValueError("guest returned no identity line")
     parts = lines[-1].split(" ")
-    if len(parts) != 3 or len(parts[0]) != 64 or not parts[1].isdigit():
-        raise ValueError("guest identity line is not <sha> <size> <config>")
+    if len(parts) not in (3, 4) or len(parts[0]) != 64 or not parts[1].isdigit():
+        raise ValueError("guest identity line is not <sha> <size> <config> [<acp>]")
     base64.b64decode(parts[2], validate=True)  # a truncated read fails here
+    if len(parts) == 4:
+        if not parts[3].isdigit():
+            raise ValueError("guest identity ACP is not an integer")
+        _GUEST_ACP = int(parts[3])
+    else:
+        _GUEST_ACP = None
     return lines[-1]
+
+
+def guest_acp() -> int | None:
+    """Active Windows code page reported by the most recent guest_identity read, or None."""
+    return _GUEST_ACP
 
 
 def identity(powershell, driver_script, vfp_path: str) -> str:
@@ -100,9 +114,10 @@ def identity(powershell, driver_script, vfp_path: str) -> str:
 
 
 def forget_identity() -> None:
-    """Drop the per-process identity. For tests and for a guest that changed."""
-    global _IDENTITY
+    """Drop the per-process identity and ACP. For tests and for a guest that changed."""
+    global _IDENTITY, _GUEST_ACP
     _IDENTITY = None
+    _GUEST_ACP = None
 
 
 class Store:
@@ -156,8 +171,8 @@ class Store:
 
     def save(self, name: str, raw: bytes, fxp: bytes | None, err: str) -> bool:
         """Store one real outcome. False when there is nothing to store."""
-        if fxp is None and not (err or "").strip():
-            return False  # the guest cut the batch short: not an outcome
+        if not fxp and not (err or "").strip():
+            return False  # cut-short batch or 0-byte killed stub: not an outcome
         key = self.key(name, raw)
         d, meta_path, fxp_path = self._paths(key)
         d.mkdir(parents=True, exist_ok=True)

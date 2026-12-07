@@ -92,13 +92,15 @@ def table_prg_bytes(lines, codec: str | None) -> bytes:
     return prg_bytes(lines)
 
 
-def display_text(raw: bytes) -> str:
-    """Human/test-facing rendering of stored source bytes (strict CP936).
+def display_text(raw: bytes, codec: str = DISPLAY_CODEC) -> str:
+    """Human/test-facing rendering of stored source bytes (strict, default CP936).
 
     Raises UnicodeDecodeError on non-conforming bytes on purpose: silent repair would
-    hide exactly the corruption this module exists to prevent.
+    hide exactly the corruption this module exists to prevent. Pass ``codec`` (e.g.
+    ``"cp1250"``, ``"cp1252"``, ``"cp852"``) when rendering bytes from a non-CP936
+    code page.
     """
-    return raw.decode(DISPLAY_CODEC)
+    return raw.decode(codec)
 
 
 def cpid_for_source_bytes(raw: bytes) -> int:

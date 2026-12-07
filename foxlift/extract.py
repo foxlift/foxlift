@@ -64,7 +64,12 @@ def restore_compiled(payload: bytes) -> bytes:
 
 
 def is_startup_fxp(payload: bytes, name: str) -> bool:
-    """D-family measured: the startup .fxp payload begins with u32 0; others with 1."""
+    """Legacy heuristic: True when an APP-stored .fxp has u32 0 (0 procs, 0 classes).
+
+    Authoritative startup resolution uses the APP container header's `word_b`
+    entry index (measured on VFP9 SP2 in round 337); this helper is kept only
+    for backwards compatibility and synthetic containers lacking a valid `word_b`.
+    """
     if payload_kind(payload, name) != "compiled_without_module_magic":
         return False
     if not name.lower().endswith(".fxp"):
@@ -170,6 +175,10 @@ def extract_container(path: Path, dest: Path, *, overwrite: bool = False) -> dic
     extracted_files: set[str] = set()  # lowered rel paths written in this run
     extracted_tables: list[tuple[str, Path]] = []
     startup = None
+    startup_fallback = None
+    header_startup_order = (
+        app.word_b if 0 <= app.word_b < len(app.entries) else None
+    )
 
     for e in app.entries:
         payload = app.extract(buf, e)
@@ -270,8 +279,11 @@ def extract_container(path: Path, dest: Path, *, overwrite: bool = False) -> dic
             extracted_files.add(out_name.lower())
             if out_path.suffix.lower() in RECONSTRUCT_SUFFIX:
                 extracted_tables.append((out_name, out_path))
-            if startup is None and is_startup_fxp(payload, e.name):
+            if (e.order == header_startup_order
+                    and kind in ("compiled_without_module_magic", "standalone_module_magic")):
                 startup = out_name
+            if startup_fallback is None and is_startup_fxp(payload, e.name):
+                startup_fallback = out_name
 
         row = {
             "order": e.order,
@@ -327,6 +339,9 @@ def extract_container(path: Path, dest: Path, *, overwrite: bool = False) -> dic
                 "order": None,
                 "miss": "reconstruct: %s: %s" % (type(exc).__name__, exc),
             })
+
+    if startup is None:
+        startup = startup_fallback
 
     landed = sum(1 for r in rows if r["landed"])
     return {

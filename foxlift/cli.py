@@ -87,8 +87,9 @@ def cmd_inspect(args):
         cpm = t.data[29] if len(t.data) > 29 else 0
         result["record_count"] = t.record_count
         result["code_page_mark"] = hex(cpm)
-        recs = []
         codec = foxdbf.CODE_PAGE_MARKS.get(cpm)
+        result["code_page_codec"] = codec
+        recs = []
         for name, code, deleted in foxdbf.code_records(path):
             if deleted:
                 continue

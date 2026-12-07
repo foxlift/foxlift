@@ -3,6 +3,13 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 0.9.10 — 2026-12-07
+
+- Read the startup program from the application header when extracting a project. Include additional resource types such as icons, images and configuration files in generated projects.
+- Recover arguments in nested method calls and preserve the clause order of SQL `UPDATE` statements that place `WHERE` before `SET`.
+- Report a table's text codec in `foxlift inspect`. The Python display helper now accepts a codec for source text, including Windows-1250 and DOS CP852.
+- Limit VFP compiler batch time by default and isolate files that hang so the remaining files can compile. Account for the compiler host's code page when checking inputs and caching results.
+
 ## 0.9.9 — 2026-12-07
 
 - Extract nested project directories and keep colliding member names distinct. Existing output files are protected by default. Reports and labels recover their DataEnvironment source, and project assembly includes labels and nested members.

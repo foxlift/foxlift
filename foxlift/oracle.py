@@ -57,13 +57,55 @@ def alive() -> bool:
 
 @dataclass
 class CompileResult:
-    name: str          # source stem
-    fxp: bytes | None  # compiled output, None if compilation produced nothing
-    err: str           # contents of the .err file, empty when clean
+    name: str               # source stem
+    fxp: bytes | None       # compiled output, None if compilation produced nothing
+    err: str                # contents of the .err file, empty when clean
+    timed_out: bool = False # True when vfp9 hung or preflight blocked a known hang
 
     @property
     def ok(self) -> bool:
-        return self.fxp is not None and not self.err
+        return bool(self.fxp) and not self.err and not self.timed_out
+
+
+def dangling_dbcs_lead_lines(raw: bytes) -> list[int]:
+    """Return 1-based line numbers ending with an unpaired GBK DBCS lead byte.
+
+    Under VFP9 SP2 on an ACP-936 (GBK) host, COMPILE hangs indefinitely
+    (CPU ~0.23s, 0-byte .fxp/.err) whenever a non-comment source line ends
+    with an unpaired lead byte in 0x81..0xFE directly before CR, LF, or EOF
+    (even with COMPILE ... AS 1252). Comment lines (`*`, `NOTE`, inline `&&`
+    outside quotes) and lead bytes followed by any non-EOL byte do not hang.
+    """
+    bad: list[int] = []
+    for lineno, line in enumerate(raw.splitlines(), 1):
+        stripped = line.lstrip(b" \t")
+        if not stripped or stripped.startswith((b"*", b"&&")):
+            continue
+        low = stripped[:5].lower()
+        if low == b"note" or (low.startswith(b"note") and low[4:5] in (b" ", b"\t")):
+            continue
+        in_quote: int | None = None
+        i = 0
+        n = len(line)
+        while i < n:
+            b = line[i]
+            if 0x81 <= b <= 0xFE:
+                if i + 1 == n:
+                    bad.append(lineno)
+                    break
+                i += 2
+                continue
+            if in_quote is None:
+                if b == 0x26 and i + 1 < n and line[i + 1] == 0x26:
+                    break  # inline && comment skips rest of line
+                if b in (0x22, 0x27):
+                    in_quote = b
+                elif b == 0x5B:
+                    in_quote = 0x5D
+            elif b == in_quote:
+                in_quote = None
+            i += 1
+    return bad
 
 
 def driver_script(bench: str, in_zip: str, out_zip: str, driver: str,
@@ -96,7 +138,62 @@ Remove-Item -Recurse -Force '{bench}' -EA SilentlyContinue
 """
 
 
-def compile_dir(src_dir: Path, compile_as: int | None = None) -> dict[str, CompileResult]:
+def driver_script_bounded(
+    bench: str,
+    in_zip: str,
+    out_zip: str,
+    driver: str,
+    timeout_seconds: int,
+    compile_as: int | None = None,
+) -> str:
+    """Bounded-timeout PowerShell guest script that kills a hung vfp9 and preserves partial outputs."""
+    as_clause = (" + ' AS %d'" % compile_as) if compile_as else ""
+    ms = max(1000, int(timeout_seconds) * 1000)
+    return rf"""
+$ErrorActionPreference='Stop'
+New-Item -ItemType Directory -Force -Path '{bench}' | Out-Null
+Expand-Archive -Path {in_zip} -DestinationPath '{bench}' -Force
+$cmds = @(Get-ChildItem '{bench}\*.prg' | ForEach-Object {{ 'COMPILE ' + $_.FullName{as_clause} }})
+Set-Content {driver}.prg -Value ($cmds + 'QUIT') -Encoding ascii
+$p = Start-Process '{VFP}' -ArgumentList '-cC:\oracle\config.fpw','-t','{driver}.prg' -PassThru
+if (-not $p.WaitForExit({ms})) {{
+    $p.Kill()
+    Set-Content '{bench}\_oracle_timeout.flag' -Value 'TIMEOUT' -Encoding ascii
+}}
+Compress-Archive -Path '{bench}\*' -DestinationPath {out_zip}
+Remove-Item -Recurse -Force '{bench}' -EA SilentlyContinue
+"""
+
+
+# Windows DBCS active code pages where a dangling lead byte before CR/LF/EOF hangs VFP9 COMPILE.
+DBCS_CODE_PAGES = frozenset({932, 936, 949, 950})
+# Default per-batch wall-clock cap (seconds) for ordinary compile_dir callers.
+DEFAULT_BATCH_TIMEOUT = 120
+
+
+def default_timeout_seconds(file_count: int) -> int:
+    """Default bounded batch timeout: honors FOXLIFT_ORACLE_TIMEOUT or scales with batch size."""
+    env_to = os.environ.get("FOXLIFT_ORACLE_TIMEOUT", "").strip()
+    if env_to.isdigit():
+        return int(env_to)
+    return max(DEFAULT_BATCH_TIMEOUT, 2 * max(1, int(file_count)))
+
+
+def _should_preflight_dbcs(preflight_dbcs: bool | None) -> bool:
+    """Apply DBCS dangling-lead preflight only when explicitly requested or when guest ACP is DBCS."""
+    if preflight_dbcs is not None:
+        return bool(preflight_dbcs)
+    acp = oracle_cache.guest_acp()
+    return acp in DBCS_CODE_PAGES
+
+
+def compile_dir(
+    src_dir: Path,
+    compile_as: int | None = None,
+    *,
+    timeout_seconds: int | None = None,
+    preflight_dbcs: bool | None = None,
+) -> dict[str, CompileResult]:
     """Compile every .prg in src_dir on the oracle. One VFP invocation for the whole batch.
 
     Transfers both ways as a single zip — per-file scp costs a round trip each and dominates
@@ -108,17 +205,15 @@ def compile_dir(src_dir: Path, compile_as: int | None = None) -> dict[str, Compi
     stored; `FOXLIFT_ORACLE_NOCACHE=1` bypasses it. One receipt line per call reports
     files / hits / misses / stored, so the saving is measured rather than asserted.
 
-    One licensed VFP serves every lane, and unlocked overlap surfaces as unexplained compile
-    errors in whichever batch lost the race. So this function takes a foxlift.vmlock slot
-    ITSELF, around the guest round trip and nothing else — after the store lookup, only when
-    there are misses. A batch the store answers in full never waits for a VM it does not
-    touch (round 79's FINDING R79-4: eight warm batch rows waited 722s for exactly that).
-    Callers that hold the lock around the whole call still work unchanged: vmlock.hold is
-    re-entrant within a process and reuses the slot rather than taking a second one.
-
-    The guest identity probe that opens the store is deliberately outside the slot: it reads
-    file hashes over the existing PowerShell channel and never invokes vfp9.exe, so it cannot
-    collide with another lane's compile.
+    Default safety controls (r336/r338):
+    - Bounded timeout is enabled by default via `_compile_batch` (`default_timeout_seconds`
+      or `FOXLIFT_ORACLE_TIMEOUT`; pass `timeout_seconds=0` to disable, or a positive int
+      to override). When a batch times out, VFP9 is killed, partial `.fxp`/`.err` outputs
+      are preserved, and remaining files are bisected so healthy siblings still compile.
+    - `preflight_dbcs=None` (default) inspects the actual guest OS code page reported by
+      `oracle_cache.guest_acp()` and applies `dangling_dbcs_lead_lines` preflight ONLY when
+      the guest runs a DBCS code page (932/936/949/950). Single-byte guests (e.g. 1252,
+      1250) are never preflight-blocked. Pass `True`/`False` to override explicitly.
     """
     prgs = sorted(src_dir.glob("*.prg"))
     if not prgs:
@@ -138,15 +233,39 @@ def compile_dir(src_dir: Path, compile_as: int | None = None) -> dict[str, Compi
             else:
                 results[prg.stem] = CompileResult(name=prg.stem, fxp=got[0], err=got[1])
 
+    if _should_preflight_dbcs(preflight_dbcs) and misses:
+        safe_misses = []
+        for prg in misses:
+            raw = raws.get(prg)
+            if raw is None:
+                raws[prg] = raw = prg.read_bytes()
+            bad_lines = dangling_dbcs_lead_lines(raw)
+            if bad_lines:
+                shown = ",".join(str(n) for n in bad_lines[:5])
+                results[prg.stem] = CompileResult(
+                    name=prg.stem,
+                    fxp=None,
+                    err="ORACLE PREFLIGHT: dangling DBCS lead byte before EOL on line(s) %s" % shown,
+                    timed_out=True,
+                )
+            else:
+                safe_misses.append(prg)
+        misses = safe_misses
+
     stored = 0
     if misses:
         with vmlock.hold(label="compile_dir %s" % src_dir.name):
-            fresh = _compile_batch(src_dir, misses, compile_as)
+            if timeout_seconds is not None and timeout_seconds > 0:
+                fresh = _compile_batch_bounded(src_dir, misses, compile_as, timeout_seconds)
+            elif timeout_seconds == 0:
+                fresh, _ = _run_guest_batch(src_dir, misses, compile_as, timeout_seconds=None)
+            else:
+                fresh = _compile_batch(src_dir, misses, compile_as)
         results.update(fresh)
         if store is not None:
             for prg in misses:
                 res = fresh.get(prg.stem)
-                if res is None or not oracle_cache.cacheable(raws[prg]):
+                if res is None or res.timed_out or not oracle_cache.cacheable(raws[prg]):
                     continue
                 if store.save(prg.stem, raws[prg], res.fxp, res.err):
                     stored += 1
@@ -156,11 +275,13 @@ def compile_dir(src_dir: Path, compile_as: int | None = None) -> dict[str, Compi
     return results
 
 
-def _compile_batch(src_dir: Path, prgs: list, compile_as: int | None) -> dict[str, CompileResult]:
+def _run_guest_batch(
+    src_dir: Path,
+    prgs: list,
+    compile_as: int | None,
+    timeout_seconds: int | None = None,
+) -> tuple[dict[str, CompileResult], bool]:
     """One oracle round trip: zip up, one VFP invocation, zip back, unpack."""
-    # A unique remote workspace per batch: concurrent compile_dir calls would otherwise clobber
-    # each other's zips, bench dir and driver program on the guest. The fresh directory also
-    # retires the stale-.fxp gotcha structurally — nothing from a previous run can be re-run.
     rid = uuid.uuid4().hex[:8]
     bench = rf"C:\oracle\bench_{rid}"
     in_zip = f"C:/oracle/in_{rid}.zip"
@@ -174,23 +295,26 @@ def _compile_batch(src_dir: Path, prgs: list, compile_as: int | None) -> dict[st
         shutil.make_archive(str(up.with_suffix("")), "zip", ship)
         _scp(str(up), f"{VM}:{in_zip}")
 
-        powershell(driver_script(bench, in_zip, out_zip, driver,
-                                 compile_as=compile_as))
+        if timeout_seconds is not None:
+            script = driver_script_bounded(
+                bench, in_zip, out_zip, driver, timeout_seconds, compile_as=compile_as
+            )
+        else:
+            script = driver_script(bench, in_zip, out_zip, driver, compile_as=compile_as)
+        powershell(script)
 
         down = td / "out.zip"
         _scp(f"{VM}:{out_zip}", str(down))
-        # The guest keeps nothing from a batch: left behind, the zips and the driver program fill
-        # its disk. A missed delete costs space only, so its result is not checked. driver_script
-        # stays as it is: its text is part of the compile cache's identity. The guest's ssh shell
-        # is PowerShell.
         _ssh([f"Remove-Item -Force -ErrorAction SilentlyContinue "
               f"{in_zip},{out_zip},{driver}.prg,{driver}.fxp"])
         got = td / "out"
         shutil.unpack_archive(str(down), str(got))
 
-        # the guest reports .FXP/.ERR uppercase; index case-insensitively by stem
+        timed_out = (got / "_oracle_timeout.flag").is_file()
         by_stem: dict[str, dict[str, Path]] = {}
         for f in got.iterdir():
+            if f.name == "_oracle_timeout.flag":
+                continue
             by_stem.setdefault(f.stem.lower(), {})[f.suffix.lower()] = f
 
         results = {}
@@ -198,9 +322,59 @@ def _compile_batch(src_dir: Path, prgs: list, compile_as: int | None) -> dict[st
             slot = by_stem.get(prg.stem.lower(), {})
             fxp = slot.get(".fxp")
             err = slot.get(".err")
+            fxp_bytes = fxp.read_bytes() if fxp else None
+            if not fxp_bytes:
+                # VFP9 opens/truncates <stem>.FXP to 0 bytes before lexing; a
+                # 0-byte stub left behind by a killed compile is not an output.
+                fxp_bytes = None
             results[prg.stem] = CompileResult(
                 name=prg.stem,
-                fxp=fxp.read_bytes() if fxp else None,
+                fxp=fxp_bytes,
                 err=err.read_text(errors="replace").strip() if err else "",
             )
-        return results
+        return results, timed_out
+
+
+def _compile_batch_bounded(
+    src_dir: Path,
+    prgs: list,
+    compile_as: int | None,
+    timeout_seconds: int,
+) -> dict[str, CompileResult]:
+    """Bounded batch compile with automatic partial-output recovery and hang bisection."""
+    got, timed_out = _run_guest_batch(src_dir, prgs, compile_as, timeout_seconds=timeout_seconds)
+    if not timed_out:
+        return got
+    out: dict[str, CompileResult] = {}
+    pending: list[Path] = []
+    for prg in prgs:
+        res = got.get(prg.stem)
+        # Preserve any file that produced a non-empty .fxp or an .err before the hang.
+        if res is not None and (bool(res.fxp) or bool(res.err)):
+            out[prg.stem] = res
+        else:
+            pending.append(prg)
+    if not pending:
+        return out
+    if len(pending) == 1:
+        p = pending[0]
+        out[p.stem] = CompileResult(
+            name=p.stem,
+            fxp=None,
+            err="ORACLE TIMEOUT: vfp9 compile exceeded %ds" % timeout_seconds,
+            timed_out=True,
+        )
+        return out
+    mid = len(pending) // 2
+    out.update(_compile_batch_bounded(src_dir, pending[:mid], compile_as, timeout_seconds))
+    out.update(_compile_batch_bounded(src_dir, pending[mid:], compile_as, timeout_seconds))
+    return out
+
+
+def _compile_batch(src_dir: Path, prgs: list, compile_as: int | None) -> dict[str, CompileResult]:
+    """One oracle round trip with bounded default timeout and automatic hang recovery."""
+    cap = default_timeout_seconds(len(prgs))
+    if cap > 0:
+        return _compile_batch_bounded(src_dir, prgs, compile_as, cap)
+    results, _ = _run_guest_batch(src_dir, prgs, compile_as, timeout_seconds=None)
+    return results

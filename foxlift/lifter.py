@@ -4326,7 +4326,9 @@ def _dec_expr_run(buf, i, end, syms, stack, stop_at_one=False,
                                                  S.ARRAY_ELEM_CALL,
                                                  S.ARRAY_MEMBER)
                                  and (_EXPR_RETRY_ACTIVE
-                                      or packet & _PACKET_INSIDE_FIRST))):
+                                      or packet & _PACKET_INSIDE_FIRST
+                                      or (packet & _PACKET_SINGLE_NONFIRST
+                                          and _GROUP_DEPTH >= 3)))):
                     recv = []
                     kt = i
                     while kt < jk:
@@ -23006,77 +23008,123 @@ def _dec_statement(buf, syms):
         t += 1
         sets = []
         col_idxs = []
-        while True:
-            if t + 3 <= end and buf[t] == S.SYM:
-                col_idxs.append(S.u16(buf, t + 1))
-                col = _sym(syms, S.u16(buf, t + 1))
-                t += 3
-            elif t + 3 <= end and buf[t] == S.MEMBER:
-                # r89-updateset: a SET column that is not a bare symbol
-                # is a member path — `f4 <root> [f4 <mid>] f7 <col>`
-                # reads as its dotted spelling, alone or mixed with bare
-                # columns in either list order.
-                parts = []
-                while t + 3 <= end and buf[t] == S.MEMBER:
+        with _sym_tap() as set_tap:
+            while True:
+                if t + 3 <= end and buf[t] == S.SYM:
+                    col_idxs.append(S.u16(buf, t + 1))
+                    col = _sym(syms, S.u16(buf, t + 1))
+                    t += 3
+                elif t + 3 <= end and buf[t] == S.MEMBER:
+                    # r89-updateset: a SET column that is not a bare symbol
+                    # is a member path — `f4 <root> [f4 <mid>] f7 <col>`
+                    # reads as its dotted spelling, alone or mixed with bare
+                    # columns in either list order.
+                    parts = []
+                    while t + 3 <= end and buf[t] == S.MEMBER:
+                        col_idxs.append(S.u16(buf, t + 1))
+                        parts.append(_sym(syms, S.u16(buf, t + 1)))
+                        t += 3
+                    if t + 3 > end or buf[t] != S.SYM:
+                        raise Unsupported("UPDATE SET column missing")
                     col_idxs.append(S.u16(buf, t + 1))
                     parts.append(_sym(syms, S.u16(buf, t + 1)))
                     t += 3
-                if t + 3 > end or buf[t] != S.SYM:
+                    col = ".".join(parts)
+                else:
                     raise Unsupported("UPDATE SET column missing")
-                col_idxs.append(S.u16(buf, t + 1))
-                parts.append(_sym(syms, S.u16(buf, t + 1)))
-                t += 3
-                col = ".".join(parts)
-            else:
-                raise Unsupported("UPDATE SET column missing")
-            if t + 1 >= end or buf[t] != S.EQ or buf[t + 1] != S.FC:
-                raise Unsupported("UPDATE SET value missing")
-            es, t = _dec_expr(buf, t + 2, end, syms, stop_bytes=_IF_COND_STOP)
-            if len(es) != 1:
-                raise Unsupported("UPDATE SET value unresolved")
-            sets.append("%s = %s" % (col, _emit(es[0])))
-            if t == end:
-                break
-            if buf[t] != S.FD:
-                raise Unsupported("UPDATE SET trailing bytes")
-            t += 1
-            if t < end and buf[t] == S.ARGJOIN:
+                if t + 1 >= end or buf[t] != S.EQ or buf[t + 1] != S.FC:
+                    raise Unsupported("UPDATE SET value missing")
+                es, t = _dec_expr(buf, t + 2, end, syms, stop_bytes=_IF_COND_STOP)
+                if len(es) != 1:
+                    raise Unsupported("UPDATE SET value unresolved")
+                sets.append("%s = %s" % (col, _emit(es[0])))
+                if t == end:
+                    break
+                if buf[t] != S.FD:
+                    raise Unsupported("UPDATE SET trailing bytes")
                 t += 1
-                continue
-            break
+                if t < end and buf[t] == S.ARGJOIN:
+                    t += 1
+                    continue
+                break
         where = None
-        if t < end and buf[t] == S.SQL_WHERE_MARK:
-            if buf[t + 1:t + 2] != bytes([S.FC]):
-                raise Unsupported("UPDATE WHERE clause unwrapped")
-            wes, t = _dec_expr(buf, t + 2, end, syms, stop_bytes=_IF_COND_STOP)
-            if len(wes) != 1:
-                raise Unsupported("UPDATE WHERE unresolved")
-            where = _emit(wes[0])
+        with _sym_tap() as where_tap:
+            if t < end and buf[t] == S.SQL_WHERE_MARK:
+                if buf[t + 1:t + 2] != bytes([S.FC]):
+                    raise Unsupported("UPDATE WHERE clause unwrapped")
+                wes, t = _dec_expr(buf, t + 2, end, syms, stop_bytes=_IF_COND_STOP)
+                if len(wes) != 1:
+                    raise Unsupported("UPDATE WHERE unresolved")
+                where = _emit(wes[0])
         if t != end:
             raise Unsupported("UPDATE trailing bytes")
-        # r89-updateset: FROM rides ahead of SET on the wire (`70 <table>
-        # [15 <src>] ca ...`) either way, but the table follows the
-        # author's clause order — a SET-first emission of a FROM-first
-        # source recompiles to a shifted table (matrix referee: all 17
-        # FROM rows). The emission keeps the author's order, recovered
-        # from the section table.
+        # r89-updateset / r339-updwhere: FROM and WHERE ride in fixed wire order
+        # (`70 <table> [15 <src>] ca <set> [c6 <where>]`) regardless of source
+        # clause order, while VFP9 numbers the section symbol table in source
+        # order. Recover the author's ordering of FROM, SET and WHERE from the
+        # section table.
+        src_bare = src
         if alias is None:
             from_first = _update_from_first(syms, table, src, col_idxs)
+            from_idx = None
+            if (isinstance(src_bare, str) and src_bare
+                    and (not isinstance(table, str)
+                         or src_bare.upper() != table.upper())):
+                hits = [k for k, s in enumerate(syms)
+                        if isinstance(s, str) and s.upper() == src_bare.upper()]
+                if len(hits) == 1:
+                    from_idx = hits[0]
         else:
             # r317-updalias: the alias is the FROM clause's own entry. Written
             # first, FROM numbers it ahead of every SET column (s18); written
             # last, a SET value naming the alias numbers it behind the first
             # column (s15, s19, s36).
             from_first = bool(col_idxs) and alias_idx < min(col_idxs)
+            from_idx = alias_idx
             src = "%s %s" % (src, alias)
-        if from_first and src is not None:
+        where_before_set = False
+        where_only = set()
+        if where is not None and _SYM_TABLE_HI is not None:
+            hi = _SYM_TABLE_HI
+            exclude = {from_idx} if from_idx is not None else set()
+            if isinstance(table, str) and table:
+                thits = [k for k, s in enumerate(syms)
+                         if isinstance(s, str) and s.upper() == table.upper()]
+                if len(thits) == 1:
+                    exclude.add(thits[0])
+            set_new = {k for k in set_tap.idx if k > hi} - exclude
+            where_new = {k for k in where_tap.idx if k > hi} - exclude
+            set_only = set_new - where_new
+            where_only = where_new - set_new
+            if set_only and where_only and min(where_only) < min(set_only):
+                where_before_set = True
+        if where_before_set:
+            if src is None:
+                line = "UPDATE %s WHERE %s SET %s" % (table, where, ", ".join(sets))
+            elif (from_idx is not None and from_idx > _SYM_TABLE_HI
+                  and from_idx < min(where_only)):
+                line = "UPDATE %s FROM %s WHERE %s SET %s" % (
+                    table, src, where, ", ".join(sets))
+            elif (from_idx is not None and from_idx > _SYM_TABLE_HI
+                  and from_idx < min(set_only)):
+                line = "UPDATE %s WHERE %s FROM %s SET %s" % (
+                    table, where, src, ", ".join(sets))
+            elif from_first and (from_idx is None or from_idx <= _SYM_TABLE_HI):
+                line = "UPDATE %s FROM %s WHERE %s SET %s" % (
+                    table, src, where, ", ".join(sets))
+            else:
+                line = "UPDATE %s WHERE %s SET %s FROM %s" % (
+                    table, where, ", ".join(sets), src)
+        elif from_first and src is not None:
             line = "UPDATE %s FROM %s SET %s" % (table, src, ", ".join(sets))
+            if where is not None:
+                line += " WHERE %s" % where
         else:
             line = "UPDATE %s SET %s" % (table, ", ".join(sets))
             if src is not None:
                 line += " FROM %s" % src
-        if where is not None:
-            line += " WHERE %s" % where
+            if where is not None:
+                line += " WHERE %s" % where
         return CommandLine(line)
     if lead == S.SQL_DELETE_LEAD:
         # r52-sqldelete: `71 15 <target> [c6 <cond group>]` — the universal 15
