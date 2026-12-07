@@ -271,3 +271,101 @@ class TestDecompileTable:
         src_bytes = (outdir / "record_0000_form" / "source.prg").read_bytes()
         assert src_bytes == b'X = "\xa1\xec"\nX = "\xa7x"\n', src_bytes
         assert (outdir / "record_0000_form" / "symbols.txt").read_text(encoding="utf-8") == "X"
+
+
+def _make_pe_wrapper(section_body: bytes, overlay: bytes = b"") -> bytes:
+    """Build a minimal valid PE wrapper (one section at 0x200) followed by optional overlay bytes."""
+    import struct
+
+    sec_len = max(0x200, ((len(section_body) + 0x1FF) // 0x200) * 0x200)
+    dos = bytearray(0x80)
+    dos[:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x80)
+    pe = bytearray(24 + 0xE0)
+    pe[:4] = b"PE\x00\x00"
+    struct.pack_into("<H", pe, 6, 1)      # NumberOfSections
+    struct.pack_into("<H", pe, 20, 0xE0)  # SizeOfOptionalHeader
+    sec = bytearray(40)
+    sec[:5] = b".text"
+    struct.pack_into("<II", sec, 16, sec_len, 0x200)  # SizeOfRawData, PointerToRawData
+    headers = bytes(dos + pe + sec).ljust(0x200, b"\x00")
+    body = section_body.ljust(sec_len, b"\x00")
+    return headers + body + overlay
+
+
+class TestComDllCli:
+    def test_vfp_com_dll_inspect_extract_decompile(self, tmp_path):
+        from test_appcontainer import build_container
+
+        fxp = (FIXTURES / "g01_assign.fxp").read_bytes()
+        app_payload, _ = build_container([("main.fxp", fxp[4:], 0), ("icon.bmp", b"BM1234", 0)], base=0)
+        dll = tmp_path / "service.dll"
+        dll.write_bytes(_make_pe_wrapper(b"\x90" * 16, app_payload))
+
+        r_ins = _run("inspect", str(dll), "--json")
+        assert r_ins.returncode == 0, r_ins.stderr
+        ins = json.loads(r_ins.stdout)
+        assert ins["format"] == "app"
+        assert ins["entry_count"] == 2
+        assert ins["startup_member"] == "main.fxp"
+
+        ext_dir = tmp_path / "ext"
+        r_ext = _run("extract", str(dll), "-o", str(ext_dir), "--json")
+        assert r_ext.returncode == 0, r_ext.stderr
+        ext = json.loads(r_ext.stdout)
+        assert ext["accepted"] is True and ext["landed"] == 2 and ext["startup_prg"] == "main.prg"
+        assert (ext_dir / "icon.bmp").read_bytes() == b"BM1234"
+        assert (ext_dir / "main.prg").is_file()
+
+        dec_dir = tmp_path / "dec"
+        r_dec = _run("decompile", str(dll), "-o", str(dec_dir), "--json")
+        assert r_dec.returncode == 0, r_dec.stderr
+        dec = json.loads(r_dec.stdout)
+        assert dec["verified"] is True and dec["modules"] == 1
+
+    def test_ordinary_native_dll_and_malformed_wrappers_fail_closed(self, tmp_path):
+        from test_appcontainer import build_container, build_container_raw
+
+        fxp = (FIXTURES / "g01_assign.fxp").read_bytes()
+        # 1. Ordinary native PE DLL (even with stray VFP module magic inside its .text section)
+        native_dll = tmp_path / "native.dll"
+        native_dll.write_bytes(_make_pe_wrapper(b"\x90" * 32 + fxp))
+        # 2. PE DLL with unaccepted overlapping APP directory
+        bad_app = build_container_raw(["a.fxp", "b.fxp"], [(0x29, 0x60), (0x40, 0x80)])
+        overlap_dll = tmp_path / "overlap.dll"
+        overlap_dll.write_bytes(_make_pe_wrapper(b"\x90" * 16, bad_app))
+        # 3. Raw non-PE APP container renamed to .dll
+        raw_app, _ = build_container([("main.fxp", fxp[4:], 0)], base=0)
+        renamed_dll = tmp_path / "renamed.dll"
+        renamed_dll.write_bytes(raw_app)
+
+        for sample in (native_dll, overlap_dll, renamed_dll):
+            r_ins = _run("inspect", str(sample), "--json")
+            assert r_ins.returncode == 1, (sample.name, r_ins.stdout, r_ins.stderr)
+            assert r_ins.stdout == "" and "error:" in r_ins.stderr
+
+            ext_dir = tmp_path / f"ext_{sample.stem}"
+            r_ext = _run("extract", str(sample), "-o", str(ext_dir), "--json")
+            assert r_ext.returncode == 1, (sample.name, r_ext.stdout, r_ext.stderr)
+            assert not ext_dir.exists()
+
+            dec_dir = tmp_path / f"dec_{sample.stem}"
+            r_dec = _run("decompile", str(sample), "-o", str(dec_dir), "--json")
+            assert r_dec.returncode == 1, (sample.name, r_dec.stdout, r_dec.stderr)
+            assert not dec_dir.exists()
+
+    def test_plain_exe_retains_magic_scan_fallback_without_app_directory(self, tmp_path):
+        fxp = (FIXTURES / "g01_assign.fxp").read_bytes()
+        exe = tmp_path / "embedded.exe"
+        exe.write_bytes(_make_pe_wrapper(b"\x90" * 32 + fxp))
+
+        r_ins = _run("inspect", str(exe), "--json")
+        assert r_ins.returncode == 0, r_ins.stderr
+        ins = json.loads(r_ins.stdout)
+        assert ins["format"] == "binary" and ins["magic_hits"] >= 1 and ins["parsed"] >= 1
+
+        dec_dir = tmp_path / "exe_dec"
+        r_dec = _run("decompile", str(exe), "-o", str(dec_dir), "--json")
+        assert r_dec.returncode == 0, r_dec.stderr
+        dec = json.loads(r_dec.stdout)
+        assert dec["verified"] is True and dec["modules"] >= 1

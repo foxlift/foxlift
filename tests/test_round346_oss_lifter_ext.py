@@ -129,3 +129,31 @@ def test_display_and_list_tables_and_negatives():
     for hx in ("17312812fb030061206239", "17312812fb020071613901", "17312812fb020071610101"):
         with pytest.raises(L.Unsupported, match="statement lead 0x17 trailing bytes"):
             L.statement_source(bytes.fromhex(hx), syms)
+
+
+def test_index_on_preserves_for_before_tag_symbol_order():
+    """Authored VFP9 INDEX ON controls: FOR ahead of TAG is preserved when FOR interns a new symbol first."""
+    from foxlift import container, resync
+
+    # Authored oracle frame: INDEX ON UPPER(col_a) FOR flg_b $ 'XY' TAG idx_c
+    # Symbols: [0=COL_A, 1=FLG_B, 2=IDX_C] -> new FOR symbol (1) < new TAG symbol (2).
+    f_for = bytes.fromhex("1c002620fc43f7000066fdcaf7020013fcf70100fb0200585901fdfe")
+    m_for = container.parse(resync.build_module(groups=[[f_for]], symbols=[["COL_A", "FLG_B", "IDX_C"]]))
+    assert L.lift_program(m_for) == ["INDEX ON UPPER(COL_A) FOR FLG_B $ 'XY' TAG IDX_C"]
+
+    # Authored oracle frame: INDEX ON UPPER(col_a) TAG idx_c FOR flg_b $ 'XY'
+    # Symbols: [0=COL_A, 1=IDX_C, 2=FLG_B] -> new TAG symbol (1) < new FOR symbol (2).
+    f_tag = bytes.fromhex("1c002620fc43f7000066fdcaf7010013fcf70200fb0200585901fdfe")
+    m_tag = container.parse(resync.build_module(groups=[[f_tag]], symbols=[["COL_A", "IDX_C", "FLG_B"]]))
+    assert L.lift_program(m_tag) == ["INDEX ON UPPER(COL_A) TAG IDX_C FOR FLG_B $ 'XY'"]
+
+    # Negative control: pre-existing symbol FLG_B (1) in FOR must NOT flip TAG (3) < new FOR symbol FLG_D (4).
+    f_assign = bytes.fromhex("0d0054f7000010fcf70100fdfe")
+    f_idx = bytes.fromhex("27002620fc43f7020066fdcaf7030013fcf70100fb0200585901f00800f70400f801001109fdfe")
+    m_pre = container.parse(
+        resync.build_module(groups=[[f_assign, f_idx]], symbols=[["X", "FLG_B", "COL_A", "IDX_C", "FLG_D"]])
+    )
+    assert L.lift_program(m_pre) == [
+        "X = FLG_B",
+        "INDEX ON UPPER(COL_A) TAG IDX_C FOR FLG_B $ 'XY' AND FLG_D > 0",
+    ]

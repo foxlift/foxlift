@@ -130,3 +130,43 @@ def test_at_e7_coords_color_scheme_pair_and_bracket_str():
     assert L.statement_source(
         bytes.fromhex("54f7000010fcfb0300225b27"), ["X"]
     ) == "X = [\"[']"
+
+
+def test_read_clause_symbol_order_recovery():
+    from foxlift import container as C
+
+    # Oracle-verified canonical wire streams for READ clauses in reversed vs forward
+    # symbol interning order (6/6 round-trip identical on VFP9 SP2).
+    def _lift_single(stream_hex: str, syms: list[str]) -> str:
+        raw = bytes.fromhex(stream_hex)
+        stmt = C.Statement(offset=0, declared=len(raw) + 2, stream=raw)
+        sec = C.Section(offset=0, declared=len(raw) + 4, framing="u16", statements=[stmt], symbols=syms)
+        return L.lift_section(sec)[0]
+
+    # DEACTIVATE (sym 1) authored before SHOW (sym 2); wire places SHOW (0xca) before DEACTIVATE (0xc0).
+    assert _lift_single(
+        "392afc43f60000fd25becafc43f60200fdc0fc43f60100fdd0",
+        ["V1", "D1", "S1"],
+    ) == "READ VALID V1() SAVE CYCLE DEACTIVATE D1() SHOW S1() MODAL"
+
+    # Forward order stays SHOW before DEACTIVATE.
+    assert _lift_single(
+        "392afc43f60000fd25becafc43f60100fdc0fc43f60200fdd0",
+        ["V1", "S1", "D1"],
+    ) == "READ VALID V1() SAVE CYCLE SHOW S1() DEACTIVATE D1() MODAL"
+
+    # Full 9-clause reversed order (WITH, COLOR SCHEME, TIMEOUT, OBJECT, SHOW, DEACTIVATE, ACTIVATE, WHEN, VALID).
+    assert _lift_single(
+        "392afc43f60900fd0d4efc43f60200fd25cefc43f60300fdbe2efc43f60400fd"
+        "cafc43f60500fdbcfc43f60700fdc0fc43f60600fdd2fc43f60800fdd0d1f7000007f70100",
+        ["W2", "W1", "F8", "F7", "F6", "F5", "F4", "F3", "F2", "F1"],
+    ) == (
+        "READ WITH W2, W1 COLOR SCHEME F8() SAVE TIMEOUT F7() CYCLE OBJECT F6() "
+        "SHOW F5() DEACTIVATE F4() ACTIVATE F3() WHEN F2() MODAL VALID F1()"
+    )
+
+    # Shared newly-introduced argument symbol across clauses still preserves source order.
+    assert _lift_single(
+        "392afc43f70100f60300fdcafc43f70100f60200fdc0fc43f70100f60000",
+        ["D1", "A1", "S1", "V1"],
+    ) == "READ DEACTIVATE D1(A1) SHOW S1(A1) VALID V1(A1)"

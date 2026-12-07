@@ -3,6 +3,14 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 0.9.16 — 2026-12-07
+
+- Inspect, extract and decompile VFP COM DLLs with a readable embedded application directory. These commands read the file directly without loading or registering the DLL.
+- Assemble projects with a query, form, menu or screen as the startup. Preserve excluded project entries and include `.crm` cursor and `.xsl` stylesheet resources in the rebuilt application.
+- Recover additional SQL view declarations, `FROM FORCE`, and `WITH (BUFFERING = ...)` in `SELECT` and `JOIN`. Preserve clause order in `READ`, `INDEX ON` and record-transfer commands where it affects the compiled result.
+- Recover quoted window names, object properties in `SCATTER` and `GATHER`, additional `RENAME` forms, per-field `REPLACE ... ADDITIVE`, project builds, record listings and procedure transfers.
+- Reconstruct more decimal expressions with the native compiler's width, scale and floating-point value.
+
 ## 0.9.15 — 2026-12-07
 
 - Preserve callable procedure, class and method names when a compiled program or form contains debug data. Recovered code can call these procedures and instantiate the original class members.

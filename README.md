@@ -43,7 +43,7 @@ foxlift decompile app.exe -o recovered
 
 `decompile` exits with `0` only when every discovered section was lifted inside the supported slice. Exit code `2` means partial output was written but could not be fully verified. Invalid or unsupported input exits with `1`.
 
-On an `.app` or `.exe`, `decompile` reads the container's own directory: every compiled member and every form, class library or report gets a `NNNN_<name>/` folder, lifted exactly as the same file on its own would be.
+For an `.app`, a VFP executable, or a VFP COM DLL with a readable embedded application directory, `decompile` writes each compiled program, form, class library, and report to its own `NNNN_<name>/` folder. FoxLift reads DLLs directly from disk. You can inspect and extract them on any supported platform without registering them with Windows.
 
 Extract an application into a named project tree:
 
@@ -53,7 +53,7 @@ foxlift extract app.exe -o recovered
 
 `extract` names every file from the container's own directory: compiled `.fxp` and `.mpx` members come back as `.prg` and `.mpr` source, form and class tables are reconstructed with their method source restored, and tables, memo sidecars, and raw resources are written byte-for-byte. The detected startup program is reported. Exit `0` means every entry landed; `2` means the tree was written with named misses.
 
-Assemble a project inside the recovered directory. Use the startup file reported by `extract`. A project with a form as its main file can use `--startup window.scx`.
+Assemble a project inside the recovered directory. Pass the startup path reported by `extract`. It can name a program, generated screen or menu, form, query, or menu definition. For example, a query project can use `--startup queries/main.qpr`. An explicit startup must resolve to a single eligible project member.
 
 ```console
 foxlift assemble recovered -o recovered/project.pjx --startup main.prg
@@ -84,7 +84,7 @@ A worked example ships in [demo/](demo/): authored source, compiled on a real VF
 
 ## Scope
 
-FoxLift targets unprotected Visual FoxPro 9 artifacts, including `.fxp`, `.app`, `.exe`, `.scx`, `.vcx`, `.frx`, and `.mnx` files. Coverage varies by format and language feature while development continues.
+FoxLift targets unprotected Visual FoxPro 9 artifacts, including `.fxp`, `.app`, `.exe`, VFP COM `.dll`, `.scx`, `.vcx`, `.frx`, and `.mnx` files. Coverage varies by format and language feature while development continues.
 
 Decompiler output is functionally equivalent source, not the original source. Comments are not present in compiled bytecode, and some expressions lose their original spelling during compilation. Protected or encrypted applications are not supported.
 

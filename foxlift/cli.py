@@ -32,6 +32,8 @@ def _package_version():
 def _detect_format(path):
     ext = path.suffix.lower()
     buf = path.read_bytes()
+    if ext == ".dll":
+        return "dll", buf
     if ext in (".fxp", ".mpx", ".qpx", ".spx") or buf[:4] in MAGICS:
         return "fxp", buf
     if ext in (".scx", ".vcx", ".frx", ".lbx"):
@@ -136,6 +138,9 @@ def cmd_inspect(args):
             recs.append(r)
         result["encoding_diagnostics"] = codepage.encoding_diagnostics(diag_blobs, codec)
         result["records"] = recs
+
+    elif fmt == "dll":
+        raise ValueError(f"{path}: not a VFP COM DLL (no accepted APP directory)")
 
     elif fmt == "binary":
         hits = container.find_modules(buf)
@@ -312,11 +317,14 @@ _TABLE_SUFFIX = (".scx", ".vcx", ".frx", ".lbx")
 
 
 def _app_directory(path: Path, buf: bytes):
-    """The APP directory of an .exe or .app that loads and is accepted, else None.
+    """The APP directory of an .exe, .app, or PE-wrapped .dll that loads and is accepted, else None.
 
-    Any other input, and any binary whose container does not load, keeps the magic scan.
+    Any other input, and any .exe/.app whose container does not load, keeps the magic scan.
     """
-    if path.suffix.lower() not in (".exe", ".app"):
+    ext = path.suffix.lower()
+    if ext not in (".exe", ".app", ".dll"):
+        return None
+    if ext == ".dll" and appcontainer.pe_raw_end(buf) is None:
         return None
     try:
         app = appcontainer.load(buf, path=str(path))
@@ -445,10 +453,12 @@ def _decompile_directory(app, buf, outdir: Path) -> dict:
 def cmd_decompile(args):
     path = Path(args.input)
     outdir = Path(args.outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
 
     fmt, buf = _detect_format(path)
     app = _app_directory(path, buf)
+    if fmt == "dll" and app is None:
+        raise ValueError(f"{path}: not a VFP COM DLL (no accepted APP directory)")
+    outdir.mkdir(parents=True, exist_ok=True)
     if app is not None:
         result = _decompile_directory(app, buf, outdir)
         _emit(result, args.json)
@@ -550,7 +560,7 @@ def main():
     sub = parser.add_subparsers(dest="command")
 
     p_i = sub.add_parser("inspect", help="structural dump of a VFP binary")
-    p_i.add_argument("input", help="input file (.fxp, .scx, .vcx, .frx, .lbx, .exe, .app)")
+    p_i.add_argument("input", help="input file (.fxp, .scx, .vcx, .frx, .lbx, .exe, .app, .dll)")
     p_i.add_argument("--json", action="store_true", help="machine-readable JSON output")
 
     p_d = sub.add_parser("decompile", help="decompile binary to source tree")
@@ -560,9 +570,9 @@ def main():
 
     p_e = sub.add_parser(
         "extract",
-        help="extract an APP/EXE container to a named project tree",
+        help="extract an APP/EXE/VFP COM DLL container to a named project tree",
     )
-    p_e.add_argument("input", help="input .app or .exe")
+    p_e.add_argument("input", help="input .app, .exe, or VFP COM .dll")
     p_e.add_argument("-o", "--outdir", required=True, help="output directory")
     p_e.add_argument("--overwrite", action="store_true",
                      help="replace pre-existing files in output directory")
@@ -574,7 +584,7 @@ def main():
     )
     p_a.add_argument("tree", help="extracted project directory")
     p_a.add_argument("-o", "--out", required=True, help="output .pjx path")
-    p_a.add_argument("--startup", default=None, help="relative path of startup program or form")
+    p_a.add_argument("--startup", default=None, help="relative path of startup program, form, query, or menu")
     p_a.add_argument("--timestamp", type=int, default=None, help="VFP packed PJX timestamp pin")
     p_a.add_argument("--json", action="store_true", help="JSON output")
 

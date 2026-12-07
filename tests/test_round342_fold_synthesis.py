@@ -77,16 +77,44 @@ def test_negative_guards_and_table_priority():
     assert _lift_fa(11, 0, 65535.0, True) == "X = 4^8-1"
     assert _lift_fa(5, 0, 104.16666666666667, True) == "X = 00625/6"
     assert _lift_fa(3, 0, 5.1, True) == "X = 102/20"
-    # Non-matching ULP neighbor stays capped (no inexact rational).
-    assert FP.synthesize_float(5, 0, True, 104.16666666666666) is None
-    assert _lift_fa(5, 0, 104.16666666666666, True) == "X = 104.16666666666666"
-    # Negative zero, unmarked, decimals>0, out-of-range widths, non-finite return None.
+    # Exact 1-ULP-shifted rational `(625/18)*3` matches 104.16666666666666 bit-exact;
+    # non-rational double (math.pi) stays capped with no inexact rational synthesis.
+    assert FP.synthesize_float(5, 0, True, 104.16666666666666) == "(625/18)*3"
+    assert FP.synthesize_float(5, 0, True, 3.141592653589793) is None
+    assert _lift_fa(5, 0, 3.141592653589793, True) == "X = 3.141592653589793"
+    # Negative zero, unmarked positive, too-narrow decimal rational, out-of-range widths, non-finite return None.
     assert FP.synthesize_float(11, 0, True, -0.0) is None
     assert FP.synthesize_float(1, 0, False, 1 / 3) is None
-    assert FP.synthesize_float(4, 1, True, 1 / 3) is None
+    assert FP.synthesize_float(2, 1, True, 1 / 3) is None
     assert FP.synthesize_float(0, 0, True, 1 / 3) is None
     assert FP.synthesize_float(21, 0, True, 99.0) is None
     assert FP.synthesize_float(11, 0, True, float("inf")) is None
+
+
+def test_decimal_rational_shifted_rational_scaled_ulp_and_small_width_ints():
+    # Decimal-numerator rationals (`0 <= d <= 6`, marked pos/neg and unmarked neg)
+    assert _lift_fa(4, 1, 1 / 3, True) == "X = 01.0/3"
+    assert _lift_fa(11, 1, 3500 / 3, True) == "X = 000003500.0/3"
+    assert _lift_fa(11, 1, -3500 / 3, True) == "X = -00003500.0/3"
+    assert _lift_fa(11, 1, -3500 / 3, False) == "X = -(00003500.0/3)"
+    assert _lift_fa(11, 2, 3500 / 3, True) == "X = 00003500.00/3"
+    # Direct exact decimal literal must NOT be rewritten to a fraction
+    assert FP.synthesize_float(6, 3, True, 0.168) is None
+    # 1-ULP-shifted rationals `(A/B)*C`
+    assert _lift_fa(8, 0, struct.unpack("<d", bytes.fromhex("1dc7711cc7619e40"))[0], True) == "X = (003500/9)*5"
+    assert _lift_fa(8, 0, struct.unpack("<d", bytes.fromhex("aaaaaaaaaaec9e40"))[0], True) == "X = (011875/18)*3"
+    assert _lift_fa(8, 0, struct.unpack("<d", bytes.fromhex("e3388ee338369c40"))[0], True) == "X = (003250/9)*5"
+    # Integer-scaled decimal ULP (`20.0 - 1 ULP` at width 10, decimals 2)
+    v20 = struct.unpack("<d", bytes.fromhex("ffffffffffff3340"))[0]
+    assert _lift_fa(10, 2, v20, True) == "X = (4.02-2.02)*010"
+    # Small-width marked exact integers (`1 <= width <= 9`) via `N/(1/2+1/2)`
+    assert _lift_fa(1, 0, 0.0, True) == "X = 0/(1/2+1/2)"
+    assert _lift_fa(1, 0, 5.0, True) == "X = 5/(1/2+1/2)"
+    assert _lift_fa(8, 0, 9375.0, True) == "X = 00009375/(1/2+1/2)"
+    assert _lift_fa(8, 0, -9375.0, True) == "X = -0009375/(1/2+1/2)"
+    # Width too narrow for integer digits returns None
+    assert FP.synthesize_float(3, 0, True, 9375.0) is None
+    assert FP.synthesize_float(4, 0, True, -9375.0) is None
 
 
 def test_marked_decimal_recovery_preserves_signed_width_and_bounds_extreme_values():

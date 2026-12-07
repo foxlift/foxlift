@@ -289,7 +289,12 @@ def _vfp_aligned_decimal_width(op: str, left_neg: bool, sa: str, sb: str) -> int
 
 
 def _synthesize_decimal_ulp(
-    width: int, decimals: int, value: float, want_bits: str
+    width: int,
+    decimals: int,
+    value: float,
+    want_bits: str,
+    *,
+    _allow_scale: bool = True,
 ) -> str | None:
     """General preimage for marked `fa <w> <d> <double> cc` (`d > 0`) 1..2 ULP folds (r348/r350).
 
@@ -391,19 +396,136 @@ def _synthesize_decimal_ulp(
             cand = _build(diff_op, neg, a_int, b_int)
             if cand is not None:
                 return cand
+
+    # 4. Integer-scaled decimal ULP: `(sa±sb)*k` for positive marked folds when
+    # no aligned sum/difference lands on `want_bits` directly (e.g. `20.0 - 1 ULP`
+    # via `(0.58-0.38)*100`). VFP9 SP2 multiplication width law:
+    #   w(L * R) = w(L) + len(R) + 1,  d(L * R) = d(L) + 0.
+    if _allow_scale and not neg:
+        factors = [10, 100, 1000, 10000, 2, 4, 5, 8, 20, 25, 50, 200, 250, 500]
+        for k in factors:
+            if scaled % k != 0:
+                continue
+            k_min_len = len(str(k))
+            max_sub_w = width - k_min_len - 1
+            if max_sub_w < decimals + 3:
+                continue
+            base_sub = value / float(k)
+            cands = (
+                base_sub,
+                math.nextafter(base_sub, -math.inf),
+                math.nextafter(base_sub, math.inf),
+            )
+            for sub_v in cands:
+                if not math.isfinite(sub_v) or sub_v <= 0.0:
+                    continue
+                if bits_of(sub_v * float(k)) != want_bits:
+                    continue
+                sub_bits = bits_of(sub_v)
+                for sub_w in range(decimals + 3, max_sub_w + 1):
+                    sub_expr = _synthesize_decimal_ulp(
+                        sub_w, decimals, sub_v, sub_bits, _allow_scale=False
+                    )
+                    if sub_expr is not None:
+                        k_len = width - sub_w - 1
+                        if k_len >= k_min_len:
+                            return f"({sub_expr})*{k:0{k_len}d}"
+    return None
+
+
+def _fmt_int_with_decimals(n: int, decimals: int) -> str:
+    """Format non-negative integer ``n`` with ``decimals`` trailing zero places."""
+    if decimals == 0:
+        return str(n)
+    return f"{n}.{'0' * decimals}"
+
+
+def _synthesize_rational_fold(
+    width: int, decimals: int, marked: bool, value: float, want_bits: str
+) -> str | None:
+    """Algebraic rational preimage for `fa <w> <d> <double> [cc]` (`0 <= d <= 6`).
+
+    Covers VFP9 SP2 exact division and chained rational-product/quotient folds:
+      - Direct `N/D` (marked, `0 <= d <= 6`): `w = len(N)` (+1 for leading `-`), `d = d(N)`.
+      - Unmarked negative `-(N/D)` (`0 <= d <= 6`): `w = len(N) + 1`, `d = d(N)`.
+      - Marked positive 1-ULP-shifted `(A/B)*C` (`d == 0`): `w = len(A) + len(C) + 1`.
+      - Marked positive 1-ULP-shifted `(A/B)/C` (`d == 0`): `w = len(A)`.
+    """
+    if not (0 <= decimals <= 6):
+        return None
+    if value == int(value):
+        return None
+    neg = value < 0.0
+    mag = -value if neg else value
+    # When the direct `decimals`-place decimal literal already matches `want_bits`,
+    # leave it to plain `(<literal>)` emission rather than rewriting to a fraction.
+    if decimals > 0 and mag <= 10 ** 12 / (10 ** decimals) + 1.0:
+        direct_dec = float(f"{mag:.{decimals}f}")
+        if bits_of(-direct_dec if neg else direct_dec) == want_bits:
+            return None
+    frac = Fraction(mag).limit_denominator(100_000)
+    p, q = frac.numerator, frac.denominator
+    if q < 2 or p >= (1 << 53):
+        return None
+
+    # 1. Exact direct rational `N / D` (or `-(N / D)` when unmarked negative).
+    direct = -(float(p) / float(q)) if neg else (float(p) / float(q))
+    if bits_of(direct) == want_bits:
+        num_s = _fmt_int_with_decimals(p, decimals)
+        if not marked:
+            if neg and len(num_s) + 1 <= width:
+                pad = width - 1 - len(num_s)
+                return f"-({'0' * pad}{num_s}/{q})"
+            return None
+        if not neg:
+            if len(num_s) <= width:
+                pad = width - len(num_s)
+                return f"{'0' * pad}{num_s}/{q}"
+        else:
+            if len(num_s) + 1 <= width:
+                pad = width - 1 - len(num_s)
+                return f"-{'0' * pad}{num_s}/{q}"
+        return None
+
+    # 2. Marked positive 1-ULP-shifted rational `(A/B)*C` or `(A/B)/C` (`d == 0`).
+    if not marked or neg or decimals != 0:
+        return None
+    if abs(mag - (float(p) / float(q))) > 4.0 * math.ulp(mag):
+        return None
+    factors = list(range(2, 101)) + [125, 200, 250, 500, 1000, 10000]
+    for c in factors:
+        f2 = Fraction(p, q * c)
+        a, b = f2.numerator, f2.denominator
+        if b >= 2 and a < (1 << 53):
+            if bits_of((float(a) / float(b)) * float(c)) == want_bits:
+                a_s = str(a)
+                c_s = str(c)
+                if len(a_s) + len(c_s) + 1 <= width:
+                    pad = width - len(c_s) - 1 - len(a_s)
+                    return f"({'0' * pad}{a_s}/{b})*{c_s}"
+    for c in factors:
+        f3 = Fraction(p * c, q)
+        a, b = f3.numerator, f3.denominator
+        if b >= 2 and a < (1 << 53):
+            if bits_of((float(a) / float(b)) / float(c)) == want_bits:
+                a_s = str(a)
+                if len(a_s) <= width:
+                    pad = width - len(a_s)
+                    return f"({'0' * pad}{a_s}/{b})/{c}"
     return None
 
 
 def synthesize_float(width: int, decimals: int, marked: bool, value: float) -> str | None:
     """General algebraic preimage for constant-folded `fa <w> <d> <double> [cc]` literals (r342, r348).
 
-    Uses exact integer-token arithmetic for `decimals == 0` (r342) and
-    parser-invariant aligned-decimal sums/differences for marked `decimals > 0`
-    ULP-drifted folds (r348), following the VFP9 SP2 fold-width laws:
-      - Non-integral `N/D` (`D >= 2`, `d == 0`): `fa <len(N)> 00 <N/D> cc`.
+    Uses exact integer-token arithmetic and VFP9 SP2 fold-width laws:
+      - Non-integral `N/D` (`D >= 2`, `0 <= d <= 6`): `fa <len(N)> <d> <N/D> cc`.
+      - Unmarked negative `-(N/D)` (`D >= 2`, `0 <= d <= 6`): `fa <len(N)+1> <d> <-N/D>`.
+      - 1-ULP-shifted `(A/B)*C` / `(A/B)/C` (`d == 0`, marked): `w = len(A)+len(C)+1` / `len(A)`.
+      - Exact integer at `1 <= width <= 9, d == 0`: `N/(1/2+1/2)` / `-N/(1/2+1/2)`.
       - Exact integer at `width == 11, d == 0`: `B^E±K` or `N^1+0` / `(N)^1+0`.
       - Exact integer at `12 <= width <= 20, d == 0`: `0..1*N^1` / `0..1*(N)^1`.
-      - Marked decimal `1 <= d <= 6` off by 1..2 ULP: `s_a+s_b` / `-s_a-s_b`.
+      - Marked decimal `1 <= d <= 6` off by 1..2 ULP: `s_a±s_b` or `(s_a±s_b)*k`.
     Returns None when no exact IEEE-754 bit-matching preimage exists within bounds.
     """
     if not (1 <= width <= 20):
@@ -418,27 +540,25 @@ def synthesize_float(width: int, decimals: int, marked: bool, value: float) -> s
 
     if decimals != 0:
         if marked:
-            return _synthesize_decimal_ulp(width, decimals, v, want_bits)
-        return None
+            hit = _synthesize_decimal_ulp(width, decimals, v, want_bits)
+            if hit is not None:
+                return hit
+        return _synthesize_rational_fold(width, decimals, marked, v, want_bits)
 
     if not marked:
-        # Unary negation of a positive marked rational fold `-(N/D)` strips `cc`
-        # and adds 1 to the width byte (oracle r342: `-(1/3)` -> `fa 02 00 <-1/3>`).
-        if v >= 0 or v == int(v):
-            return None
-        frac = Fraction(-v).limit_denominator(100_000)
-        p, q = frac.numerator, frac.denominator
-        if q < 2 or p >= (1 << 53):
-            return None
-        if bits_of(-(float(p) / float(q))) != want_bits:
-            return None
-        if len(str(p)) + 1 <= width:
-            return "-(%0*d/%d)" % (width - 1, p, q)
-        return None
+        return _synthesize_rational_fold(width, 0, False, v, want_bits)
 
-    # 1. Exact integer value at width >= 11 (width 10 is handled by lifter's `v^1` rule).
+    # 1. Exact integer value: width 1..9 via `N/(1/2+1/2)` (dividing by float `1.0`
+    # preserves `fa <len(N)> 00 <N> cc` for any sign and width), width 11..20 via
+    # power folds (width 10 is handled by lifter's `v^1` rule).
     if v == int(v) and abs(v) < (1 << 53):
         iv = int(v)
+        if 1 <= width <= 9:
+            if iv >= 0 and len(str(iv)) <= width:
+                return f"{iv:0{width}d}/(1/2+1/2)"
+            if iv < 0 and len(str(-iv)) + 1 <= width:
+                return f"-{-iv:0{width - 1}d}/(1/2+1/2)"
+            return None
         if width == 11:
             short = _shortest_pow_offset(iv, v)
             if short is not None:
@@ -450,20 +570,8 @@ def synthesize_float(width: int, decimals: int, marked: bool, value: float) -> s
             return "%0*d*%s" % (pad, 1, base)
         return None
 
-    # 2. Non-integral rational `N / D` with exact IEEE-754 bit match.
-    frac = Fraction(v).limit_denominator(100_000)
-    p, q = frac.numerator, frac.denominator
-    if q < 2 or abs(p) >= (1 << 53):
-        return None
-    if bits_of(float(p) / float(q)) != want_bits:
-        return None
-    if p > 0:
-        if len(str(p)) <= width:
-            return "%0*d/%d" % (width, p, q)
-    elif p < 0:
-        if len(str(-p)) + 1 <= width:
-            return "-%0*d/%d" % (width - 1, -p, q)
-    return None
+    # 2. Non-integral rational `N / D` or 1-ULP-shifted `(A/B)*C` / `(A/B)/C`.
+    return _synthesize_rational_fold(width, 0, True, v, want_bits)
 
 
 def for_float(width, decimals, marked, value):

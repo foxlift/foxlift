@@ -536,3 +536,404 @@ def test_verify_report_dataenvironment_include_cache_keeps_layout_fontface_stric
     assert not project._same_table_design(dbf.Table(orig), dbf.Table(rebuilt_no_code))
     assert not project._same_table_design(dbf.Table(orig), dbf.Table(mutated_layout))
     assert not project._same_table_design(dbf.Table(orig), dbf.Table(corrupt_de_font))
+
+
+def test_assemble_and_template_support_all_native_startup_types_with_same_stem(tmp_path: Path):
+    """VFP9 native startup types (P: .prg/.mpr/.spr, Q: .qpr, K: .scx, M: .mnx) match exact suffix even on same stem."""
+    tree = tmp_path / "same_stem"
+    tree.mkdir()
+    (tree / "entry.prg").write_bytes(b"RETURN 1\r\n")
+    (tree / "entry.mpr").write_bytes(b"SET SYSMENU TO DEFAULT\r\n")
+    (tree / "entry.spr").write_bytes(b"RETURN 2\r\n")
+    (tree / "entry.qpr").write_bytes(b"SELECT 1 AS a INTO CURSOR q1\r\n")
+    (tree / "entry.scx").write_bytes(b"form")
+    (tree / "entry.mnx").write_bytes(b"menu")
+    (tree / "entry.dbf").write_bytes(b"table")
+    (tree / "entry.vcx").write_bytes(b"classlib")
+    (tree / "entry.frx").write_bytes(b"report")
+    (tree / "entry.bmp").write_bytes(b"BM12")
+
+    expected_types = {
+        "entry.prg": "P",
+        "entry.mpr": "P",
+        "entry.spr": "P",
+        "entry.qpr": "Q",
+        "entry.scx": "K",
+        "entry.mnx": "M",
+    }
+    base_tmpl = tmp_path / "tmpl_q_only.pjx"
+    q_only = tmp_path / "q_only"
+    q_only.mkdir()
+    (q_only / "seed.qpr").write_bytes(b"SELECT 1\r\n")
+    project.assemble_project(q_only, base_tmpl, startup_prg="seed.qpr")
+
+    for target, want_type in expected_types.items():
+        pjx = tmp_path / f"asm_{target.replace('.', '_')}.pjx"
+        rep = project.assemble_project(tree, pjx, startup_prg=target)
+        assert rep["startup_matched"] == target
+        mains = [
+            (project._row_name(r), project._row_type(r))
+            for r in dbf.Table(pjx).records()
+            if r["MAINPROG"] == b"T"
+        ]
+        assert mains == [(target, want_type)]
+
+        # Also certify write_generated_pjx from a query-only template (no P row in template).
+        tpjx = tmp_path / f"tmpl_{target.replace('.', '_')}.pjx"
+        project.write_generated_pjx(tpjx, base_tmpl, tree, project.VFP_DEFAULT_TIMESTAMP, target)
+        tmains = [
+            (project._row_name(r), project._row_type(r))
+            for r in dbf.Table(tpjx).records()
+            if r["MAINPROG"] == b"T"
+        ]
+        assert tmains == [(target, want_type)]
+
+
+def test_query_project_cli_startup_qpx_attachment_and_no_guessing(tmp_path: Path):
+    """Query-only projects select explicit .qpr startup, attach .qpx siblings, and do not guess when omitted."""
+    tree = tmp_path / "queries"
+    tree.mkdir()
+    for name in ("alpha.qpr", "beta.qpr", "gamma.qpr"):
+        (tree / name).write_bytes(b"SELECT 1 AS x\r\n")
+    (tree / "beta.qpx").write_bytes(b"FAKE_QPX_OBJECT")
+
+    # Explicit --startup beta.qpr succeeds via CLI and attaches sibling .qpx.
+    pjx_explicit = tmp_path / "explicit.pjx"
+    r_ok = subprocess.run(
+        [sys.executable, "-m", "foxlift", "assemble", str(tree), "-o", str(pjx_explicit),
+         "--startup", "beta.qpr", "--json"],
+        capture_output=True, text=True, check=True,
+    )
+    asm = json.loads(r_ok.stdout)
+    assert asm["member_count"] == 3
+    assert asm["type_counts"] == {"Q": 3}
+    assert asm["attached_objects"] == 1
+    assert asm["startup_matched"] == "beta.qpr"
+    recs = {project._row_name(r): r for r in dbf.Table(pjx_explicit).records() if project._row_type(r) == "Q"}
+    assert [k for k, r in recs.items() if r["MAINPROG"] == b"T"] == ["beta.qpr"]
+    assert recs["beta.qpr"]["OBJECT"] == b"FAKE_QPX_OBJECT"
+    assert int(recs["beta.qpr"]["TIMESTAMP"].decode("ascii").strip()) == project.VFP_DEFAULT_TIMESTAMP
+    assert recs["alpha.qpr"]["OBJECT"] == b""
+    assert int(recs["alpha.qpr"]["TIMESTAMP"].decode("ascii").strip()) == 0
+
+    # Omitting --startup on a multi-query tree preserves absent-startup behavior without guessing.
+    pjx_none = tmp_path / "none.pjx"
+    r_none = subprocess.run(
+        [sys.executable, "-m", "foxlift", "assemble", str(tree), "-o", str(pjx_none), "--json"],
+        capture_output=True, text=True, check=True,
+    )
+    asm_none = json.loads(r_none.stdout)
+    assert asm_none["startup_requested"] == ""
+    assert asm_none["startup_matched"] is None
+    assert not any(r["MAINPROG"] == b"T" for r in dbf.Table(pjx_none).records())
+
+    # Single-query tree without --startup unambiguously selects the lone query.
+    single = tmp_path / "single_q"
+    single.mkdir()
+    (single / "only.qpr").write_bytes(b"SELECT 1\r\n")
+    rep_single = project.assemble_project(single, tmp_path / "single.pjx")
+    assert rep_single["startup_matched"] == "only.qpr"
+
+
+def test_unmatchable_explicit_startup_rejected_with_actionable_diagnostic(tmp_path: Path):
+    """Explicit --startup that is unsupported, missing, wrong-dir, wrong-ext, or ambiguous fails cleanly."""
+    import pytest
+
+    tree = tmp_path / "neg"
+    (tree / "a").mkdir(parents=True)
+    (tree / "b").mkdir(parents=True)
+    (tree / "a" / "start.qpr").write_bytes(b"SELECT 1\r\n")
+    (tree / "b" / "start.qpr").write_bytes(b"SELECT 2\r\n")
+    (tree / "only.prg").write_bytes(b"RETURN 1\r\n")
+    (tree / "data.dbf").write_bytes(b"dbf")
+    (tree / "lib.vcx").write_bytes(b"vcx")
+    (tree / "rpt.frx").write_bytes(b"frx")
+    (tree / "logo.bmp").write_bytes(b"BM")
+
+    tmpl = tmp_path / "tmpl.pjx"
+    project.assemble_project(tree, tmpl, startup_prg="only.prg")
+
+    bad_cases = [
+        ("data.dbf", "unsupported type"),
+        ("lib.vcx", "unsupported type"),
+        ("rpt.frx", "unsupported type"),
+        ("logo.bmp", "unsupported type"),
+        ("only.fxp", "unsupported extension"),
+        ("only.qpr", "not found"),
+        ("only.mpr", "not found"),
+        ("start.qpr", "ambiguous"),
+        ("c/start.qpr", "not found"),
+        ("missing.prg", "not found"),
+        ("   ", "blank"),
+    ]
+    for bad_startup, expected_substr in bad_cases:
+        out_pjx = tmp_path / "should_not_exist.pjx"
+        with pytest.raises(ValueError, match=expected_substr):
+            project.assemble_project(tree, out_pjx, startup_prg=bad_startup)
+        assert not out_pjx.exists()
+
+        with pytest.raises(ValueError, match=expected_substr):
+            project.write_generated_pjx(out_pjx, tmpl, tree, project.VFP_DEFAULT_TIMESTAMP, bad_startup)
+        assert not out_pjx.exists()
+
+        proc = subprocess.run(
+            [sys.executable, "-m", "foxlift", "assemble", str(tree), "-o", str(out_pjx),
+             "--startup", bad_startup, "--json"],
+            capture_output=True, text=True,
+        )
+        assert proc.returncode != 0
+        assert expected_substr in proc.stderr
+        assert not out_pjx.exists()
+
+    # Valid explicit nested paths, bare unique stem, and explicit empty absent-startup still succeed.
+    assert project.assemble_project(tree, tmp_path / "ok_a.pjx", startup_prg="a/start.qpr")["startup_matched"] == "a\\start.qpr"
+    assert project.assemble_project(tree, tmp_path / "ok_b.pjx", startup_prg="b\\start.qpr")["startup_matched"] == "b\\start.qpr"
+    assert project.assemble_project(tree, tmp_path / "ok_stem.pjx", startup_prg="only")["startup_matched"] == "only.prg"
+    assert project.assemble_project(tree, tmp_path / "ok_empty.pjx", startup_prg="")["startup_matched"] is None
+
+
+def test_nested_query_startup_respects_code_page_in_assemble_and_template(tmp_path: Path):
+    """Nested non-ASCII query startups (cp1250 Polish & cp936 GBK 0x5c trail byte) work in both project paths."""
+    # 1. Polish cp1250 with NFD input and nested directory
+    pl_tree = tmp_path / "pl"
+    (pl_tree / "zapytania").mkdir(parents=True)
+    nfd_name = "z\u0307aba.qpr"
+    (pl_tree / "zapytania" / nfd_name).write_bytes(b"SELECT 1\r\n")
+    (pl_tree / "zapytania" / "z\u0307aba.prg").write_bytes(b"RETURN 1\r\n")
+
+    pl_pjx = tmp_path / "pl_asm.pjx"
+    rep_pl = project.assemble_project(
+        pl_tree, pl_pjx, startup_prg=f"zapytania/{nfd_name}", filename_code_page=1250
+    )
+    assert rep_pl["startup_matched"] == "zapytania\\żaba.qpr"
+    t_pl = dbf.Table(pl_pjx)
+    assert t_pl.code_page_mark == 0xC8
+    main_pl = next(r for r in t_pl.records() if r["MAINPROG"] == b"T")
+    assert project._row_type(main_pl) == "Q"
+    assert main_pl["NAME"].rstrip(b"\0") == "zapytania\\żaba.qpr".encode("cp1250")
+    assert main_pl["KEY"].rstrip() == "ŻABA".encode("cp1250")
+
+    pl_tmpl_out = tmp_path / "pl_tmpl_out.pjx"
+    project.write_generated_pjx(
+        pl_tmpl_out, pl_pjx, pl_tree, project.VFP_DEFAULT_TIMESTAMP,
+        f"zapytania/{nfd_name}", filename_code_page=1250,
+    )
+    t_pl2 = dbf.Table(pl_tmpl_out)
+    main_pl2 = [r for r in t_pl2.records() if r["MAINPROG"] == b"T"]
+    assert len(main_pl2) == 1
+    assert main_pl2[0]["NAME"].rstrip(b"\0") == "zapytania\\żaba.qpr".encode("cp1250")
+
+    # 2. GBK cp936 with 0x5c trail byte in nested directories
+    gbk_stem = b"\x81\x5c".decode("gbk") + "工"
+    gbk_tree = tmp_path / "gbk"
+    (gbk_tree / "a").mkdir(parents=True)
+    (gbk_tree / "b").mkdir(parents=True)
+    (gbk_tree / "a" / (gbk_stem + ".qpr")).write_bytes(b"SELECT 1\r\n")
+    (gbk_tree / "b" / (gbk_stem + ".qpr")).write_bytes(b"SELECT 2\r\n")
+
+    gbk_pjx = tmp_path / "gbk_asm.pjx"
+    rep_gbk = project.assemble_project(
+        gbk_tree, gbk_pjx, startup_prg=f"b/{gbk_stem}.qpr", filename_code_page=936
+    )
+    assert rep_gbk["startup_matched"] == f"b\\{gbk_stem}.qpr"
+    t_gbk = dbf.Table(gbk_pjx)
+    assert t_gbk.code_page_mark == 0x7A
+    main_gbk = next(r for r in t_gbk.records() if r["MAINPROG"] == b"T")
+    assert main_gbk["NAME"].rstrip(b"\0") == f"b\\{gbk_stem}.qpr".encode("gbk")
+
+    # Template path switches startup from b to a cleanly without corrupting 0x5c trail byte.
+    gbk_tmpl_out = tmp_path / "gbk_tmpl_out.pjx"
+    project.write_generated_pjx(
+        gbk_tmpl_out, gbk_pjx, gbk_tree, project.VFP_DEFAULT_TIMESTAMP,
+        f"a/{gbk_stem}.qpr", filename_code_page=936,
+    )
+    t_gbk2 = dbf.Table(gbk_tmpl_out)
+    main_gbk2 = [r for r in t_gbk2.records() if r["MAINPROG"] == b"T"]
+    assert len(main_gbk2) == 1
+    assert main_gbk2[0]["NAME"].rstrip(b"\0") == f"a\\{gbk_stem}.qpr".encode("gbk")
+
+
+def test_template_deleted_and_excluded_rows_do_not_win_over_live_startup(tmp_path: Path):
+    """Live excluded template rows stay deduplicated/excluded; deleted-only rows re-add; live included duplicates stay unambiguous."""
+    import pytest
+
+    # Build a template with:
+    # - seed.prg (live included)
+    # - only_excl.qpr (live excluded, also physically present in source tree)
+    # - deleted_only.qpr (deleted in template, physically present in source tree -> must re-add)
+    # - live_dup.qpr (one live included row + one live excluded duplicate + one deleted duplicate)
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    for name in ("seed.prg", "only_excl.qpr", "deleted_only.qpr", "live_dup.qpr"):
+        (seed / name).write_bytes(b"SELECT 0\r\n" if name.endswith(".qpr") else b"RETURN 0\r\n")
+    tmpl = tmp_path / "tmpl.pjx"
+    project.assemble_project(seed, tmpl, startup_prg="seed.prg")
+
+    t = dbf.Table(tmpl)
+    recs = list(t.records())
+    idx_by_name = {project._row_name(r): i for i, r in enumerate(recs) if project._row_type(r) != "H"}
+    t.set_field(idx_by_name["only_excl.qpr"], "EXCLUDE", True)
+    t.set_field(idx_by_name["only_excl.qpr"], "MAINPROG", True)
+    # Mark deleted_only.qpr as deleted (with MAINPROG=T to verify deleted row never wins).
+    del_only_idx = idx_by_name["deleted_only.qpr"]
+    t.set_field(del_only_idx, "MAINPROG", True)
+    t.record_bytes[del_only_idx] = b"*" + t.record_bytes[del_only_idx][1:]
+    # Add an excluded duplicate and a deleted duplicate of live_dup.qpr (both with MAINPROG=T).
+    live_dup_idx = idx_by_name["live_dup.qpr"]
+    t.append_clone(live_dup_idx, NAME=b"live_dup.qpr\x00", EXCLUDE=True, MAINPROG=True)
+    t.append_clone(live_dup_idx, NAME=b"live_dup.qpr\x00", EXCLUDE=False, MAINPROG=True)
+    del_dup_idx = len(t.record_bytes) - 1
+    t.record_bytes[del_dup_idx] = b"*" + t.record_bytes[del_dup_idx][1:]
+    dbf.write_table(t, tmpl)
+
+    # Source tree physically contains the excluded file, the deleted-only file, and the live duplicate.
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "only_excl.qpr").write_bytes(b"SELECT 1\r\n")
+    (tree / "deleted_only.qpr").write_bytes(b"SELECT 2\r\n")
+    (tree / "live_dup.qpr").write_bytes(b"SELECT 3\r\n")
+
+    # 1. Normal assembly: excluded file in tree is NOT duplicated with EXCLUDE=False; deleted-only file IS re-added.
+    out_normal = tmp_path / "out_normal.pjx"
+    project.write_generated_pjx(out_normal, tmpl, tree, project.VFP_DEFAULT_TIMESTAMP, "seed.prg")
+    norm_recs = list(dbf.Table(out_normal).records())
+    live_excl_rows = [
+        r for r in norm_recs
+        if not r["_deleted"] and project._row_name(r) == "only_excl.qpr"
+    ]
+    assert len(live_excl_rows) == 1
+    assert live_excl_rows[0]["EXCLUDE"] == b"T"
+    assert live_excl_rows[0]["MAINPROG"] == b"F"
+    live_readded = [
+        r for r in norm_recs
+        if not r["_deleted"] and project._row_name(r) == "deleted_only.qpr"
+    ]
+    assert len(live_readded) == 1 and live_readded[0]["EXCLUDE"] == b"F"
+
+    # 2. Explicit startup on excluded-only file (even though physically present in tree) is rejected.
+    bad_excl = tmp_path / "bad_excl.pjx"
+    with pytest.raises(ValueError, match="excluded"):
+        project.write_generated_pjx(bad_excl, tmpl, tree, project.VFP_DEFAULT_TIMESTAMP, "only_excl.qpr")
+    assert not bad_excl.exists()
+
+    # 3. Deleted-only path re-added from tree can be selected cleanly as startup.
+    out_readd = tmp_path / "out_readd.pjx"
+    project.write_generated_pjx(out_readd, tmpl, tree, project.VFP_DEFAULT_TIMESTAMP, "deleted_only.qpr")
+    readd_mains = [r for r in dbf.Table(out_readd).records() if not r["_deleted"] and r["MAINPROG"] == b"T"]
+    assert len(readd_mains) == 1
+    assert project._row_name(readd_mains[0]) == "deleted_only.qpr"
+    assert readd_mains[0]["EXCLUDE"] == b"F"
+
+    # 4. Existing live included row remains unambiguous alongside excluded and deleted duplicates.
+    out_dup = tmp_path / "out_dup.pjx"
+    project.write_generated_pjx(out_dup, tmpl, tree, project.VFP_DEFAULT_TIMESTAMP, "live_dup.qpr")
+    dup_recs = list(dbf.Table(out_dup).records())
+    dup_live_rows = [r for r in dup_recs if not r["_deleted"] and project._row_name(r) == "live_dup.qpr"]
+    assert len(dup_live_rows) == 2  # original live included + original live excluded; no third copy appended
+    dup_mains = [r for r in dup_recs if not r["_deleted"] and r["MAINPROG"] == b"T"]
+    assert len(dup_mains) == 1
+    assert project._row_name(dup_mains[0]) == "live_dup.qpr"
+    assert dup_mains[0]["EXCLUDE"] == b"F"
+
+
+def test_template_code_page_override_rejects_non_ascii_mismatch_and_allows_safe_cases(tmp_path: Path):
+    """Template code-page overrides accept matching or ASCII-only templates and reject non-ASCII mismatches."""
+    import pytest
+
+    # 1. ASCII-only cp1252 template safely upgrades to cp1250.
+    ascii_src = tmp_path / "ascii_src"
+    ascii_src.mkdir()
+    (ascii_src / "seed.prg").write_bytes(b"RETURN 0\r\n")
+    ascii_tmpl = tmp_path / "ascii_1252.pjx"
+    project.assemble_project(ascii_src, ascii_tmpl, startup_prg="seed.prg", filename_code_page=1252)
+
+    pl_tree = tmp_path / "pl_tree"
+    pl_tree.mkdir()
+    (pl_tree / "żaba.qpr").write_bytes(b"SELECT 1\r\n")
+    upgraded = tmp_path / "upgraded_1250.pjx"
+    project.write_generated_pjx(
+        upgraded, ascii_tmpl, pl_tree, project.VFP_DEFAULT_TIMESTAMP, "żaba.qpr", filename_code_page=1250
+    )
+    t_up = dbf.Table(upgraded)
+    assert t_up.code_page_mark == 0xC8
+    mains = [r for r in t_up.records() if r["MAINPROG"] == b"T"]
+    assert len(mains) == 1 and mains[0]["NAME"].rstrip(b"\0") == "żaba.qpr".encode("cp1250")
+
+    # 2. Non-ASCII cp1250 template (NAME) rejected when overridden to cp1252 or cp936.
+    for target_cp in (1252, 936):
+        bad = tmp_path / f"bad_name_{target_cp}.pjx"
+        with pytest.raises(ValueError, match="cannot be safely reinterpreted"):
+            project.write_generated_pjx(
+                bad, upgraded, pl_tree, project.VFP_DEFAULT_TIMESTAMP, "seed.prg", filename_code_page=target_cp
+            )
+        assert not bad.exists()
+
+    # 3. Non-ASCII cp1250 template (HOMEDIR only, ASCII member NAME) rejected when overridden to cp1252.
+    hd_tmpl = tmp_path / "hd_1250.pjx"
+    project.assemble_project(
+        ascii_src, hd_tmpl, startup_prg="seed.prg", homedir="łódź", filename_code_page=1250
+    )
+    bad_hd = tmp_path / "bad_hd_1252.pjx"
+    with pytest.raises(ValueError, match="cannot be safely reinterpreted"):
+        project.write_generated_pjx(
+            bad_hd, hd_tmpl, ascii_src, project.VFP_DEFAULT_TIMESTAMP, "seed.prg", filename_code_page=1252
+        )
+    assert not bad_hd.exists()
+
+    # Matching cp1250 on the same HOMEDIR template succeeds cleanly.
+    ok_hd = tmp_path / "ok_hd_1250.pjx"
+    project.write_generated_pjx(
+        ok_hd, hd_tmpl, pl_tree, project.VFP_DEFAULT_TIMESTAMP, "żaba.qpr", filename_code_page=1250
+    )
+    assert dbf.Table(ok_hd).code_page_mark == 0xC8
+
+    # 4. Non-ASCII cp1252 template (café.prg) rejected when overridden to cp1250 or cp936.
+    fr_src = tmp_path / "fr_src"
+    fr_src.mkdir()
+    (fr_src / "café.prg").write_bytes(b"RETURN 1\r\n")
+    fr_tmpl = tmp_path / "fr_1252.pjx"
+    project.assemble_project(fr_src, fr_tmpl, startup_prg="café.prg", filename_code_page=1252)
+    for target_cp in (1250, 936):
+        bad_fr = tmp_path / f"bad_fr_{target_cp}.pjx"
+        with pytest.raises(ValueError, match="cannot be safely reinterpreted"):
+            project.write_generated_pjx(
+                bad_fr, fr_tmpl, ascii_src, project.VFP_DEFAULT_TIMESTAMP, "seed.prg", filename_code_page=target_cp
+            )
+        assert not bad_fr.exists()
+
+
+def test_assemble_preserves_crm_and_xsl_resources_and_skips_unrelated_tool_output(tmp_path: Path):
+    """Embedded .crm/.xsl resources assemble as type 'x' and compare byte-for-byte; tool outputs are skipped."""
+    tree = tmp_path / "res_tree"
+    (tree / "cursors").mkdir(parents=True)
+    (tree / "main.prg").write_bytes(b"RETURN 1\r\n")
+    (tree / "cursors" / "drag.crm").write_bytes(b"\x00\x02\x01\x00CURSOR_MASK")
+    (tree / "template.xsl").write_bytes(b"<xsl:stylesheet/>")
+    # Unrelated tool/compiler output must NOT be pulled into the project.
+    for ignored in ("build.log", "main.err", "extract.json", "notes.bak", "scratch.tmp", "main.fxp", "old.pjx", "old.pjt"):
+        (tree / ignored).write_bytes(b"tool-noise")
+
+    pjx = tmp_path / "out.pjx"
+    rep = project.assemble_project(tree, pjx, startup_prg="main.prg")
+    assert rep["member_count"] == 3
+    members = {project._row_name(r).lower(): project._row_type(r) for r in dbf.Table(pjx).records() if project._row_type(r) != "H"}
+    assert members == {
+        "main.prg": "P",
+        "cursors\\drag.crm": "x",
+        "template.xsl": "x",
+    }
+
+    # Byte-for-byte negative control in verify for .crm and .xsl payloads.
+    orig = _make_minimal_app(tmp_path / "orig.app", [
+        ("cursors\\drag.crm", b"\x00\x02\x01\x00CURSOR_MASK"),
+        ("template.xsl", b"<xsl:stylesheet/>"),
+    ])
+    assert project.compare_apps(orig, orig)["full_parity"] is True
+    for name, mutated in (("cursors\\drag.crm", b"\x00\x02\x01\x00CHANGED_MSK"), ("template.xsl", b"<xsl:other/>")):
+        entries = [
+            ("cursors\\drag.crm", mutated if name.endswith(".crm") else b"\x00\x02\x01\x00CURSOR_MASK"),
+            ("template.xsl", mutated if name.endswith(".xsl") else b"<xsl:stylesheet/>"),
+        ]
+        other = _make_minimal_app(tmp_path / f"mut_{Path(name).suffix[1:]}.app", entries)
+        cmp = project.compare_apps(orig, other)
+        assert cmp["full_parity"] is False and cmp["res_diff"] == 1

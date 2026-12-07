@@ -1716,6 +1716,8 @@ SQLSEL_JOIN_RIGHT = 0x59
 SQLSEL_JOIN_FULL = 0xD3   # FULL JOIN / FULL OUTER JOIN (r74-join). OUTER is not on the wire.
 SQLSEL_JOIN_ON = 0x20     # ON <expr> after the joined table/alias, or after a nested JOIN chain.
 SQLSEL_FROM_ALIAS = 0x51  # FROM t alias uses the same 51 f7 <u16> as column AS.
+SQLSEL_FROM_FORCE = 0xCA  # FROM FORCE <table-list>: 15 ca <from-list>.
+SQLSEL_FROM_WITH_BUFFERING = 0xBB  # VFP9 FROM/JOIN <table> [alias] WITH (BUFFERING = <lExpr>): bb fc <expr> fd.
 SQLSEL_INTOCURSOR_MARK = (0xBC, 0xBD)
 SQLSEL_NOFILTER_MARK = 0xCD  # trailing NOFILTER tag, the slot READWRITE (d7) also
                              # occupies; VFP spells them as alternatives on one
@@ -2286,8 +2288,9 @@ SYSVAR_READ = 0xED
 # 0x53 _TOOLBOX, 0x58 _MENUDESIGNER, 0x59 _TOOLTIPTIMEOUT — every one rides
 # `ed <id>` on all three channels, every previously-mapped id confirmed
 # unchanged. r122-sys4b: 0x4b is _OBJECTBROWSER (value / PUT / STORE).
-# `_TASKLIST` compiles to 0x4a and `_CODESENSE` to 0x4f; both stay outside
-# this bank. Remaining gaps: 0x2c-0x2e, 0x4a, 0x4c, 0x4f, and past 0x59.
+# `_TASKLIST` compiles to 0x4a (stays outside this bank). `_CODESENSE` compiles
+# to 0x4f across value / PUT / STORE / DO channels and is mapped below.
+# Remaining gaps: 0x2c-0x2e, 0x4a, 0x4c, and past 0x59.
 SYSTEM_VARS = {
     0x00: "_ALIGNMENT", 0x01: "_BOX", 0x02: "_INDENT", 0x03: "_LMARGIN",
     0x04: "_PADVANCE", 0x05: "_PAGENO", 0x06: "_PBPAGE", 0x07: "_PCOLNO",
@@ -2309,7 +2312,7 @@ SYSTEM_VARS = {
     0x45: "_GETEXPR", 0x46: "_INCLUDE", 0x47: "_GENHTML",
     0x48: "_RUNACTIVEDOC", 0x49: "_SAMPLES", 0x4B: "_OBJECTBROWSER",
     0x4D: "_FOXCODE",
-    0x4E: "_FOXTASK", 0x50: "_INCSEEK", 0x51: "_PAGETOTAL",
+    0x4E: "_FOXTASK", 0x4F: "_CODESENSE", 0x50: "_INCSEEK", 0x51: "_PAGETOTAL",
     0x52: "_FOXREF", 0x53: "_TOOLBOX", 0x54: "_TASKPANE",
     0x55: "_REPORTBUILDER", 0x56: "_REPORTPREVIEW", 0x57: "_REPORTOUTPUT",
     0x58: "_MENUDESIGNER", 0x59: "_TOOLTIPTIMEOUT",

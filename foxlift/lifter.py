@@ -830,6 +830,7 @@ class RenameStmt:
     # r276-renameq: both names were fc-grouped d9 literals. Bare names stay
     # unquoted; quoting them recompiles to this grouped frame instead.
     quoted: bool = False
+    kind: str = ""        # r353: "", "TABLE", "VIEW", or "CONNECTION"
 
 
 @dataclass
@@ -928,6 +929,7 @@ class AppendFromStmt:
     file_type: str = ""
     # r286-appendtail: the SHEET name as rendered text (a bare name, or one grouped expression)
     sheet: str | None = None
+    codepage: object = None
 
 
 @dataclass
@@ -959,6 +961,17 @@ class AppendMemoStmt:
     source: object
     overwrite: bool = False
     bare_name: bool = False       # ungrouped fb: the unquoted filename
+
+
+@dataclass
+class ProceduresTransferStmt:
+    """COPY PROCEDURES TO <target> [AS <cp>] [ADDITIVE] (`11 be 28 ...`) and
+    APPEND PROCEDURES FROM <target> [OVERWRITE] [AS <cp>] (`06 be 15 ...`)."""
+    verb: str
+    target: object
+    bare_name: bool = False
+    flag: str = ""
+    codepage: object = None
 
 
 @dataclass
@@ -1112,13 +1125,15 @@ class ImplementsStmt:
 
 @dataclass
 class AddObjectStmt:
-    """ADD OBJECT <name> AS <class> [WITH prop = expr, ...].
+    """ADD OBJECT [PROTECTED] <name> AS <class> [NOINIT] [WITH prop = expr, ...].
 
-    96 2e f7 <obj> 51 f7 <class> [d1 <f7 prop 10 fc expr>+]. r43-class.
+    96 2e [cc] f7 <obj> 51 f7 <class> [c2] [d1 <f7 prop 10 fc expr>+]. r43-class.
     """
     name: str
     class_name: str
     with_pairs: list = field(default_factory=list)
+    protected: bool = False
+    noinit: bool = False
 
 
 @dataclass
@@ -1705,7 +1720,8 @@ class ReplaceStmt:
     while_cond: object = None   # r107-replace: trailing WHILE clause
     scope_word: object = None   # r107-replace: REST or NEXT scope word
     scope_count: object = None  # r107-replace: NEXT's count expression
-    additive: bool = False      # r107-replace: trailing ADDITIVE mark
+    additive: bool = False      # r107-replace: any pair carries ADDITIVE (0x01)
+    additive_pairs: tuple = ()  # r353: 0-based pair indices carrying per-pair ADDITIVE (0x01)
     for_before_all: bool = False  # r273-fororder: the source wrote FOR before ALL
     in_before_for: bool = False   # r273-inorder: the source wrote IN before FOR
     noopt_first: bool = False     # r282-replacescope: NOOPTIMIZE precedes the ALL it carries
@@ -2664,7 +2680,7 @@ def _scope_words(ast):
     elif isinstance(ast, CreateCursor) and ast.type_word:
         # r312-brackettype: the bracketed type word is an entry with no operand
         words.append(ast.type_word)
-    elif isinstance(ast, DeleteScopeStmt) and ast.kind not in ("FILE", "VIEW"):
+    elif isinstance(ast, DeleteScopeStmt) and ast.kind not in ("FILE", "VIEW", "CONNECTION"):
         if getattr(ast, "bracket_word", None) is not None:
             if isinstance(ast.bracket_word, tuple):
                 words.extend(ast.bracket_word)
@@ -5567,6 +5583,131 @@ def _dec_class_name(buf, t, end, syms):
     return None, t
 
 
+def _dec_list_records(buf, end, syms):
+    """LIST [scope] [FOR <c>] [WHILE <c>] [TO FILE <f> [ADDITIVE]] [OFF]
+    [NOCONSOLE] [FIELDS] [<expr1>, ...] — lead 0x2b record-listing form.
+
+    Wire order canonicalised by VFP9:
+      2b [03|24|1e fc..fd|23 fc..fd] [13 fc..fd] [2b fc..fd]
+         [28 12 <bare|fc..fd> [01]] [1f] [39] [11] f8 03 <n> [<item> (07 <item>)*]
+    Returns CommandLine or None when the stream belongs to the shipped TO FILE
+    (no fields/OFF) or sub-word arms.
+    """
+    k = 1
+    parts = ["LIST"]
+    has_modifier = False
+    if k < end and buf[k] == 0x03:
+        parts.append("ALL")
+        k += 1
+        has_modifier = True
+    elif k < end and buf[k] == 0x24:
+        parts.append("REST")
+        k += 1
+        has_modifier = True
+    elif k < end and buf[k] in (0x1E, 0x23):
+        word = "NEXT" if buf[k] == 0x1E else "RECORD"
+        try:
+            node, k = _fc_group(buf, k + 1, end, syms)
+        except Unsupported:
+            return None
+        parts.append("%s %s" % (word, _emit(node)))
+        has_modifier = True
+    if k < end and buf[k] == 0x13:
+        try:
+            node, k = _fc_group(buf, k + 1, end, syms)
+        except Unsupported:
+            return None
+        parts.append("FOR " + _emit(node))
+        has_modifier = True
+    if k < end and buf[k] == 0x2B:
+        try:
+            node, k = _fc_group(buf, k + 1, end, syms)
+        except Unsupported:
+            return None
+        parts.append("WHILE " + _emit(node))
+        has_modifier = True
+    to_part = None
+    if k + 1 < end and buf[k] == S.TO_MARK and buf[k + 1] == S.COPY_FILE_MARK:
+        t0 = k + 2
+        if t0 < end and buf[t0] == S.STR:
+            nm, k = _dec_str_arg(buf, t0, end)
+            if nm == "" or any(ch in nm for ch in " \t\"'"):
+                return None
+            tgt_txt = nm
+        elif t0 < end and buf[t0] == S.FC:
+            try:
+                node, k = _fc_group(buf, t0, end, syms)
+            except Unsupported:
+                return None
+            tgt_txt = _emit(node)
+        else:
+            return None
+        to_part = "TO FILE " + tgt_txt
+        if k < end and buf[k] == S.COPY_ADDITIVE_MARK:
+            to_part += " ADDITIVE"
+            k += 1
+            has_modifier = True
+    off = False
+    if k < end and buf[k] == 0x1F:
+        off = True
+        k += 1
+        has_modifier = True
+    noconsole = False
+    if k < end and buf[k] == S.REPORT_NOCONSOLE:
+        noconsole = True
+        k += 1
+    fields_kw = False
+    if k < end and buf[k] == S.FIELDS_MARK:
+        fields_kw = True
+        k += 1
+        has_modifier = True
+    if k + 3 > end or buf[k] != 0xF8 or buf[k + 1] != 0x03:
+        return None
+    count = buf[k + 2]
+    k += 3
+    if count == 0 and to_part is not None and not has_modifier:
+        # Preserve shipped `LIST TO FILE (x) NOCONSOLE` and `u_bare_nonoc` refusal.
+        return None
+    if count == 0 and not has_modifier:
+        return None
+    items = []
+    for idx in range(count):
+        if idx > 0:
+            if k >= end or buf[k] != S.ARGJOIN:
+                return None
+            k += 1
+        if k < end and buf[k] == S.FC:
+            try:
+                node, k = _fc_group(buf, k, end, syms)
+            except Unsupported:
+                return None
+            items.append(_emit(node))
+        elif k + 5 <= end and buf[k] == S.WORKAREA_REF \
+                and 1 <= buf[k + 1] <= 10 and buf[k + 2] == S.SYM:
+            wa = chr(ord("A") + buf[k + 1] - 1)
+            items.append("%s.%s" % (wa, _sym(syms, S.u16(buf, k + 3))))
+            k += 5
+        else:
+            q, k2 = _dec_copy_qualified(buf, k, end, syms)
+            if q is None:
+                return None
+            items.append(q)
+            k = k2
+    if k != end:
+        return None
+    if off:
+        parts.append("OFF")
+    if fields_kw:
+        parts.append("FIELDS")
+    if items:
+        parts.append(", ".join(items))
+    if to_part is not None:
+        parts.append(to_part)
+    if noconsole:
+        parts.append("NOCONSOLE")
+    return CommandLine(" ".join(parts))
+
+
 def _dec_read_clauses(buf, end, syms):
     """READ's clause bank behind the bare one-byte statement — r76-read.
 
@@ -5579,6 +5720,7 @@ def _dec_read_clauses(buf, end, syms):
     NOLOCK exclude each other, and EVENTS absorbs everything written behind
     it — `39 d5` is EVENTS' only frame. MENU is a compiler refusal."""
     clauses = []
+    clause_syms = []
     seen = set()
     lock_seen = False
     t = 1
@@ -5591,6 +5733,7 @@ def _dec_read_clauses(buf, end, syms):
             if t + 1 != end or clauses:
                 raise Unsupported("statement lead 0x39 trailing bytes")
             clauses.append(("EVENTS", None))
+            clause_syms.append(None)
             t += 1
         elif b in S.READ_FLAG_WORDS:
             word = S.READ_FLAG_WORDS[b]
@@ -5599,6 +5742,7 @@ def _dec_read_clauses(buf, end, syms):
                     raise Unsupported("statement lead 0x39 trailing bytes")
                 lock_seen = True
             clauses.append((word, None))
+            clause_syms.append(None)
             t += 1
         elif b in S.READ_EXPR_WORDS or b == S.READ_COLOR_MARK:
             if b == S.READ_COLOR_MARK:
@@ -5609,28 +5753,47 @@ def _dec_read_clauses(buf, end, syms):
                 word, t = S.READ_EXPR_WORDS[b], t + 1
             if t >= end or buf[t] != S.FC:
                 raise Unsupported("READ %s operand unwrapped" % word)
-            es, t = _dec_expr(buf, t + 1, end, syms, stop_bytes=_IF_COND_STOP)
+            with _sym_tap() as tap:
+                es, t = _dec_expr(buf, t + 1, end, syms, stop_bytes=_IF_COND_STOP)
             if len(es) != 1:
                 raise Unsupported("READ %s operand unresolved" % word)
             if t < end and buf[t] == S.FD:
                 t += 1
             clauses.append((word, _emit(es[0])))
+            clause_syms.append(tap.idx)
         elif b == S.READ_WITH_MARK:
             names = []
             t += 1
-            while True:
-                if t + 3 > end or buf[t] != S.SYM:
-                    raise Unsupported("READ WITH window name missing")
-                names.append(_sym(syms, S.u16(buf, t + 1)))
-                t += 3
-                if t == end or buf[t] != S.ARGJOIN:
-                    break
-                t += 1
+            with _sym_tap() as tap:
+                while True:
+                    if t + 3 > end or buf[t] != S.SYM:
+                        raise Unsupported("READ WITH window name missing")
+                    names.append(_sym(syms, S.u16(buf, t + 1)))
+                    t += 3
+                    if t == end or buf[t] != S.ARGJOIN:
+                        break
+                    t += 1
             clauses.append(("WITH", ", ".join(names)))
+            clause_syms.append(tap.idx)
         else:
             raise Unsupported("statement lead 0x39 trailing bytes")
     if not clauses:
         raise Unsupported("statement lead 0x39 trailing bytes")
+    if _SYM_TABLE_HI is not None and len(clauses) > 1:
+        # VFP9 canonicalises READ clauses into one wire order regardless of
+        # source spelling, while interning symbols in source order. Reorder
+        # clauses that introduce new symbols by their sorted new-symbol tuple,
+        # leaving non-introducing clauses in their wire slots.
+        new_slots = []
+        for idx, sym_idxs in enumerate(clause_syms):
+            if sym_idxs:
+                fresh = tuple(sorted({i for i in sym_idxs if i > _SYM_TABLE_HI}))
+                if fresh:
+                    new_slots.append((idx, fresh, clauses[idx]))
+        if len(new_slots) > 1:
+            ordered = sorted(new_slots, key=lambda item: (item[1], item[0]))
+            for (slot_idx, _, _), (_, _, clause) in zip(new_slots, ordered):
+                clauses[slot_idx] = clause
     return ReadStmt(tuple(clauses))
 
 
@@ -11498,53 +11661,46 @@ def _dec_create(buf, end, syms):
         # pcph/checkmatinput et al. carry no c2 and bincode1.scx::frmbincode
         # s2[6] carries a lone d1 — so d2 is optional before d1 and c2 optional
         # after the conn name; each renders only when its byte was present.
-        # Anything else under c4 keeps the loud label.
+        # Bare `13 c4` (`CREATE VIEW` / `CREATE SQL VIEW`), `13 c4 cc` (`?`),
+        # and designer/remote-without-connection forms (`13 c4 fb<view> [d2]
+        # [d1 fb<conn> [c2]] [51 fb<query>]`) are measured on VFP9 SP2.
         j = 2
+        if j == end:
+            return CreateStmt(sql_view="", as_query=None,
+                              remote=False, share=False)
+        if j + 1 == end and buf[j] == 0xCC:
+            return CreateStmt(sql_view="?", as_query=None,
+                              remote=False, share=False)
         if j + 3 > end or buf[j] not in (S.STR, S.STR2):
             raise Unsupported("CREATE SQL VIEW name form")
         view, j = _dec_str_arg(buf, j, end)
-        # r148-createlocal: behind the view name the connection clause is a
-        # group the command may leave wholly unspelled. When the AS mark
-        # stands there directly — no d2, no d1, no connection-name string,
-        # no c2 — the statement is the LOCAL view, and the query runs as ONE
-        # stored-source string to statement end exactly as it does behind a
-        # connection (Foxis/employee.vcx::employee s2[11]; matrix q_local_min
-        # et al., which also measure a 271-byte query, an embedded
-        # double-quoted literal, UNION and ';'-folded continuation lines all
-        # riding that one string). Only the no-marker shape is carried, so a
-        # lone d2 with no d1 and a statement ending at the view name keep the
-        # loud label below. `remote_connection` stays None — that None is what
-        # the emitter reads as "no connection clause stood".
+        if j == end:
+            return CreateStmt(sql_view=view, as_query=None,
+                              remote=False, share=False)
+        remote = False
+        if j < end and buf[j] == 0xD2:
+            remote = True
+            j += 1
+        conn = None
+        share = False
+        if j < end and buf[j] == 0xD1:
+            j += 1
+            if j + 3 > end or buf[j] not in (S.STR, S.STR2):
+                raise Unsupported("CREATE SQL VIEW connection name form")
+            conn, j = _dec_str_arg(buf, j, end)
+            if j < end and buf[j] == 0xC2:
+                share = True
+                j += 1
+            if j < end and buf[j] != S.AS_CLAUSE_MARK:
+                raise Unsupported("CREATE SQL VIEW AS clause missing")
+        elif j < end and buf[j] != S.AS_CLAUSE_MARK:
+            raise Unsupported("CREATE SQL VIEW REMOTE CONNECTION missing")
+        query = None
         if j < end and buf[j] == S.AS_CLAUSE_MARK:
             j += 1
             if j >= end or buf[j] not in (S.STR, S.STR2):
                 raise Unsupported("CREATE SQL VIEW query form")
             query, j = _dec_str_arg(buf, j, end)
-            if j != end:
-                raise Unsupported("CREATE trailing bytes")
-            return CreateStmt(sql_view=view, as_query=query,
-                              remote=False, share=False)
-        remote = False
-        if j + 2 <= end and buf[j] == 0xD2 and buf[j + 1] == 0xD1:
-            remote = True
-            j += 2
-        elif j < end and buf[j] == 0xD1:
-            j += 1
-        else:
-            raise Unsupported("CREATE SQL VIEW REMOTE CONNECTION missing")
-        if j + 3 > end or buf[j] not in (S.STR, S.STR2):
-            raise Unsupported("CREATE SQL VIEW connection name form")
-        conn, j = _dec_str_arg(buf, j, end)
-        share = False
-        if j < end and buf[j] == 0xC2:
-            share = True
-            j += 1
-        if j >= end or buf[j] != S.AS_CLAUSE_MARK:
-            raise Unsupported("CREATE SQL VIEW AS clause missing")
-        j += 1
-        if j >= end or buf[j] not in (S.STR, S.STR2):
-            raise Unsupported("CREATE SQL VIEW query form")
-        query, j = _dec_str_arg(buf, j, end)
         if j != end:
             raise Unsupported("CREATE trailing bytes")
         return CreateStmt(sql_view=view, remote_connection=conn,
@@ -12205,12 +12361,17 @@ _NAME_OPERAND_UNSUPPORTED = (
 
 
 def _name_operand(buf, t, end, syms):
-    """SCATTER/GATHER NAME operand (round-28 W4): m.x memvar ref or a two-part
-    member.sym path, exactly as measured under those leads (Xfrxcmd1 s0[21],
-    _reportlistener s54[7]/[12])."""
+    """SCATTER/GATHER NAME operand (round-28 W4, r48, r58, r353):
+    m.x, m.o.prop, o.prop, bare x, .prop (WITH), or grouped (<expr>)."""
     if t + 5 <= end and buf[t] == S.WORKAREA_REF \
             and buf[t + 1] == 0x0D and buf[t + 2] == S.SYM:
         return MemvarRef(_sym(syms, S.u16(buf, t + 3))), t + 5
+    if t + 8 <= end and buf[t] == S.WORKAREA_REF \
+            and buf[t + 1] == 0x0D and buf[t + 2] == S.MEMBER \
+            and buf[t + 5] == S.SYM:
+        # r353: SCATTER/GATHER NAME m.o.prop -> f5 0d f4 <obj> f7 <prop>
+        return MemberPath(["m", _sym(syms, S.u16(buf, t + 3)),
+                           _sym(syms, S.u16(buf, t + 6))]), t + 8
     if t + 6 <= end and buf[t] == S.MEMBER and buf[t + 3] == S.SYM:
         return MemberPath([_sym(syms, S.u16(buf, t + 1)),
                            _sym(syms, S.u16(buf, t + 4))]), t + 6
@@ -12224,6 +12385,10 @@ def _name_operand(buf, t, end, syms):
         # `SCATTER MEMO NAME .oMember` -> 5e 1b 4a e2 f7 <sym>. It rides both
         # leads, every 08/1b prefix and a trailing 01 ADDITIVE.
         return WithMemberPath([_sym(syms, S.u16(buf, t + 2))]), t + 4
+    if t < end and buf[t] == S.FC:
+        # r353: parenthesised name expression `SCATTER/GATHER NAME (<expr>)`
+        # wires `4a fc <expr> [fd]` (measured across all BLANK/MEMO/ADDITIVE/FIELDS forms).
+        return _fc_group(buf, t, end, syms)
     raise Unsupported(_NAME_OPERAND_UNSUPPORTED)
 
 
@@ -12350,12 +12515,16 @@ def _dec_scatter_gather(buf, end, syms, *, verb, what):
         raise Unsupported(what) from None
     if t != end:
         raise Unsupported(what)
-    # r322-scatterorder: `SCATTER/GATHER FIELDS [LIKE/EXCEPT] ... TO/FROM/NAME`
+    # r322-scatterorder / r353: `SCATTER/GATHER FIELDS [LIKE/EXCEPT] ... TO/FROM/NAME`
     # compiles to the same frame as destination-first, but interns the FIELDS
     # names (including identifier prefixes of LIKE/EXCEPT skeletons) before a
     # newly introduced destination symbol (oracle round322_cells s01-s16).
-    fields_first = False
-    if (_SYM_TABLE_HI is not None and not memvar and not additive
+    # For `SCATTER ... NAME <obj> ADDITIVE FIELDS ...` vs `FIELDS ... NAME <obj>
+    # ADDITIVE`, standalone frame decodes (`_SYM_TABLE_HI is None`) preserve the
+    # r58 default (`FIELDS` before `NAME ... ADDITIVE`); program decodes check
+    # symbol order so `NAME (m.oObj) ADDITIVE FIELDS f1, f2` keeps `NAME` first.
+    fields_first = bool(additive and (names or like or excep))
+    if (_SYM_TABLE_HI is not None and not memvar
             and (names or like or excep)):
         dest_idxs = [i for i in _SYM_SEEN[dest_mark:dest_end]
                      if i > _SYM_TABLE_HI]
@@ -12370,8 +12539,8 @@ def _dec_scatter_gather(buf, end, syms, *, verb, what):
                 fidx = _table_new_index(syms, m_sk.group(1))
                 if fidx is not None:
                     field_idxs.append(fidx)
-            if field_idxs and min(field_idxs) < dest_lo:
-                fields_first = True
+            if field_idxs:
+                fields_first = min(field_idxs) < dest_lo
     if scatter:
         return ScatterStmt(target=target, memvar=memvar, memo=memo,
                            blank=blank, name_obj=name_obj, additive=additive,
@@ -12424,7 +12593,7 @@ def _emit_scatter_gather(ast):
         parts.append("MEMO")
     if scatter and ast.blank:
         parts.append("BLANK")
-    if (additive or ast.fields_first) and fields:
+    if ast.fields_first and fields:
         parts.append(fields)
         fields = ""
     if scatter and ast.target is not None:
@@ -12505,6 +12674,7 @@ class IndexOnStmt:
     of_file: str = None    # r76-indexof: the .cdx file behind c3
     collate: str = None    # r76-indexof: the COLLATE sequence behind 6b
     binary: bool = False   # r76-indexof: cb
+    for_before_tag: bool = False  # FOR written ahead of TAG (symbol-table order)
 
 
 @dataclass
@@ -13721,11 +13891,23 @@ def _dec_sql_from_table(buf, j, end, syms):
     return _dec_str_arg(buf, j, end)
 
 
+def _dec_sql_from_buffering(buf, j, end, syms):
+    """Optional VFP9 FROM/JOIN clause: WITH (BUFFERING = <lExpr>) -> bb fc <expr> fd."""
+    if j + 1 < end and buf[j] == S.SQLSEL_FROM_WITH_BUFFERING \
+            and buf[j + 1] == S.FC:
+        bes, bk = _dec_expr(buf, j + 2, end, syms, stop_bytes=_IF_COND_STOP)
+        if len(bes) != 1 or bk >= end or buf[bk] != S.FD:
+            raise Unsupported("SQL WITH (BUFFERING) unresolved")
+        return " WITH (BUFFERING = %s)" % _emit(bes[0]), bk + 1
+    return "", j
+
+
 def _dec_sql_from_list(buf, j, end, syms):
     """r74-columns: the FROM table list of one SELECT arm.
 
     A comma-separated list of entries — a name, a string or an fc-wrapped
-    expression, each optionally aliased with `51 f7 <sym>` and each carrying
+    expression, each optionally aliased with `51 f7 <sym>` and optionally
+    carrying VFP9 `WITH (BUFFERING = <lExpr>)` (`bb fc <expr> fd`), plus
     its own JOIN chain — with `07` between the entries. A `07` here can only
     be that separator: the projection has not started yet and every projection
     item opens with `fc`, `c7` or `f4 <alias> c7`.
@@ -13736,6 +13918,10 @@ def _dec_sql_from_list(buf, j, end, syms):
     the wire. r124-explstr: JOIN table atoms use the same string / fc / e8
     reader as FROM. Returns (text, next_index).
     """
+    force_prefix = ""
+    if j < end and buf[j] == S.SQLSEL_FROM_FORCE:
+        force_prefix = "FORCE "
+        j += 1
     entries = []
     while True:
         ent, j = _dec_sql_from_table(buf, j, end, syms)
@@ -13744,6 +13930,8 @@ def _dec_sql_from_list(buf, j, end, syms):
                 and buf[j + 1] == S.SYM:
             ent = ent + " " + _sym(syms, S.u16(buf, j + 2))
             j += 4
+        buf_txt, j = _dec_sql_from_buffering(buf, j, end, syms)
+        ent = ent + buf_txt
         join_specs = []
         on_exprs = []
         saw_on = False
@@ -13760,6 +13948,8 @@ def _dec_sql_from_list(buf, j, end, syms):
                         and buf[j + 1] == S.SYM:
                     jtbl = jtbl + " " + _sym(syms, S.u16(buf, j + 2))
                     j += 4
+                jbuf_txt, j = _dec_sql_from_buffering(buf, j, end, syms)
+                jtbl = jtbl + jbuf_txt
                 join_specs.append((kw, jtbl))
                 continue
             if j < end and buf[j] == S.SQLSEL_JOIN_ON:
@@ -13791,7 +13981,7 @@ def _dec_sql_from_list(buf, j, end, syms):
             j += 1
             continue
         break
-    return ", ".join(entries), j
+    return force_prefix + ", ".join(entries), j
 
 
 def _star_intern_neither(syms) -> bool:
@@ -15894,15 +16084,17 @@ def _dec_statement(buf, syms):
         # keyword byte is context-local to this lead, as under 09/3c/80.
         if end >= 4 and buf[1] == S.DEFINE_WINDOW_KW \
                 and buf[2] == S.ACTIVATE_WIN_SAME:
-            # r40-H second WINDOW frame: `74 2c cf <name>` = ACTIVATE WINDOW
-            # <name> SAME, with NO IN-WINDOW argument. Oracle f21
-            # ('ACTIVATE WINDOW (lcWindow) SAME' -> 742ccffcf7010003) is
-            # raw-equal to _reports.vcx::_output #110 modulo symbol index; d10
-            # pins the bare-name spelling 742ccff70000.
+            # r40-H + r353: `74 2c cf <name>` = ACTIVATE WINDOW <name> SAME.
             if buf[3] == S.SYM:
                 if end != 6:
                     raise Unsupported("ACTIVATE WINDOW trailing bytes")
                 name = Sym(_sym(syms, S.u16(buf, 4)))
+            elif buf[3] in (S.STR, S.STR2):
+                dq = buf[3] == S.STR2
+                ntxt, t = _dec_str_arg(buf, 3, end)
+                if t != end:
+                    raise Unsupported("ACTIVATE WINDOW trailing bytes")
+                name = Str(ntxt, dq=dq)
             else:
                 name, t = _fc_group(buf, 3, end, syms)
                 if t != end:
@@ -15922,33 +16114,39 @@ def _dec_statement(buf, syms):
                 noshow = True
                 t += 1
             if t < end and buf[t] == S.GO_IN_CLAUSE:
-                # r114-fcwrap: IN <bare> — `ACTIVATE WINDOW w IN p` wires the
-                # parent as a bare f7 symbol (matrix q_actwin_in_bare,
-                # raw-equal to the IN WINDOW / IN SCREEN spellings). Only the
-                # measured f7 binds; anything else keeps the refusal.
+                # r114-fcwrap + r353: IN <parent> accepts bare f7, quoted d9/fb, or fc-group.
                 if t + 4 <= end and buf[t + 1] == S.SYM:
                     in_win, t = Sym(_sym(syms, S.u16(buf, t + 2))), t + 4
+                elif t + 4 <= end and buf[t + 1] in (S.STR, S.STR2):
+                    dq = buf[t + 1] == S.STR2
+                    ptxt, t = _dec_str_arg(buf, t + 1, end)
+                    in_win = Str(ptxt, dq=dq)
                 else:
                     in_win, t = _fc_group(buf, t + 1, end, syms)
-                # ... and so is the name behind it (matrix q_actwin_mixed:
-                # grouped parent, bare name — each slot independently
-                # bare-or-grouped).
                 if t + 3 <= end and buf[t] == S.SYM:
                     name, t = Sym(_sym(syms, S.u16(buf, t + 1))), t + 3
+                elif t + 3 <= end and buf[t] in (S.STR, S.STR2):
+                    dq = buf[t] == S.STR2
+                    ntxt, t = _dec_str_arg(buf, t, end)
+                    name = Str(ntxt, dq=dq)
                 else:
                     name, t = _fc_group(buf, t, end, syms)
                 if t != end:
                     raise Unsupported("ACTIVATE WINDOW trailing bytes")
                 return ActivateWindowStmt(name, in_win, noshow,
                                           modifier=modifier)
-            # r42-I7: clause-free 74 2c <name> — bare f7 <sym> or an fc-group.
-            # r117: the same name slot behind TOP/BOTTOM and/or NOSHOW
-            # without IN (corpus `74 2c ce f7…`).
-            if t < end and buf[t] in (S.SYM, S.FC):
+            # r42-I7 / r117 / r353: bare f7, quoted d9/fb, or fc-group.
+            if t < end and buf[t] in (S.SYM, S.STR, S.STR2, S.FC):
                 if buf[t] == S.SYM:
                     if t + 3 != end:
                         raise Unsupported("ACTIVATE WINDOW frame shape")
                     name = Sym(_sym(syms, S.u16(buf, t + 1)))
+                elif buf[t] in (S.STR, S.STR2):
+                    dq = buf[t] == S.STR2
+                    ntxt, t = _dec_str_arg(buf, t, end)
+                    if t != end:
+                        raise Unsupported("ACTIVATE WINDOW frame shape")
+                    name = Str(ntxt, dq=dq)
                 else:
                     name, t = _fc_group(buf, t, end, syms)
                     if t != end:
@@ -16608,6 +16806,10 @@ def _dec_statement(buf, syms):
         if word is not None:
             clause = word
             t = 2
+        if lead == 0x2B and clause is None:
+            rec_list = _dec_list_records(buf, end, syms)
+            if rec_list is not None:
+                return rec_list
         if lead == 0x17 and clause is not None and t == end:
             # The table's old one-tuple readings (17 / 17 1b / 17 cb),
             # plus the measured 17 2e and 17 31. Bare 2b+sub-word stays
@@ -16896,16 +17098,21 @@ def _dec_statement(buf, syms):
             t += 1
         in_win = None
         if t < end and buf[t] == 0x16:
-            # r114-fcwrap: IN <bare> — `SHOW WINDOW w IN p` wires the parent
-            # as a bare f7 symbol (matrix q_show_in_bare, raw-equal to the
-            # IN WINDOW spelling; HIDE shares the frame, q_hide_in_bare).
-            # Only the measured f7 binds; anything else keeps the refusal.
+            # r114-fcwrap + r353: IN <parent> accepts bare f7, quoted d9/fb, or fc-group.
             if t + 4 <= end and buf[t + 1] == S.SYM:
                 in_win, t = Sym(_sym(syms, S.u16(buf, t + 2))), t + 4
+            elif t + 4 <= end and buf[t + 1] in (S.STR, S.STR2):
+                dq = buf[t + 1] == S.STR2
+                ptxt, t = _dec_str_arg(buf, t + 1, end)
+                in_win = Str(ptxt, dq=dq)
             else:
                 in_win, t = _fc_group(buf, t + 1, end, syms)
         if t + 3 <= end and buf[t] == S.SYM:
             name, t = Sym(_sym(syms, S.u16(buf, t + 1))), t + 3
+        elif t + 3 <= end and buf[t] in (S.STR, S.STR2):
+            dq = buf[t] == S.STR2
+            ntxt, t = _dec_str_arg(buf, t, end)
+            name = Str(ntxt, dq=dq)
         elif t < end and buf[t] == S.FC:
             name, t = _fc_group(buf, t, end, syms)
         else:
@@ -17148,6 +17355,34 @@ def _dec_statement(buf, syms):
         # the d4 TYPE keyword (r47-typeword) and five of the seventeen type
         # words (r48-valsweep).
         t = j
+        # COPY PROCEDURES TO <target> [AS <cp>] [ADDITIVE]:
+        # `11 be 28 {<bare fb> | fc <expr> [fd]} [51 fc <cp> [fd]] [01]`.
+        if t + 2 <= end and buf[t] == 0xBE and buf[t + 1] == S.TO_MARK:
+            t += 2
+            bare_name = False
+            if t < end and buf[t] == S.STR:
+                nm, t = _dec_str_arg(buf, t, end)
+                target, bare_name = Str(nm), True
+            elif t < end and buf[t] == S.FC:
+                try:
+                    target, t = _fc_group(buf, t, end, syms)
+                except Unsupported:
+                    raise Unsupported("COPY PROCEDURES target form")
+            else:
+                raise Unsupported("COPY PROCEDURES target form")
+            cp = None
+            if t < end and buf[t] == S.AS_CLAUSE_MARK:
+                try:
+                    cp, t = _fc_group(buf, t + 1, end, syms)
+                except Unsupported:
+                    raise Unsupported("COPY PROCEDURES AS unresolved")
+            flag = ""
+            if t < end and buf[t] == S.COPY_ADDITIVE_MARK:
+                flag, t = "ADDITIVE", t + 1
+            if t != end:
+                raise Unsupported("COPY PROCEDURES trailing bytes")
+            return ProceduresTransferStmt("COPY", target, bare_name=bare_name,
+                                          flag=flag, codepage=cp)
         name_from = None
         memo_field = None
         if t + 3 <= end and buf[t] == S.COPY_FILE_MARK:
@@ -18460,6 +18695,34 @@ def _dec_statement(buf, syms):
             if j != end:
                 raise Unsupported("APPEND MEMO trailing bytes")
             return AppendMemoStmt(fld, fname, overwrite, bare_name=bare_name)
+        if end >= 4 and buf[1] == 0xBE and buf[2] == S.APPEND_FROM_MARK:
+            # APPEND PROCEDURES FROM <target> [OVERWRITE] [AS <cp>]:
+            # `06 be 15 {<bare fb> | fc <expr> [fd]} [c5] [51 fc <cp> [fd]]`.
+            j = 3
+            bare_name = False
+            if j < end and buf[j] == S.STR:
+                nm, j = _dec_str_arg(buf, j, end)
+                target, bare_name = Str(nm), True
+            elif j < end and buf[j] == S.FC:
+                try:
+                    target, j = _fc_group(buf, j, end, syms)
+                except Unsupported:
+                    raise Unsupported("APPEND PROCEDURES target form")
+            else:
+                raise Unsupported("APPEND PROCEDURES target form")
+            flag = ""
+            if j < end and buf[j] == 0xC5:
+                flag, j = "OVERWRITE", j + 1
+            cp = None
+            if j < end and buf[j] == S.AS_CLAUSE_MARK:
+                try:
+                    cp, j = _fc_group(buf, j + 1, end, syms)
+                except Unsupported:
+                    raise Unsupported("APPEND PROCEDURES AS unresolved")
+            if j != end:
+                raise Unsupported("APPEND PROCEDURES trailing bytes")
+            return ProceduresTransferStmt("APPEND", target, bare_name=bare_name,
+                                          flag=flag, codepage=cp)
         if end >= 3 and buf[1] == S.APPEND_FROM_MARK:
             # ORACLE round-25 BOUND (c4/c5) + corpus alignment
             # xfrxlib.vcx::cboHierarchy s1 stmts[18]/[23]:
@@ -18567,25 +18830,32 @@ def _dec_statement(buf, syms):
             if j < end and buf[j] in S.FILE_TYPE_WORDS:
                 file_type = S.FILE_TYPE_WORDS[buf[j]]
                 j += 1
-                # only DELIMITED takes a WITH tail: `d1 bf {c4 | <string>}`
-                if file_type == "DELIMITED" and j + 1 < end \
-                        and buf[j] == 0xD1 and buf[j + 1] == 0xBF:
-                    j += 2
-                    if j < end and buf[j] == 0xC4:
-                        delimited = ("TAB",)
-                        j += 1
-                    elif j < end and buf[j] in (S.STR, S.STR2):
-                        delim_char, j = _dec_str_arg(buf, j, end)
-                        delimited = ("CHARACTER", delim_char)
-                    else:
-                        raise Unsupported(
-                            "APPEND trailing bytes (variants unforced)")
-                # r286-appendtail: `d1 fb <str>` is WITH <str> with no CHARACTER word.
-                # Oracle: WITH ,  WITH ","  and  WITH ','  all wire fb 01 00 2c.
-                elif file_type == "DELIMITED" and j + 1 < end \
-                        and buf[j] == 0xD1 and buf[j + 1] == S.STR:
-                    delim_char, j = _dec_str_arg(buf, j + 1, end)
-                    delimited = ("DELIMITER", delim_char)
+                # only DELIMITED takes a WITH tail:
+                #   `d1 fb <delim>` (WITH <delim>), optionally followed by
+                #   `d1 bf {c4 TAB | 08 BLANK | <str>}` (WITH TAB|BLANK|CHARACTER <c>).
+                if file_type == "DELIMITED":
+                    delim_char = None
+                    if j + 1 < end and buf[j] == 0xD1 and buf[j + 1] == S.STR:
+                        delim_char, j = _dec_str_arg(buf, j + 1, end)
+                    if j + 1 < end and buf[j] == 0xD1 and buf[j + 1] == 0xBF:
+                        j += 2
+                        if j < end and buf[j] == 0xC4 and delim_char is None:
+                            delimited = ("TAB",)
+                            j += 1
+                        elif j < end and buf[j] == 0x08 and delim_char is None:
+                            delimited = ("BLANK",)
+                            j += 1
+                        elif j < end and buf[j] in (S.STR, S.STR2):
+                            sep_char, j = _dec_str_arg(buf, j, end)
+                            if delim_char is not None:
+                                delimited = ("DELIMITER_CHARACTER", delim_char, sep_char)
+                            else:
+                                delimited = ("CHARACTER", sep_char)
+                        else:
+                            raise Unsupported(
+                                "APPEND trailing bytes (variants unforced)")
+                    elif delim_char is not None:
+                        delimited = ("DELIMITER", delim_char)
             elif type_word:
                 raise Unsupported("APPEND TYPE without a file type")
             # r286-appendtail: SHEET <name> behind the file operand, with no type word or
@@ -18612,13 +18882,19 @@ def _dec_statement(buf, syms):
                         raise Unsupported("APPEND SHEET unresolved")
                 except Unsupported:
                     raise Unsupported("APPEND trailing bytes (variants unforced)")
+            codepage = None
+            if j < end and buf[j] == S.AS_CLAUSE_MARK:
+                try:
+                    codepage, j = _fc_group(buf, j + 1, end, syms)
+                except Unsupported:
+                    raise Unsupported("APPEND trailing bytes (variants unforced)")
             if j != end:
                 raise Unsupported("APPEND trailing bytes (variants unforced)")
             return AppendFromStmt(es[0], cond=cond, fields=fields,
                                   delimited=delimited, bare_name=bare_name,
                                   to_array=to_array,
                                   type_word=type_word, file_type=file_type,
-                                  sheet=sheet)
+                                  sheet=sheet, codepage=codepage)
         raise Unsupported("APPEND trailing bytes (variants unforced)")
     if lead == S.NODEFAULT_LEAD:
         if end != 1:
@@ -20497,6 +20773,15 @@ def _dec_statement(buf, syms):
         if end == 4 and buf[1] == 0x68 and buf[2] == S.TO_MARK \
                 and buf[3] in S.SET_KEYCOMP_MODES:
             return SetStmt("SET KEYCOMP TO %s" % S.SET_KEYCOMP_MODES[buf[3]])
+        # SET COMPATIBLE ON|OFF [PROMPT|NOPROMPT] (`47 41 {1f|20} [{22|4d}]`).
+        if end in (3, 4) and buf[1] == 0x41 and buf[2] in (0x1F, 0x20):
+            mode = "OFF" if buf[2] == 0x1F else "ON"
+            if end == 3:
+                return SetStmt("SET COMPATIBLE %s" % mode)
+            if buf[3] == 0x22:
+                return SetStmt("SET COMPATIBLE %s PROMPT" % mode)
+            if buf[3] == 0x4D:
+                return SetStmt("SET COMPATIBLE %s NOPROMPT" % mode)
         raise Unsupported("SET variant outside forced subset")
     if lead == S.REPLACE_LEAD:
         pairs = []
@@ -20582,6 +20867,7 @@ def _dec_statement(buf, syms):
         else:
             j = 1
         pairs_mark = len(_SYM_SEEN)   # r308-forahead: the field list starts here
+        additive_pairs: list[int] = []
         while True:
             lv, j = _dec_quoted_target(buf, j, end)
             if lv is None and j + 5 <= end and buf[j] == S.WORKAREA_REF \
@@ -20615,7 +20901,8 @@ def _dec_statement(buf, syms):
                     all_first=_replace_all_first(syms, all_scope, in_spec,
                                                  None),
                     while_cond=while_cond, scope_word=scope_word,
-                    scope_count=scope_count, additive=additive)
+                    scope_count=scope_count, additive=additive,
+                    additive_pairs=tuple(additive_pairs))
             # the FINAL pair's fd is consumed by the reader's fd-fe strip, so a clean
             # run-to-end is legal; mid-statement pairs keep their fd before 07/ALL
             if k < end and buf[k] == S.FD:
@@ -20625,6 +20912,27 @@ def _dec_statement(buf, syms):
             if final_paren and k == end:
                 es[0] = Paren(es[0])
             pairs.append((lv, es[0]))
+            if k < end and buf[k] == 0x01 and not all_scope and scope_word is None:
+                # r107-replace / r353: ADDITIVE (0x01) is a per-assignment mark
+                # riding immediately after its WITH <expr> fd — before 07 (next
+                # pair) and before any statement tail (30 NOOPTIMIZE / 03 ALL /
+                # 24 REST / 13 FOR / 2b WHILE / 1e NEXT).
+                additive_pairs.append(len(pairs) - 1)
+                additive = True
+                k += 1
+                if k == end:
+                    # r282-replacescope: a trailing 03 behind ADDITIVE is the
+                    # ALL the stripped scope byte carries (`fd 01 03`)
+                    scope = all_scope or strip_all
+                    af = _replace_all_first(syms, scope, in_spec, None)
+                    return ReplaceStmt(
+                        pairs, all_scope=scope, in_spec=in_spec,
+                        all_first=af,
+                        while_cond=while_cond, scope_word=scope_word,
+                        scope_count=scope_count, additive=True,
+                        additive_pairs=tuple(additive_pairs),
+                        nooptimize=nooptimize,
+                        noopt_first=_replace_noopt_first(syms, nooptimize, scope, af))
             if k == end:
                 scope = all_scope or (strip_all and not final_paren)
                 af = _replace_all_first(syms, scope, in_spec, None)
@@ -20633,6 +20941,7 @@ def _dec_statement(buf, syms):
                     all_first=af,
                     while_cond=while_cond, scope_word=scope_word,
                     scope_count=scope_count, additive=additive,
+                    additive_pairs=tuple(additive_pairs),
                     nooptimize=nooptimize,
                     noopt_first=_replace_noopt_first(syms, nooptimize, scope, af))
             if buf[k] == S.REPLACE_NOOPTIMIZE and not nooptimize:
@@ -20654,6 +20963,7 @@ def _dec_statement(buf, syms):
                         all_first=af,
                         while_cond=while_cond, scope_word=scope_word,
                         scope_count=scope_count, additive=additive,
+                        additive_pairs=tuple(additive_pairs),
                         nooptimize=True,
                         noopt_first=_replace_noopt_first(syms, True, scope, af))
             if buf[k] == 0x03:
@@ -20670,6 +20980,7 @@ def _dec_statement(buf, syms):
                         all_first=af,
                         while_cond=while_cond, scope_word=scope_word,
                         scope_count=scope_count, additive=additive,
+                        additive_pairs=tuple(additive_pairs),
                         nooptimize=nooptimize,
                         noopt_first=_replace_noopt_first(syms, nooptimize, True, af))
             if buf[k] == 0x24 and not all_scope and scope_word is None \
@@ -20685,23 +20996,7 @@ def _dec_statement(buf, syms):
                                                      None),
                         while_cond=while_cond, scope_word=scope_word,
                         scope_count=scope_count, additive=additive,
-                        nooptimize=nooptimize)
-            if buf[k] == 0x01 and not all_scope and scope_word is None \
-                    and not additive:
-                # r107-replace: ADDITIVE rides the ALL slot
-                # ('REPLACE f WITH 1 ADDITIVE [FOR c]', measured).
-                additive = True
-                k += 1
-                if k == end:
-                    # r282-replacescope: a trailing 03 behind ADDITIVE is the
-                    # ALL the stripped scope byte carries (`fd 01 03`)
-                    scope = all_scope or strip_all
-                    return ReplaceStmt(
-                        pairs, all_scope=scope, in_spec=in_spec,
-                        all_first=_replace_all_first(syms, scope, in_spec,
-                                                     None),
-                        while_cond=while_cond, scope_word=scope_word,
-                        scope_count=scope_count, additive=additive,
+                        additive_pairs=tuple(additive_pairs),
                         nooptimize=nooptimize)
             if buf[k] == S.ARGJOIN:
                 j = k + 1
@@ -20766,6 +21061,7 @@ def _dec_statement(buf, syms):
                                        scope_word=scope_word,
                                        scope_count=scope_count,
                                        additive=additive,
+                                       additive_pairs=tuple(additive_pairs),
                                        nooptimize=nooptimize)
                 scope = all_scope or strip_all
                 all_first = _replace_all_first(
@@ -20777,6 +21073,7 @@ def _dec_statement(buf, syms):
                     pairs, all_scope=scope, for_cond=fes[0], in_spec=in_spec,
                     while_cond=while_cond, scope_word=scope_word,
                     scope_count=scope_count, additive=additive,
+                    additive_pairs=tuple(additive_pairs),
                     nooptimize=nooptimize, all_first=all_first,
                     fields_lo=fields_lo, cond_lo=cond_lo,
                     for_before_all=_replace_for_before_all(
@@ -20814,6 +21111,7 @@ def _dec_statement(buf, syms):
                                    scope_word=scope_word,
                                    scope_count=scope_count,
                                    additive=additive,
+                                   additive_pairs=tuple(additive_pairs),
                                    nooptimize=nooptimize)
             if buf[k] == 0x1E and k + 1 < end and buf[k + 1] == S.FC:
                 # r107-replace: NEXT scope with its count, statement-final
@@ -20833,6 +21131,7 @@ def _dec_statement(buf, syms):
                                        None),
                                    scope_word="NEXT", scope_count=nes[0],
                                    additive=additive,
+                                   additive_pairs=tuple(additive_pairs),
                                    nooptimize=nooptimize)
             raise Unsupported("REPLACE trailing bytes")
     if lead in (S.SUM_LEAD, S.COUNT_LEAD):
@@ -21467,22 +21766,23 @@ def _dec_statement(buf, syms):
                         text += " OF " + of
                     return CommandLine(text)
             raise Unsupported("DELETE trailing bytes")
-        if t < end and buf[t] == 0xC4:
+        if t < end and buf[t] in (0xC4, 0xD1):
+            # r99-delete + r353: `DELETE VIEW` (0xc4) and `DELETE CONNECTION` (0xd1).
+            del_kind = "VIEW" if buf[t] == 0xC4 else "CONNECTION"
             t += 1
             if t < end and buf[t] in (S.STR, S.STR2):
                 name, t2 = _dec_str_arg(buf, t, end)
                 if t2 != end:
                     raise Unsupported("DELETE trailing bytes")
-                return DeleteScopeStmt("VIEW", name)
-            # r99-delete: `DELETE VIEW (<expr>)` (`14 c4 fc<expr>`, the
-            # closing fd reader-stripped; oracle-measured).
+                return DeleteScopeStmt(del_kind, name)
             if t < end and buf[t] == S.FC:
                 try:
                     operand, t2 = _fc_group(buf, t, end, syms)
                 except Unsupported:
-                    raise Unsupported("DELETE view expression unresolved")
+                    raise Unsupported("DELETE %s expression unresolved"
+                                      % del_kind.lower())
                 if t2 == end:
-                    return DeleteScopeStmt("VIEW", operand)
+                    return DeleteScopeStmt(del_kind, operand)
             raise Unsupported("DELETE trailing bytes")
         # Round-31: `16 f7 <sym>` = the compiled IN-work-area clause — the same
         # clause-first wire byte REPLACE carries under its own lead ('REPLACE ..
@@ -21680,6 +21980,28 @@ def _dec_statement(buf, syms):
             if t != end:
                 raise Unsupported("RENAME CLASS trailing bytes")
             return RenameClassStmt(name, library, new)
+        # r353: RENAME TABLE (0x31) / VIEW (0xc4) / CONNECTION (0xd1) <old> TO <new>.
+        if end >= 2 and buf[1] in (0x31, 0xC4, 0xD1):
+            rkind = {0x31: "TABLE", 0xC4: "VIEW", 0xD1: "CONNECTION"}[buf[1]]
+            t = 2
+            if t < end and buf[t] == S.FC:
+                old_obj, t = _fc_group(buf, t, end, syms)
+            elif t < end and buf[t] in (S.STR, S.STR2):
+                old_obj, t = _dec_str_arg(buf, t, end)
+            else:
+                raise Unsupported("RENAME %s old-name missing" % rkind)
+            if t >= end or buf[t] != S.TO_MARK:
+                raise Unsupported("statement lead 0x3d missing TO")
+            t += 1
+            if t < end and buf[t] == S.FC:
+                new_obj, t = _fc_group(buf, t, end, syms)
+            elif t < end and buf[t] in (S.STR, S.STR2):
+                new_obj, t = _dec_str_arg(buf, t, end)
+            else:
+                raise Unsupported("statement lead 0x3d new-name form unmeasured")
+            if t != end:
+                raise Unsupported("statement lead 0x3d trailing bytes")
+            return RenameStmt(old_obj, new_obj, kind=rkind)
         # r276-renameq: grouped d9 old name, its fd, TO, grouped d9 new name
         # to end. `3d fc d9 <old> fd 28 fc d9 <new>`. An expression new name
         # stays refused. Grouped old names that do not close at fd (a
@@ -22033,7 +22355,9 @@ def _dec_statement(buf, syms):
         if k >= end or buf[k] != S.FD:
             raise Unsupported("statement lead 0x26")
         t = k + 1
+        expr_seen = set(_SYM_SEEN)
         tag = ""
+        tag_sym_idx = None
         to_file = None
         if t < end and buf[t] == S.INDEX_TO_MARK:
             # r76-indexto: `INDEX ON <expr> TO <idx file>` — the single-index
@@ -22050,7 +22374,8 @@ def _dec_statement(buf, syms):
         elif t + 4 <= end and buf[t] == S.INDEX_TAG_MARK:
             # 0xCA=TAG (CMD_SWEEP cross-family row)
             if buf[t + 1] == S.SYM:
-                tag = _sym(syms, S.u16(buf, t + 2))
+                tag_sym_idx = S.u16(buf, t + 2)
+                tag = _sym(syms, tag_sym_idx)
                 t += 4
             elif buf[t + 1] in (S.STR, S.STR2):
                 # round-40 lane F: the TAG operand also arrives as a QUOTED
@@ -22078,6 +22403,7 @@ def _dec_statement(buf, syms):
         unique = compact = binary = False
         of_file = collate = None
         for_cond = None
+        for_tap = []
         while t < end:
             # r76-indexof: the three TAG-only clauses, in the wire order the
             # matrix measured — cb BINARY, then c3 OF, then 6b COLLATE, all
@@ -22121,7 +22447,11 @@ def _dec_statement(buf, syms):
                     and t + 1 < end and buf[t + 1] == S.FC:
                 # FOR clause, same 13 token LOCATE/REPLACE carry
                 # (census c79070eeff459e07 s16 stmt58 'INDEX .. FOR NOT DELETED()')
-                fes, fk = _dec_expr(buf, t + 2, end, syms, stop_bytes=_IF_COND_STOP)
+                _SYM_TAPS.append(for_tap)
+                try:
+                    fes, fk = _dec_expr(buf, t + 2, end, syms, stop_bytes=_IF_COND_STOP)
+                finally:
+                    _SYM_TAPS.pop()
                 if len(fes) != 1:
                     raise Unsupported("INDEX ON FOR clause unresolved")
                 for_cond = fes[0]
@@ -22132,10 +22462,19 @@ def _dec_statement(buf, syms):
             t += 1
         if t != end:
             raise Unsupported("statement lead 0x26")
+        for_before_tag = False
+        if (to_file is None and tag_sym_idx is not None and for_cond is not None
+                and not binary and of_file is None and collate is None
+                and _SYM_TABLE_HI is not None
+                and tag_sym_idx > _SYM_TABLE_HI and tag_sym_idx not in expr_seen):
+            new_for = [idx for idx in for_tap if idx > _SYM_TABLE_HI and idx not in expr_seen]
+            if new_for and min(new_for) < tag_sym_idx:
+                for_before_tag = True
         return IndexOnStmt(es[0], tag, descending, additive, for_cond,
                            ascending, candidate, to_file=to_file,
                            unique=unique, compact=compact, of_file=of_file,
-                           collate=collate, binary=binary)
+                           collate=collate, binary=binary,
+                           for_before_tag=for_before_tag)
     if lead == 0xA9:
         # ASSERT <expr> [MESSAGE <"str">]: CMD_SWEEP.md bound row ('ASSERT
         # llAsr' -> a9fcf70000) plus the corpus MESSAGE clause (marker 1d then
@@ -22244,6 +22583,10 @@ def _dec_statement(buf, syms):
         def _alt_name(pos, err_msg):
             if pos + 3 <= end and buf[pos] == S.SYM:
                 return _sym(syms, S.u16(buf, pos + 1)), pos + 3
+            if pos < end and buf[pos] in (S.STR, S.STR2):
+                dq = buf[pos] == S.STR2
+                txt, u = _dec_str_arg(buf, pos, end)
+                return _emit(Str(txt, dq=dq)), u
             if pos < end and buf[pos] == S.FC:
                 node, u = _alt_fc(pos, err_msg)
                 return _emit(node), u
@@ -22939,6 +23282,10 @@ def _dec_statement(buf, syms):
         if buf[1] != 0x2E:
             raise Unsupported("statement lead 0x96")
         t = 2
+        protected = False
+        if t < end and buf[t] == 0xCC:
+            protected = True
+            t += 1
         if t + 3 > end or buf[t] != S.SYM:
             raise Unsupported("ADD OBJECT name missing")
         obj = _sym(syms, S.u16(buf, t + 1))
@@ -22950,6 +23297,10 @@ def _dec_statement(buf, syms):
             raise Unsupported("ADD OBJECT class missing")
         cls = _sym(syms, S.u16(buf, t + 1))
         t += 3
+        noinit = False
+        if t < end and buf[t] == 0xC2:
+            noinit = True
+            t += 1
         pairs = []
         if t < end and buf[t] == S.REPLACE_WITH:
             t += 1
@@ -22976,7 +23327,7 @@ def _dec_statement(buf, syms):
                 t += 1
         if t != end:
             raise Unsupported("ADD OBJECT trailing bytes")
-        return AddObjectStmt(obj, cls, pairs)
+        return AddObjectStmt(obj, cls, pairs, protected=protected, noinit=noinit)
     if lead == S.EXPORT_LEAD:
         # r50-leadsweep: `EXPORT TO <file> [FIELDS <list>] TYPE <word>` is
         # `56 28 <file> [11 f7 <field> (07 f7 <field>)*] d4 <word>` — the
@@ -23546,7 +23897,30 @@ def _dec_statement(buf, syms):
         if end > 1 and buf[1] in S.BUILD_KINDS:
             kind = S.BUILD_KINDS[buf[1]]
             name, t = _r50_operand(buf, 2, end, syms, "BUILD")
-            if t < end and buf[t] == S.FROM_MARK:
+            if kind == "PROJECT":
+                # BUILD PROJECT <name> [FROM <f1>[, <f2>...]] [RECOMPILE]:
+                # VFP9 places RECOMPILE (`cb`) ahead of `15 FROM` on PROJECT,
+                # and FROM is optional when rebuilding an existing project.
+                tail = ""
+                if t < end and buf[t] == S.BUILD_RECOMPILE_WORD:
+                    tail, t = " RECOMPILE", t + 1
+                srcs = []
+                if t < end and buf[t] == S.FROM_MARK:
+                    t += 1
+                    while True:
+                        src, t = _r50_operand(buf, t, end, syms, "BUILD FROM")
+                        srcs.append(src)
+                        if t < end and buf[t] == S.ARGJOIN:
+                            t += 1
+                            continue
+                        break
+                if not tail and t < end and buf[t] == S.BUILD_RECOMPILE_WORD:
+                    tail, t = " RECOMPILE", t + 1
+                if t == end:
+                    from_part = (" FROM " + ", ".join(srcs)) if srcs else ""
+                    return CommandLine("BUILD %s %s%s%s"
+                                       % (kind, name, from_part, tail))
+            elif t < end and buf[t] == S.FROM_MARK:
                 src, t = _r50_operand(buf, t + 1, end, syms, "BUILD FROM")
                 tail = ""
                 if t < end and buf[t] == S.BUILD_RECOMPILE_WORD:
@@ -26583,6 +26957,8 @@ def _emit_line(ast):
                 _emit_vfp_string(ast.new_name, True))
         old = ast.old_name if isinstance(ast.old_name, str) \
             else _emit(ast.old_name)
+        if ast.kind:
+            return "RENAME %s %s TO %s" % (ast.kind, old, new)
         return "RENAME %s TO %s" % (old, new)
     if isinstance(ast, RenameClassStmt):
         out = "RENAME CLASS %s" % ast.name
@@ -26599,10 +26975,10 @@ def _emit_line(ast):
             # r99-delete: the trailing RECYCLE keyword recompiles to c4.
             return "DELETE FILE %s%s" % (
                 operand, " RECYCLE" if ast.recycle else "")
-        if ast.kind == "VIEW":
+        if ast.kind in ("VIEW", "CONNECTION"):
             operand = ast.target if isinstance(ast.target, str) \
                 else _emit(ast.target)
-            return "DELETE VIEW %s" % operand
+            return "DELETE %s %s" % (ast.kind, operand)
         # r272-order: the one wire `14 16 … 03 13` interns IN or ALL according
         # to which clause the author wrote first.
         if (ast.in_before_all and ast.alias is not None and ast.kind == "ALL"
@@ -26733,8 +27109,18 @@ def _emit_line(ast):
         rw = " READWRITE" if ast.readwrite else ""
         return (f"SELECT * FROM {ast.table}{w}{o} INTO CURSOR {ast.cursor}{rw}")
     if isinstance(ast, ReplaceStmt):
-        body = ", ".join("%s WITH %s" % (_emit(lv), _emit(e))
-                         for lv, e in ast.pairs)
+        add_idxs = getattr(ast, "additive_pairs", ())
+        if add_idxs:
+            body = ", ".join(
+                "%s WITH %s%s" % (
+                    _emit(lv), _emit(e),
+                    " ADDITIVE" if idx in add_idxs else "",
+                )
+                for idx, (lv, e) in enumerate(ast.pairs)
+            )
+        else:
+            body = ", ".join("%s WITH %s" % (_emit(lv), _emit(e))
+                             for lv, e in ast.pairs)
         # r49-clauseorder / r282-replacescope: a scope word the table places
         # ahead of the field list is printed there. The clauses after the
         # fields keep their order; the one the table says was written first
@@ -26815,7 +27201,7 @@ def _emit_line(ast):
                 # other clause; other scope words keep the NOOPTIMIZE-first
                 # canonical order.
                 text += " NOOPTIMIZE"
-        if getattr(ast, "additive", False):
+        if getattr(ast, "additive", False) and not add_idxs:
             text += " ADDITIVE"
         if scope_after:
             text += " " + ast.scope_word
@@ -26964,7 +27350,10 @@ def _emit_line(ast):
     if isinstance(ast, ImplementsStmt):
         return "IMPLEMENTS %s IN %s" % (ast.name, ast.library)
     if isinstance(ast, AddObjectStmt):
-        line = "ADD OBJECT %s AS %s" % (ast.name, ast.class_name)
+        prefix = "PROTECTED " if ast.protected else ""
+        line = "ADD OBJECT %s%s AS %s" % (prefix, ast.name, ast.class_name)
+        if ast.noinit:
+            line += " NOINIT"
         if ast.with_pairs:
             parts = ["%s = %s" % (n, _emit(e)) for n, e in ast.with_pairs]
             line += " WITH " + ", ".join(parts)
@@ -27198,16 +27587,18 @@ def _emit_line(ast):
             for fname, tchar, values in ast.fields)
     if isinstance(ast, CreateStmt):
         if ast.sql_view is not None:
-            out = "CREATE SQL VIEW %s" % ast.sql_view
-            # r148-createlocal: a None connection is the LOCAL view — the
-            # whole [REMOTE] CONNECTION <conn> [SHARE] span was unspelled.
+            out = "CREATE SQL VIEW"
+            if ast.sql_view:
+                out += " " + ast.sql_view
+            if ast.remote:
+                out += " REMOTE"
             if ast.remote_connection is not None:
-                if ast.remote:
-                    out += " REMOTE"
                 out += " CONNECTION %s" % ast.remote_connection
                 if ast.share:
                     out += " SHARE"
-            return out + " AS %s" % ast.as_query
+            if ast.as_query is not None:
+                out += " AS %s" % ast.as_query
+            return out
         if ast.name is not None:
             out = ("CREATE %s" % ast.name).rstrip()
             if ast.create_from is not None:
@@ -27476,12 +27867,21 @@ def _emit_line(ast):
             if ast.delimited is not None:
                 if ast.delimited[0] == "TAB":
                     out += " WITH TAB"
+                elif ast.delimited[0] == "BLANK":
+                    out += " WITH BLANK"
                 elif ast.delimited[0] == "DELIMITER":
-                    out += " WITH '%s'" % ast.delimited[1]   # r286-appendtail: no CHARACTER word
+                    out += " WITH " + _emit_vfp_string(ast.delimited[1], False)
+                elif ast.delimited[0] == "DELIMITER_CHARACTER":
+                    out += " WITH %s WITH CHARACTER %s" % (
+                        _emit_vfp_string(ast.delimited[1], False),
+                        _emit_vfp_string(ast.delimited[2], False),
+                    )
                 else:
-                    out += " WITH CHARACTER '%s'" % ast.delimited[1]
+                    out += " WITH CHARACTER " + _emit_vfp_string(ast.delimited[1], False)
         if ast.sheet is not None:
             out += " SHEET " + ast.sheet                     # r286-appendtail
+        if ast.codepage is not None:
+            out += " AS " + _emit(ast.codepage)
         return out
     if isinstance(ast, AppendGeneralStmt):
         out = "APPEND GENERAL %s" % ast.field_name
@@ -27499,6 +27899,15 @@ def _emit_line(ast):
             ast.field_name,
             ast.source.text if ast.bare_name else _emit(ast.source),
             " OVERWRITE" if ast.overwrite else "")
+    if isinstance(ast, ProceduresTransferStmt):
+        prep = "TO" if ast.verb == "COPY" else "FROM"
+        tgt = ast.target.text if ast.bare_name else _emit(ast.target)
+        out = "%s PROCEDURES %s %s" % (ast.verb, prep, tgt)
+        if ast.flag:
+            out += " " + ast.flag
+        if ast.codepage is not None:
+            out += " AS " + _emit(ast.codepage)
+        return out
     if isinstance(ast, CopyStmt):
         # The source order VFP9 documents, which is not the wire order: the
         # compiler moves CDX, NOOPTIMIZE, the type word and the codepage ahead
@@ -27704,6 +28113,8 @@ def _emit_line(ast):
         if ast.to_file is not None:
             # r76-indexto: the single-index destination
             text = "INDEX ON %s TO %s" % (_emit(ast.expr), ast.to_file)
+        elif ast.for_before_tag and ast.for_cond is not None:
+            text = "INDEX ON %s FOR %s TAG %s" % (_emit(ast.expr), _emit(ast.for_cond), ast.tag)
         else:
             text = "INDEX ON %s TAG %s" % (_emit(ast.expr), ast.tag)
         if ast.binary:
@@ -27715,7 +28126,7 @@ def _emit_line(ast):
             text += " OF " + ast.of_file
         if ast.collate is not None:
             text += " COLLATE " + ast.collate
-        if ast.for_cond is not None:
+        if ast.for_cond is not None and not ast.for_before_tag:
             text += " FOR " + _emit(ast.for_cond)
         if ast.descending:
             text += " DESCENDING"

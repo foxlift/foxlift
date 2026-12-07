@@ -163,10 +163,15 @@ def extract_container(path: Path, dest: Path, *, overwrite: bool = False, name_c
     path = Path(path)
     dest = Path(dest)
     refuse_corpus_dest(dest)
+    buf = path.read_bytes()
+    if path.suffix.lower() == ".dll" and appcontainer.pe_raw_end(buf) is None:
+        raise ValueError(f"{path}: not a VFP COM DLL (missing PE header)")
+    app = appcontainer.load(buf, path=str(path))
+    if not app.accepted:
+        detail = "; ".join(app.problems) if app.problems else "APP directory failed validation"
+        raise ValueError(f"{path}: {detail}")
     dest.mkdir(parents=True, exist_ok=True)
     dest_resolved = dest.resolve()
-    buf = path.read_bytes()
-    app = appcontainer.load(buf, path=str(path))
     rows = []
     misses = []
     collisions = []

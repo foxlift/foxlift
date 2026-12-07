@@ -36,12 +36,14 @@ SUFFIX_TYPE = {
     ".png": "x",
     ".gif": "x",
     ".cur": "x",
+    ".crm": "x",
     ".ani": "x",
     ".msk": "x",
     ".tif": "x",
     ".tiff": "x",
     ".fpw": "x",
     ".xml": "x",
+    ".xsl": "x",
     ".txt": "x",
     ".ini": "x",
     ".wav": "x",
@@ -53,7 +55,20 @@ SKIP_SUFFIX = {
     ".pjx", ".pjt", ".app", ".exe", ".fxp", ".mpx", ".qpx", ".spx", ".err",
     ".sct", ".vct", ".frt", ".lbt", ".mnt", ".fpt", ".cdx",
 }
-_COMPILED_OBJ_EXT = {".prg": ".fxp", ".mpr": ".mpx", ".spr": ".spx"}
+_COMPILED_OBJ_EXT = {".prg": ".fxp", ".mpr": ".mpx", ".spr": ".spx", ".qpr": ".qpx"}
+
+# Native VFP9 project manager startup types (empirically verified via Project.SetMain and BUILD APP):
+# P = program / generated menu (.prg, .mpr, .spr), Q = query (.qpr), K = form (.scx), M = menu (.mnx).
+STARTUP_TYPES = frozenset({"P", "Q", "K", "M"})
+_STARTUP_SUFFIX_TYPE = {
+    ".prg": "P",
+    ".mpr": "P",
+    ".spr": "P",
+    ".qpr": "Q",
+    ".scx": "K",
+    ".mnx": "M",
+}
+_SUPPORTED_STARTUP_EXTS = ", ".join(sorted(_STARTUP_SUFFIX_TYPE))
 
 # Documented 28-field VFP9 PJX table layout (header_len=1192, record_len=130).
 PJX_FIELDS = (
@@ -105,10 +120,10 @@ def vfp_timestamp(
     )
 
 
-def _row_name(row: dict) -> str:
+def _row_name(row: dict, name_codec: str = "latin1") -> str:
     raw = row.get("NAME") or b""
     if isinstance(raw, bytes):
-        return raw.split(b"\x00")[0].decode("latin1")
+        return raw.split(b"\x00")[0].decode(name_codec, "surrogateescape")
     return str(raw).split("\x00")[0]
 
 
@@ -215,37 +230,121 @@ def _find_sibling_object(src_path: Path) -> bytes:
     return b""
 
 
-def _select_startup_index(rows: list[dict], startup_prg: str, cpm: int, name_codec: str = "latin1") -> int | None:
-    """Match a startup program or form by relative path, then by a unique name."""
+def _row_deleted(row: dict) -> bool:
+    return bool(row.get("_deleted"))
+
+
+def _row_excluded(row: dict) -> bool:
+    val = row.get("EXCLUDE")
+    if isinstance(val, bytes):
+        return val[:1] in (b"T", b"Y")
+    return bool(val)
+
+
+def _row_rel(row: dict, homedir: str = "", name_codec: str = "latin1") -> str:
+    n = _row_name(row, name_codec).replace("\\", "/")
+    if homedir and n.lower().startswith(homedir + "/"):
+        n = n[len(homedir) + 1:]
+    return _norm_rel(n)
+
+
+def _template_has_non_ascii_metadata(rows: list[dict]) -> bool:
+    for r in rows:
+        fields = ("NAME", "HOMEDIR", "KEY", "OBJECT") if _row_type(r) == "H" else ("NAME", "KEY")
+        for f in fields:
+            val = r.get(f)
+            if isinstance(val, bytes) and not val.split(b"\x00")[0].isascii():
+                return True
+            if isinstance(val, str) and not val.split("\x00")[0].isascii():
+                return True
+    return False
+
+
+def _resolve_startup_index(
+    rows: list[dict],
+    startup_prg: str,
+    cpm: int,
+    name_codec: str = "latin1",
+    homedir: str = "",
+) -> tuple[int | None, str | None]:
+    """Match a live, included startup member; return (row_index, error_message)."""
     if not startup_prg:
-        return None
+        return None, None
+    if not startup_prg.strip():
+        return None, f"startup {startup_prg!r} is blank; pass a member path or omit --startup"
     target_rel = _norm_rel(startup_prg)
     target_suffix = Path(target_rel).suffix
-    startup_types = {"P", "K"}
+    live = [(i, r) for i, r in enumerate(rows) if _row_type(r) != "H" and not _row_deleted(r)]
+    included = [(i, r) for i, r in live if not _row_excluded(r)]
+    excluded = [(i, r) for i, r in live if _row_excluded(r)]
+    all_startup = [(i, r) for i, r in included if _row_type(r) in STARTUP_TYPES]
+
+    def _matches_path(pool: list[tuple[int, dict]]) -> list[tuple[int, dict]]:
+        hits = [(i, r) for i, r in pool if _row_rel(r, homedir, name_codec) == target_rel]
+        if not hits and "/" not in target_rel:
+            tb = _norm_base(startup_prg)
+            hits = [(i, r) for i, r in pool if _norm_base(_row_name(r, name_codec)) == tb]
+        return hits
+
+    def _stem_hints() -> str:
+        stem = Path(target_rel).stem
+        hints = sorted(
+            _row_name(r, name_codec)
+            for _, r in all_startup
+            if Path(_row_rel(r, homedir, name_codec)).stem == stem
+        )
+        return f" (candidates: {', '.join(hints)})" if hints else ""
+
+    if target_suffix and target_suffix not in _STARTUP_SUFFIX_TYPE:
+        other = _matches_path(included)
+        if other:
+            ft = _row_type(other[0][1])
+            return None, f"startup {startup_prg!r} has unsupported type {ft!r} ({target_suffix}); supported: {_SUPPORTED_STARTUP_EXTS}"
+        return None, f"startup {startup_prg!r} has unsupported extension {target_suffix!r}; supported: {_SUPPORTED_STARTUP_EXTS}{_stem_hints()}"
+
     if target_suffix:
-        startup_types = {"K"} if target_suffix == ".scx" else {"P"}
-    candidates = [(i, r) for i, r in enumerate(rows) if _row_type(r) in startup_types]
-    # 1. Exact normalized relative path match (handles nested same-basename & >32-char stems).
-    for i, r in candidates:
-        if _norm_rel(_row_name(r)) == target_rel:
-            return i
-    # 2. Bare basename match (when startup_prg gave no directory, or template row is root-relative).
-    target_base = _norm_base(startup_prg)
+        want = _STARTUP_SUFFIX_TYPE[target_suffix]
+        candidates = [
+            (i, r) for i, r in all_startup
+            if _row_type(r) == want and Path(_row_rel(r, homedir, name_codec)).suffix == target_suffix
+        ]
+    else:
+        candidates = all_startup
+
+    # 1. Exact normalized relative path match.
+    exact = [i for i, r in candidates if _row_rel(r, homedir, name_codec) == target_rel]
+    if len(exact) == 1:
+        return exact[0], None
+    if len(exact) > 1:
+        return None, f"startup {startup_prg!r} matched multiple members: {', '.join(sorted(_row_name(rows[i], name_codec) for i in exact))}"
+
+    # 2. Bare basename match (when startup_prg gave no directory).
     if "/" not in target_rel:
-        base_hits = [i for i, r in candidates if _norm_base(_row_name(r)) == target_base]
-        if len(base_hits) == 1:
-            return base_hits[0]
-    # 3. Stem/key fallback only when unique (supports legacy callers passing bare stem or
-    #    relative path against a root-flattened template row).
-    target_stem = _project_key(Path(startup_prg.replace("\\", "/")).stem, cpm, name_codec)
-    stem_hits = [
-        i for i, r in candidates
-        if _project_key(Path(_row_name(r).replace("\\", "/")).stem, cpm, name_codec) == target_stem
-        or _project_key(_row_key(r), cpm) == target_stem
-    ]
-    if len(stem_hits) == 1:
-        return stem_hits[0]
-    return None
+        tb = _norm_base(startup_prg)
+        base = [i for i, r in candidates if _norm_base(_row_name(r, name_codec)) == tb]
+        if len(base) == 1:
+            return base[0], None
+        if len(base) > 1:
+            return None, f"startup {startup_prg!r} is ambiguous: {', '.join(sorted(_row_name(rows[i], name_codec) for i in base))}; specify a relative path"
+
+    # 3. Bare stem/key fallback only when caller gave a bare stem with no directory or extension.
+    if "/" not in target_rel and not target_suffix:
+        ts = _project_key(Path(startup_prg.replace("\\", "/")).stem, cpm, name_codec)
+        stems = [
+            i for i, r in candidates
+            if _project_key(Path(_row_name(r, name_codec).replace("\\", "/")).stem, cpm, name_codec) == ts
+            or _project_key(_row_key(r), cpm) == ts
+        ]
+        if len(stems) == 1:
+            return stems[0], None
+        if len(stems) > 1:
+            return None, f"startup stem {startup_prg!r} is ambiguous: {', '.join(sorted(_row_name(rows[i], name_codec) for i in stems))}; include extension"
+
+    if _matches_path(excluded):
+        return None, f"startup {startup_prg!r} is excluded from the project"
+    if not all_startup:
+        return None, f"startup {startup_prg!r} not found (no startup-eligible members; supported: {_SUPPORTED_STARTUP_EXTS})"
+    return None, f"startup {startup_prg!r} not found{_stem_hints()}"
 
 
 def write_generated_pjx(
@@ -254,55 +353,87 @@ def write_generated_pjx(
     tree: Path,
     timestamp: int,
     startup_prg: str,
+    *,
+    filename_code_page: int | None = None,
 ) -> Path:
     """Copy a builder PJX template and append all tree members not already present at that path.
 
-    Deduplicates strictly by normalized relative path (never collapsing distinct folders that
-    share a basename), attaches compiled .fxp/.mpx/.spx siblings into OBJECT when present,
-    sets TIMESTAMP on every non-H row, and pins MAINPROG on the exact startup_prg row.
+    Deduplicates strictly by normalized relative path (ignoring deleted template rows while
+    preserving live excluded rows), attaches compiled .fxp/.mpx/.spx/.qpx siblings into OBJECT
+    when present, sets TIMESTAMP on every live non-H row, and pins MAINPROG on the exact live
+    included startup_prg row.
     """
     refuse_corpus_dest(dest)
     t = Table(template)
     recs = list(t.records())
-    p_idx = next(i for i, r in enumerate(recs) if _row_type(r) == "P")
+    cpm = t.code_page_mark
+    name_codec = "latin1"
+    cpid_override: int | None = None
+    if filename_code_page is not None:
+        cpid_override = filename_code_page
+        target_cpm, name_codec = dbf.code_page_for_id(cpid_override)
+        if t.code_page_mark != target_cpm:
+            if _template_has_non_ascii_metadata(recs):
+                tmpl_codec = dbf.CODE_PAGE_MARKS.get(t.code_page_mark, f"mark 0x{t.code_page_mark:02x}")
+                raise ValueError(
+                    f"template encoding ({tmpl_codec}) has non-ASCII metadata and cannot be safely "
+                    f"reinterpreted as code page {cpid_override}"
+                )
+            if len(t.header) > 29:
+                t.code_page_mark = target_cpm
+                t.header = t.header[:29] + bytes([target_cpm]) + t.header[30:]
+        cpm = target_cpm
+        if startup_prg:
+            startup_prg = unicodedata.normalize("NFC", startup_prg)
+    live_members = [(i, r) for i, r in enumerate(recs) if _row_type(r) != "H" and not _row_deleted(r)]
+    included_members = [(i, r) for i, r in live_members if not _row_excluded(r)]
+    p_idx = next(
+        (i for i, r in included_members if _row_type(r) == "P"),
+        next((i for i, _ in included_members), next((i for i, _ in live_members), None)),
+    )
+    if p_idx is None:
+        raise ValueError(f"template project {template} has no live member row to clone")
     # Normalize template paths relative to HOMEDIR when present so exact relative matching works.
     homedir = ""
     for r in recs:
-        if _row_type(r) == "H":
+        if _row_type(r) == "H" and not _row_deleted(r):
             hd = r.get("HOMEDIR") or b""
-            homedir = (hd.split(b"\x00")[0].decode("latin1") if isinstance(hd, bytes)
+            homedir = (hd.split(b"\x00")[0].decode(name_codec, "surrogateescape") if isinstance(hd, bytes)
                        else str(hd).split("\x00")[0]).replace("\\", "/").rstrip("/").lower()
             break
 
-    def _tmpl_rel(name: str) -> str:
-        n = name.replace("\\", "/").lower()
-        if homedir and n.startswith(homedir + "/"):
-            n = n[len(homedir) + 1:]
-        return _norm_rel(n)
-
-    present_rel = {_tmpl_rel(_row_name(r)) for r in recs if _row_type(r) != "H"}
-    for mem in members_from_tree(tree, cpm=t.code_page_mark):
+    present_rel = {_row_rel(r, homedir, name_codec) for _, r in live_members}
+    for mem in members_from_tree(tree, cpm=cpm, name_codec=name_codec):
         rel_l = _norm_rel(mem["filename"])
         if rel_l in present_rel:
             continue
         present_rel.add(rel_l)
         obj = _find_sibling_object(mem["path"])
+        extra_fields = {"CPID": cpid_override} if cpid_override is not None else {}
         t.append_clone(
             p_idx,
-            NAME=(mem["filename"] + "\x00").encode("latin1"),
+            NAME=(mem["filename"] + "\x00").encode(name_codec),
             TYPE=mem["type"],
             KEY=mem["key"],
+            EXCLUDE=False,
             MAINPROG=False,
             OBJECT=obj,
             TIMESTAMP=timestamp,
+            **extra_fields,
         )
     final_recs = list(t.records())
-    startup_idx = _select_startup_index(final_recs, startup_prg, t.code_page_mark)
+    startup_idx, startup_err = _resolve_startup_index(
+        final_recs, startup_prg, cpm, name_codec=name_codec, homedir=homedir
+    )
+    if startup_prg and startup_err is not None:
+        raise ValueError(startup_err)
     for i, row in enumerate(final_recs):
-        if _row_type(row) == "H":
+        if _row_type(row) == "H" or _row_deleted(row):
             continue
         t.set_field(i, "TIMESTAMP", timestamp)
-        if _row_type(row) in ("P", "K"):
+        if cpid_override is not None:
+            t.set_field(i, "CPID", cpid_override)
+        if _row_type(row) in STARTUP_TYPES or row.get("MAINPROG", b"")[:1] in (b"T", b"Y"):
             t.set_field(i, "MAINPROG", i == startup_idx)
     write_table(t, dest)
     return dest
@@ -420,12 +551,16 @@ def assemble_project(
     if not members:
         raise ValueError(f"no project members found under {tree}")
 
+    explicit_startup = startup_prg is not None and startup_prg != ""
     if startup_prg is None:
         programs = [m for m in members if m["type"] == "P"]
-        forms = [m for m in members if m["type"] == "K"]
-        startup_prg = programs[0]["filename"] if programs else ""
-        if not programs and len(forms) == 1:
-            startup_prg = forms[0]["filename"]
+        other_startup = [m for m in members if m["type"] in ("K", "Q", "M")]
+        if programs:
+            startup_prg = programs[0]["filename"]
+        elif len(other_startup) == 1:
+            startup_prg = other_startup[0]["filename"]
+        else:
+            startup_prg = ""
 
     rows: list[dict] = [
         {
@@ -452,7 +587,7 @@ def assemble_project(
         obj = _find_sibling_object(mem["path"])
         if obj:
             attached_objects += 1
-        has_precompiled = bool(obj) or mem["type"] != "P"
+        has_precompiled = bool(obj) or mem["type"] not in ("P", "Q")
         rows.append({
             "NAME": fn,
             "TYPE": mem["type"],
@@ -470,14 +605,16 @@ def assemble_project(
             "KEY": mem["key"],
         })
 
-    startup_idx = _select_startup_index(rows, startup_prg, cpm, name_codec)
+    startup_idx, startup_err = _resolve_startup_index(rows, startup_prg, cpm, name_codec)
+    if explicit_startup and startup_err is not None:
+        raise ValueError(startup_err)
     matched_startup = None
     if startup_idx is not None:
         rows[startup_idx]["MAINPROG"] = True
-        matched_startup = _row_name(rows[startup_idx])
+        matched_startup = _row_name(rows[startup_idx], name_codec)
 
     for row in rows:
-        row["NAME"] = (_row_name(row) + "\x00").encode(name_codec)
+        row["NAME"] = (_row_name(row, name_codec) + "\x00").encode(name_codec)
     _write_synth_pjx(dest, rows, cpm=cpm)
 
     dup_basenames = {b: paths for b, paths in sorted(by_base.items()) if len(paths) > 1}
