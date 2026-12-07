@@ -307,7 +307,7 @@ MENU_NOMARGIN_MARK = 0xD2 # NOMARGIN flag; WHEN / JOIN / CDX elsewhere
 # only — DLLS 0x56, RESOURCES 0xcc; CLASS 0x4f and CLASSLIB 0x52 have no bare
 # form at all and are absent.
 CLEAR_KEYWORDS = {
-    0x03: "ALL", 0x11: "FIELDS", 0x1A: "MACROS", 0x1B: "MEMORY",
+    0x03: "ALL", 0x10: "ERROR", 0x11: "FIELDS", 0x1A: "MACROS", 0x1B: "MEMORY",
     0x1C: "MENUS", 0x22: "PROMPT", 0x2C: "WINDOW", 0x4B: "PROGRAM",
     0x56: "DLLS", 0xC2: "GETS", 0xC6: "POPUPS", 0xC8: "READ",
     0xCA: "DEBUG", 0xCC: "RESOURCES", 0xD4: "TYPEAHEAD", 0xD5: "EVENTS",

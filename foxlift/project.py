@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 from collections import Counter
+from itertools import zip_longest
 import struct
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from foxlift import appcontainer, compare, container, dbf, extract
@@ -26,6 +28,8 @@ SUFFIX_TYPE = {
     ".h": "T",
     ".dbf": "D",
     ".bmp": "x",
+    ".dll": "x",
+    ".shs": "x",
     ".ico": "x",
     ".jpg": "x",
     ".jpeg": "x",
@@ -122,21 +126,61 @@ def _row_key(row: dict) -> str:
     return str(raw).strip()
 
 
-def members_from_tree(tree: Path) -> list[dict]:
-    """Project members in the extracted tree (recursively). Memo sidecars and binaries skipped."""
+def _project_key(stem: str, cpm: int, name_codec: str = "latin1") -> str:
+    """Uppercase an extracted name in the PJX code page, within the 32-byte KEY field."""
+    if stem.isascii():
+        return stem.upper()[:32]
+    try:
+        raw = stem.encode(name_codec)
+    except UnicodeEncodeError:
+        if name_codec != "latin1":
+            raise
+        # A caller inventorying a native Unicode source tree has no carried APP bytes.
+        return stem.upper()[:32]
+    codec = dbf.CODE_PAGE_MARKS.get(cpm)
+    if not codec:
+        return raw.upper()[:32].decode("latin1")
+    key = bytearray()
+    for char in raw.decode(codec, "surrogateescape"):
+        original = char.encode(codec, "surrogateescape")
+        try:
+            upper = char.upper().encode(codec, "surrogateescape")
+        except UnicodeEncodeError:
+            upper = original
+        # VFP's fixed-width key retains bytes without a same-width uppercase mapping.
+        part = upper if len(upper) == len(original) else original
+        if len(key) + len(part) > 32:
+            break
+        key.extend(part)
+    return key.decode("latin1")
+
+
+def members_from_tree(tree: Path, *, cpm: int = 0x03, name_codec: str = "latin1") -> list[dict]:
+    """Project members in the extracted tree, including standalone memo and index resources."""
     tree = Path(tree)
     rows = []
-    for p in sorted(tree.rglob("*")):
-        if not p.is_file():
-            continue
+    paths = sorted(p for p in tree.rglob("*") if p.is_file())
+    names = {p.as_posix().lower() for p in paths}
+    memo_owners = {sidecar: owner for owner, sidecar in dbf.MEMO_EXT.items() if owner != ".pjx"}
+    memo_owners[".cdx"] = ".dbf"
+    for p in paths:
         ext = p.suffix.lower()
-        if ext in SKIP_SUFFIX or ext not in SUFFIX_TYPE:
+        member_type = SUFFIX_TYPE.get(ext)
+        if ext in memo_owners:
+            # VFP includes a table's own memo/index automatically. A standalone
+            # memo or index in the APP is an ordinary embedded project file.
+            if p.with_suffix(memo_owners[ext]).as_posix().lower() in names:
+                continue
+            member_type = "x"
+        if member_type is None:
             continue
         rel = p.relative_to(tree).as_posix()
+        if name_codec != "latin1":
+            rel = unicodedata.normalize("NFC", rel)
         rows.append({
             "filename": rel.replace("/", "\\"),
-            "type": SUFFIX_TYPE[ext],
-            "key": p.stem.upper()[:32],
+            "type": member_type,
+            "key": _project_key(Path(rel).stem, cpm, name_codec),
             "path": p,
         })
     return rows
@@ -171,29 +215,33 @@ def _find_sibling_object(src_path: Path) -> bytes:
     return b""
 
 
-def _select_startup_index(rows: list[dict], startup_prg: str) -> int | None:
-    """Choose the single TYPE=='P' row matching startup_prg (relative path first, never >1)."""
+def _select_startup_index(rows: list[dict], startup_prg: str, cpm: int, name_codec: str = "latin1") -> int | None:
+    """Match a startup program or form by relative path, then by a unique name."""
     if not startup_prg:
         return None
     target_rel = _norm_rel(startup_prg)
-    p_rows = [(i, r) for i, r in enumerate(rows) if _row_type(r) == "P"]
+    target_suffix = Path(target_rel).suffix
+    startup_types = {"P", "K"}
+    if target_suffix:
+        startup_types = {"K"} if target_suffix == ".scx" else {"P"}
+    candidates = [(i, r) for i, r in enumerate(rows) if _row_type(r) in startup_types]
     # 1. Exact normalized relative path match (handles nested same-basename & >32-char stems).
-    for i, r in p_rows:
+    for i, r in candidates:
         if _norm_rel(_row_name(r)) == target_rel:
             return i
     # 2. Bare basename match (when startup_prg gave no directory, or template row is root-relative).
     target_base = _norm_base(startup_prg)
     if "/" not in target_rel:
-        base_hits = [i for i, r in p_rows if _norm_base(_row_name(r)) == target_base]
+        base_hits = [i for i, r in candidates if _norm_base(_row_name(r)) == target_base]
         if len(base_hits) == 1:
             return base_hits[0]
     # 3. Stem/key fallback only when unique (supports legacy callers passing bare stem or
     #    relative path against a root-flattened template row).
-    target_stem = Path(target_base).stem.upper()[:32]
+    target_stem = _project_key(Path(startup_prg.replace("\\", "/")).stem, cpm, name_codec)
     stem_hits = [
-        i for i, r in p_rows
-        if Path(_norm_base(_row_name(r))).stem.upper()[:32] == target_stem
-        or _row_key(r).upper() == target_stem
+        i for i, r in candidates
+        if _project_key(Path(_row_name(r).replace("\\", "/")).stem, cpm, name_codec) == target_stem
+        or _project_key(_row_key(r), cpm) == target_stem
     ]
     if len(stem_hits) == 1:
         return stem_hits[0]
@@ -233,7 +281,7 @@ def write_generated_pjx(
         return _norm_rel(n)
 
     present_rel = {_tmpl_rel(_row_name(r)) for r in recs if _row_type(r) != "H"}
-    for mem in members_from_tree(tree):
+    for mem in members_from_tree(tree, cpm=t.code_page_mark):
         rel_l = _norm_rel(mem["filename"])
         if rel_l in present_rel:
             continue
@@ -249,12 +297,12 @@ def write_generated_pjx(
             TIMESTAMP=timestamp,
         )
     final_recs = list(t.records())
-    startup_idx = _select_startup_index(final_recs, startup_prg)
+    startup_idx = _select_startup_index(final_recs, startup_prg, t.code_page_mark)
     for i, row in enumerate(final_recs):
         if _row_type(row) == "H":
             continue
         t.set_field(i, "TIMESTAMP", timestamp)
-        if _row_type(row) == "P":
+        if _row_type(row) in ("P", "K"):
             t.set_field(i, "MAINPROG", i == startup_idx)
     write_table(t, dest)
     return dest
@@ -348,6 +396,7 @@ def assemble_project(
     cpm: int = 0x03,
     cpid: int = 1252,
     homedir: str = ".",
+    filename_code_page: int | None = None,
 ) -> dict:
     """Build a standalone VFP9 .pjx/.pjt directly from an extracted tree (no template required).
 
@@ -358,29 +407,41 @@ def assemble_project(
     tree = Path(tree)
     dest = Path(dest)
     refuse_corpus_dest(dest)
-    members = members_from_tree(tree)
+    name_codec = "latin1"
+    project_name = dest.name
+    if filename_code_page is not None:
+        cpid = filename_code_page
+        cpm, name_codec = dbf.code_page_for_id(cpid)
+        project_name = unicodedata.normalize("NFC", project_name)
+        homedir = unicodedata.normalize("NFC", homedir)
+        if startup_prg:
+            startup_prg = unicodedata.normalize("NFC", startup_prg)
+    members = members_from_tree(tree, cpm=cpm, name_codec=name_codec)
     if not members:
         raise ValueError(f"no project members found under {tree}")
 
     if startup_prg is None:
-        p_mems = [m for m in members if m["type"] == "P"]
-        startup_prg = p_mems[0]["filename"] if p_mems else ""
+        programs = [m for m in members if m["type"] == "P"]
+        forms = [m for m in members if m["type"] == "K"]
+        startup_prg = programs[0]["filename"] if programs else ""
+        if not programs and len(forms) == 1:
+            startup_prg = forms[0]["filename"]
 
     rows: list[dict] = [
         {
-            "NAME": (dest.name + "\x00").encode("latin1"),
+            "NAME": project_name,
             "TYPE": "H",
             "TIMESTAMP": timestamp,
             "OUTFILE": b"<Source>\x00",
-            "HOMEDIR": (homedir + "\x00").encode("latin1"),
+            "HOMEDIR": (homedir + "\x00").encode(name_codec),
             "SAVECODE": True,
             "DEBUG": True,
             "ENCRYPT": False,
             "NOLOGO": False,
             "CMNTSTYLE": 1,
             "OBJREV": 260,
-            "OBJECT": (homedir + "\x00").encode("latin1"),
-            "KEY": dest.stem.upper()[:32],
+            "OBJECT": (homedir + "\x00").encode(name_codec),
+            "KEY": _project_key(Path(project_name).stem, cpm, name_codec),
         }
     ]
     by_base: dict[str, list[str]] = {}
@@ -393,7 +454,7 @@ def assemble_project(
             attached_objects += 1
         has_precompiled = bool(obj) or mem["type"] != "P"
         rows.append({
-            "NAME": (fn + "\x00").encode("latin1"),
+            "NAME": fn,
             "TYPE": mem["type"],
             "ID": timestamp,
             "TIMESTAMP": timestamp if has_precompiled else 0,
@@ -409,12 +470,14 @@ def assemble_project(
             "KEY": mem["key"],
         })
 
-    startup_idx = _select_startup_index(rows, startup_prg)
+    startup_idx = _select_startup_index(rows, startup_prg, cpm, name_codec)
     matched_startup = None
     if startup_idx is not None:
         rows[startup_idx]["MAINPROG"] = True
         matched_startup = _row_name(rows[startup_idx])
 
+    for row in rows:
+        row["NAME"] = (_row_name(row) + "\x00").encode(name_codec)
     _write_synth_pjx(dest, rows, cpm=cpm)
 
     dup_basenames = {b: paths for b, paths in sorted(by_base.items()) if len(paths) > 1}
@@ -433,16 +496,52 @@ def assemble_project(
     }
 
 
-def _index_app_entries(app: appcontainer.AppContainer, buf: bytes):
+def _index_app_entries(app: appcontainer.AppContainer, buf: bytes, name_codec: str = "latin1"):
     """Index entries by normalized relative path, preserving multiplicity."""
     by_path: dict[str, list[tuple[appcontainer.Entry, bytes]]] = {}
     for e in app.entries:
-        p = _norm_rel(e.name)
+        p = _norm_rel(e.filename(name_codec))
         by_path.setdefault(p, []).append((e, app.extract(buf, e)))
     return by_path
 
 
-def compare_apps(orig_path: Path, rebuilt_path: Path) -> dict:
+def _same_table_design(original: Table, rebuilt: Table) -> bool:
+    """Compare stored form, class and report design independently of compiled methods."""
+    def schema(table):
+        return [(f.name, f.type, f.descriptor[16:19]) for f in table.fields]
+
+    if original.code_page_mark != rebuilt.code_page_mark or schema(original) != schema(rebuilt):
+        return False
+
+    if original.path.suffix.lower() in (".scx", ".vcx"):
+        # VFP stores hierarchy, class references, control properties and embedded objects here.
+        names = {"PLATFORM", "OBJNAME", "CLASS", "CLASSLOC", "BASECLASS", "PARENT",
+                 "PROPERTIES", "OLE", "OLE2"}
+        fields = [f for f in original.fields if f.name in names]
+    else:
+        fields = [f for f in original.fields if f.name != "TIMESTAMP"]
+    # VFP may pack deleted design records while recompiling. Order and count
+    # of the live records still define the active design.
+    original_rows = (r for r in original.records() if not r["_deleted"])
+    rebuilt_rows = (r for r in rebuilt.records() if not r["_deleted"])
+    for left, right in zip_longest(original_rows, rebuilt_rows):
+        if left is None or right is None:
+            return False
+        code_tag = (left.get("TAG2", b"")[:4] in dbf.ACCEPTED_MAGICS
+                    or right.get("TAG2", b"")[:4] in dbf.ACCEPTED_MAGICS)
+        for field in fields:
+            if code_tag and field.name in ("TAG", "TAG2"):
+                continue  # Report DataEnvironment source and bytecode are checked as code.
+            a, b = left[field.name], right[field.name]
+            if field.type in ("G", "P", "W") and field.length == 4:
+                a = original._memo(int.from_bytes(a, "little"))
+                b = rebuilt._memo(int.from_bytes(b, "little"))
+            if a != b:
+                return False
+    return True
+
+
+def compare_apps(orig_path: Path, rebuilt_path: Path, *, name_codec: str = "latin1") -> dict:
     """Strict path-preserving, multiplicity-preserving comparison of two APP/EXE containers.
 
     Compares member sets by normalized relative path (never collapsing distinct directories
@@ -455,8 +554,8 @@ def compare_apps(orig_path: Path, rebuilt_path: Path) -> dict:
     oapp = appcontainer.load(obuf, path=str(orig_path))
     rapp = appcontainer.load(rbuf, path=str(rebuilt_path))
 
-    omap = _index_app_entries(oapp, obuf)
-    rmap = _index_app_entries(rapp, rbuf)
+    omap = _index_app_entries(oapp, obuf, name_codec)
+    rmap = _index_app_entries(rapp, rbuf, name_codec)
 
     orig_dups = {p: len(v) for p, v in sorted(omap.items()) if len(v) > 1}
     reb_dups = {p: len(v) for p, v in sorted(rmap.items()) if len(v) > 1}
@@ -469,9 +568,9 @@ def compare_apps(orig_path: Path, rebuilt_path: Path) -> dict:
         if len(omap[p]) != len(rmap[p])
     }
 
-    o_start = (_norm_rel(oapp.entries[oapp.word_b].name)
+    o_start = (_norm_rel(oapp.entries[oapp.word_b].filename(name_codec))
                if 0 <= oapp.word_b < len(oapp.entries) else None)
-    r_start = (_norm_rel(rapp.entries[rapp.word_b].name)
+    r_start = (_norm_rel(rapp.entries[rapp.word_b].filename(name_codec))
                if 0 <= rapp.word_b < len(rapp.entries) else None)
     startup_match = o_start is not None and o_start == r_start
 
@@ -480,16 +579,19 @@ def compare_apps(orig_path: Path, rebuilt_path: Path) -> dict:
     res_eq = res_diff = 0
     memo_pairs_checked = 0
     memo_pairs_missing = 0
+    table_design_diffs = []
 
+    code_tables = {ext: dbf.MEMO_EXT[ext] for ext in (".scx", ".vcx", ".frx", ".lbx")}
+    code_memos = {memo: table for table, memo in code_tables.items()}
     for rel_path in sorted(set(omap) & set(rmap)):
-        for (oe, opay), (re_e, rpay) in zip(omap[rel_path], rmap[rel_path]):
+        for occurrence, ((oe, opay), (re_e, rpay)) in enumerate(zip(omap[rel_path], rmap[rel_path])):
             ext = Path(rel_path).suffix.lower()
             okind = extract.payload_kind(opay, oe.name)
             if okind in ("compiled_without_module_magic", "standalone_module_magic"):
                 rkind = extract.payload_kind(rpay, re_e.name)
-                oblob = opay if okind == "standalone_module_magic" else extract.restore_compiled(opay)
-                rblob = rpay if rkind == "standalone_module_magic" else extract.restore_compiled(rpay)
                 try:
+                    oblob = opay if okind == "standalone_module_magic" else extract.restore_compiled(opay)
+                    rblob = rpay if rkind == "standalone_module_magic" else extract.restore_compiled(rpay)
                     c = compare.compare_compiled(oblob, rblob)
                     if c.equal:
                         prg_eq += 1
@@ -497,14 +599,15 @@ def compare_apps(orig_path: Path, rebuilt_path: Path) -> dict:
                         prg_diff += 1
                 except Exception:
                     prg_diff += 1
-            elif ext in (".scx", ".vcx", ".frx", ".lbx"):
-                mext = dbf.MEMO_EXT[ext]
+            elif ext in code_tables:
+                mext = code_tables[ext]
                 mpath = rel_path[:-len(ext)] + mext
-                om = omap[mpath][0][1] if mpath in omap else b""
-                rm = rmap[mpath][0][1] if mpath in rmap else b""
+                omemos, rmemos = omap.get(mpath, []), rmap.get(mpath, [])
+                om = omemos[occurrence][1] if occurrence < len(omemos) else b""
+                rm = rmemos[occurrence][1] if occurrence < len(rmemos) else b""
                 if om and rm:
                     memo_pairs_checked += 1
-                elif om and not rm:
+                elif bool(om) != bool(rm):
                     memo_pairs_missing += 1
                 with tempfile.TemporaryDirectory() as td:
                     td_p = Path(td)
@@ -516,10 +619,16 @@ def compare_apps(orig_path: Path, rebuilt_path: Path) -> dict:
                     rp.write_bytes(rpay)
                     if rm:
                         rp.with_suffix(mext).write_bytes(rm)
-                    orecs = [(n, c) for n, c, d in dbf.code_records(op) if not d and c]
-                    rrecs = [(n, c) for n, c, d in dbf.code_records(rp) if not d and c]
+                    original_table, rebuilt_table = Table(op), Table(rp)
+                    if not _same_table_design(original_table, rebuilt_table):
+                        table_design_diffs.append(rel_path)
+                    orecs = [(n, c) for n, c, d in dbf.code_records(original_table) if not d and c]
+                    rrecs = [(n, c) for n, c, d in dbf.code_records(rebuilt_table) if not d and c]
                     tbl_recs_orig += len(orecs)
-                    for (_, oc), (_, rc) in zip(orecs, rrecs):
+                    for (oname, oc), (rname, rc) in zip(orecs, rrecs):
+                        if oname != rname:
+                            tbl_recs_diff += 1
+                            continue
                         try:
                             c = compare.compare_compiled(oc, rc)
                             if c.equal:
@@ -536,9 +645,11 @@ def compare_apps(orig_path: Path, rebuilt_path: Path) -> dict:
                             tbl_recs_diff += 1
                     if len(orecs) != len(rrecs):
                         tbl_recs_diff += abs(len(orecs) - len(rrecs))
-            elif ext in (".sct", ".vct", ".frt", ".lbt", ".mnt", ".fpt", ".cdx"):
-                pass
             else:
+                if ext in code_memos:
+                    table_path = rel_path[:-len(ext)] + code_memos[ext]
+                    if occurrence < min(len(omap.get(table_path, [])), len(rmap.get(table_path, []))):
+                        continue  # The paired code table compares this occurrence.
                 if opay == rpay:
                     res_eq += 1
                 else:
@@ -555,6 +666,7 @@ def compare_apps(orig_path: Path, rebuilt_path: Path) -> dict:
         and startup_match
         and prg_diff == 0
         and tbl_recs_diff == 0
+        and not table_design_diffs
         and res_diff == 0
     )
     return {
@@ -574,6 +686,7 @@ def compare_apps(orig_path: Path, rebuilt_path: Path) -> dict:
         "startup_match": startup_match,
         "prg_eq": prg_eq,
         "prg_diff": prg_diff,
+        "table_design_diffs": table_design_diffs,
         "tbl_recs_orig": tbl_recs_orig,
         "tbl_recs_eq": tbl_recs_eq,
         "tbl_recs_empty_only": tbl_recs_empty_only,

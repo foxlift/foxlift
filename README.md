@@ -33,6 +33,8 @@ Inspect a compiled file without writing output:
 foxlift inspect app.exe --json
 ```
 
+For an application with a readable directory, `inspect` lists member names and sizes in directory order and identifies the startup member.
+
 Decompile it to a directory:
 
 ```console
@@ -50,6 +52,29 @@ foxlift extract app.exe -o recovered
 ```
 
 `extract` names every file from the container's own directory: compiled `.fxp` and `.mpx` members come back as `.prg` and `.mpr` source, form and class tables are reconstructed with their method source restored, and tables, memo sidecars, and raw resources are written byte-for-byte. The detected startup program is reported. Exit `0` means every entry landed; `2` means the tree was written with named misses.
+
+Assemble a project inside the recovered directory. Use the startup file reported by `extract`. A project with a form as its main file can use `--startup window.scx`.
+
+```console
+foxlift assemble recovered -o recovered/project.pjx --startup main.prg
+```
+
+In Visual FoxPro, open the recovered directory and recompile the project. The `RECOMPILE` option compiles reconstructed form and class methods that may have no stored object code.
+
+```foxpro
+CD recovered
+BUILD APP "../rebuilt.app" FROM "project.pjx" RECOMPILE
+```
+
+For filenames stored in a known legacy code page, pass the same numeric `--code-page` to `inspect`, `extract`, `assemble`, and `verify`. For example, `--code-page 936` writes Chinese filenames to disk and records them in the project using GBK. This option applies to filenames and project metadata. Program and table contents keep their original encodings.
+
+Compare the two applications from the original directory.
+
+```console
+foxlift verify app.exe rebuilt.app --json
+```
+
+`verify` checks member paths and counts, the startup program, compiled code, stored form properties and class references, report layout fields, and raw resources including data memos and indexes. Its result describes the contents of the compiled applications. Runtime behavior requires a separate check.
 
 FoxLift works offline and does not require Visual FoxPro at runtime.
 

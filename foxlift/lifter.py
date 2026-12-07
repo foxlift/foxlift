@@ -4751,6 +4751,12 @@ def _dec_expr_run(buf, i, end, syms, stack, stop_at_one=False,
             if j + 3 <= end and buf[j] == S.SYM:
                 stack.append(MemberPath(names + [_sym(syms, S.u16(buf, j + 1))]))
                 i = j + 3
+            elif j + 3 <= end and buf[j] == S.ARRAY_MEMBER:
+                # r345-sysobj-e0: e1 <sysobj> [f4 <hop>]* e0 <member> terminates
+                # a system-object array path (e.g. ALEN(_SCREEN.obj.arr, 1)),
+                # exact twin of the alias-M e0 path below.
+                stack.append(MemberPath(names + [_sym(syms, S.u16(buf, j + 1))]))
+                i = j + 3
             elif member_callee_tail and j + 3 <= end and buf[j] == S.NAME:
                 # RECEIVER shape (no terminal f7) — see MemberPath.receiver
                 stack.append(MemberPath(names, receiver=True))
@@ -5777,20 +5783,28 @@ def _typed_extension(name, buf, t, end, syms, what):
     typ = _as_class_name(marker, typ)
     if t >= end or buf[t] != S.PARAM_OF_MARK:
         return (name, typ, None), t
-    # r50-sysapp: a QUOTED library rides a grouped `c3 fc d9 <str> fd` while a
-    # bare one rides `c3 fb <str>` — the same one-bit spelling difference the
-    # class name itself carries, measured side by side on FOR EACH's own OF.
-    grouped = t + 1 < end and buf[t + 1] == S.FC
-    m = t + 2 if grouped else t + 1
+    # r50-sysapp / r345-ofexpr: a bare library rides `c3 fb/d9 <str>`; a
+    # grouped library rides `c3 fc <expr> [fd]` — string literals ("lib.vcx",
+    # 'lib.vcx') and general path expressions (HOME() + "\ffc\a.vcx", (lcLib))
+    # all share the same fc-group, matching LOCAL's own c3 fc handler.
+    if t + 1 < end and buf[t + 1] == S.FC:
+        try:
+            oes, ok = _dec_expr(buf, t + 2, end, syms,
+                                stop_bytes=_IF_COND_STOP)
+        except Unsupported:
+            raise Unsupported("%s OF library unresolved" % what)
+        if len(oes) != 1:
+            raise Unsupported("%s OF library unresolved" % what)
+        if ok < end and buf[ok] == S.FD:
+            ok += 1
+        elif ok != end:
+            raise Unsupported("%s OF library unresolved" % what)
+        return (name, typ, _emit(oes[0])), ok
+    m = t + 1
     if m + 1 >= end or buf[m] not in (S.STR, S.STR2):
         raise Unsupported("%s OF library unresolved" % what)
     lib_marker = buf[m]
     lib, t = _dec_str_arg(buf, m, end)
-    if grouped:
-        if t < end and buf[t] == S.FD:
-            t += 1
-        elif t != end:
-            raise Unsupported("%s OF library unresolved" % what)
     return (name, typ, _as_class_name(lib_marker, lib)), t
 
 
@@ -6516,6 +6530,30 @@ def _dec_do_form_name(buf, t, end, syms):
         except Unsupported:
             raise Unsupported("DO FORM NAME path unwrapped")
         return node, t
+    if t + 2 <= end and buf[t] == 0xE1 \
+            and buf[t + 1] in S.SYSTEM_OBJECT_REFS:
+        # r345-doform-sysobj: `DO FORM f NAME _SCREEN.prop[.sub][idx]` wires
+        # `4a e1 <id> [f4 <hop>]* (f7 <sym> | f6 <arr> <dims>)`.
+        hops = [S.SYSTEM_OBJECT_REFS[buf[t + 1]]]
+        jr = t + 2
+        while jr + 3 <= end and buf[jr] == S.MEMBER:
+            hops.append(_sym(syms, S.u16(buf, jr + 1)))
+            jr += 3
+        if jr + 3 <= end and buf[jr] == S.SYM:
+            return MemberPath(hops + [_sym(syms, S.u16(buf, jr + 1))]), jr + 3
+        if jr < end and buf[jr] == S.NAME:
+            try:
+                node, j2 = _dec_lvalue(buf, jr, end, syms)
+            except Unsupported:
+                raise Unsupported("DO FORM NAME path unwrapped")
+            if isinstance(node, ArrayRef):
+                return ArrayRef(".".join(hops + [node.name]), node.subs,
+                                bracket=node.bracket), j2
+            raise Unsupported("DO FORM NAME path unwrapped")
+        raise Unsupported("DO FORM NAME path unwrapped")
+    if t + 2 <= end and buf[t] == S.SYSVAR_READ \
+            and buf[t + 1] in S.SYSTEM_VARS:
+        return Sym(S.SYSTEM_VARS[buf[t + 1]]), t + 2
     if t < end and buf[t] == S.FC:
         node, t = _fc_group(buf, t, end, syms)
         return node, t
@@ -14027,15 +14065,79 @@ def _dec_sql_select_dest(buf, pos, end, syms):
                 array_syms = (S.u16(buf, k + 1),)
                 k += 3
             elif k + 5 <= end and buf[k] == S.WORKAREA_REF \
-                    and buf[k + 1] == 0x0D and buf[k + 2] == S.SYM:
-                name = "m." + _sym(syms, S.u16(buf, k + 3))
-                array_syms = (S.u16(buf, k + 3),)
-                k += 5
-            elif k + 6 <= end and buf[k] == S.MEMBER and buf[k + 3] == S.SYM:
-                name = "%s.%s" % (_sym(syms, S.u16(buf, k + 1)),
-                                  _sym(syms, S.u16(buf, k + 4)))
-                array_syms = (S.u16(buf, k + 1), S.u16(buf, k + 4))
-                k += 6
+                    and buf[k + 1] == 0x0D:
+                # r74-columns / r346-sqlinto: m.<sym> or m.<hop>*.<sym>
+                jr = k + 2
+                hops = []
+                sym_ids = []
+                while jr + 3 <= end and buf[jr] == S.MEMBER:
+                    sid = S.u16(buf, jr + 1)
+                    hops.append(_sym(syms, sid))
+                    sym_ids.append(sid)
+                    jr += 3
+                if jr + 3 > end or buf[jr] != S.SYM:
+                    return None
+                sid = S.u16(buf, jr + 1)
+                hops.append(_sym(syms, sid))
+                sym_ids.append(sid)
+                name = "m." + ".".join(hops)
+                array_syms = tuple(sym_ids)
+                k = jr + 3
+            elif k < end and buf[k] == S.WITHREF:
+                # r346-sqlinto: WITH-scoped .<sym> or .<hop>*.<sym>
+                jr = k + 1
+                hops = []
+                sym_ids = []
+                while jr + 3 <= end and buf[jr] == S.MEMBER:
+                    sid = S.u16(buf, jr + 1)
+                    hops.append(_sym(syms, sid))
+                    sym_ids.append(sid)
+                    jr += 3
+                if jr + 3 > end or buf[jr] != S.SYM:
+                    return None
+                sid = S.u16(buf, jr + 1)
+                hops.append(_sym(syms, sid))
+                sym_ids.append(sid)
+                name = "." + ".".join(hops)
+                array_syms = tuple(sym_ids)
+                k = jr + 3
+            elif k + 2 <= end and buf[k] == 0xE1 \
+                    and buf[k + 1] in S.SYSTEM_OBJECT_REFS:
+                # r346-sqlinto: system-object path _SCREEN[.<hop>]*.<sym>
+                hops = [S.SYSTEM_OBJECT_REFS[buf[k + 1]]]
+                jr = k + 2
+                sym_ids = []
+                while jr + 3 <= end and buf[jr] == S.MEMBER:
+                    sid = S.u16(buf, jr + 1)
+                    hops.append(_sym(syms, sid))
+                    sym_ids.append(sid)
+                    jr += 3
+                if jr + 3 > end or buf[jr] != S.SYM:
+                    return None
+                sid = S.u16(buf, jr + 1)
+                hops.append(_sym(syms, sid))
+                sym_ids.append(sid)
+                name = ".".join(hops)
+                array_syms = tuple(sym_ids)
+                k = jr + 3
+            elif k < end and buf[k] == S.MEMBER:
+                # r74-columns / r346-sqlinto: <obj>[.<hop>]*.<sym>
+                jr = k
+                hops = []
+                sym_ids = []
+                while jr + 3 <= end and buf[jr] == S.MEMBER:
+                    sid = S.u16(buf, jr + 1)
+                    hops.append(_sym(syms, sid))
+                    sym_ids.append(sid)
+                    jr += 3
+                if jr + 3 > end or buf[jr] != S.SYM:
+                    return None
+                sid = S.u16(buf, jr + 1)
+                hops.append(_sym(syms, sid))
+                sym_ids.append(sid)
+                name = ".".join(hops)
+                array_syms = tuple(sym_ids)
+                k = jr + 3
             elif k < end and buf[k] == S.FC:
                 name, k = _group(k)
                 if name is None:
@@ -16066,17 +16168,22 @@ def _dec_statement(buf, syms):
             as_class = _as_class_name(marker, cls)
             if t < end and buf[t] == S.PARAM_OF_MARK:
                 t += 1
-                grouped = t < end and buf[t] == S.FC
-                if grouped:
-                    t += 1
-                if t + 2 > end or buf[t] not in (S.STR, S.STR2):
-                    raise Unsupported("FOR EACH OF library unresolved")
-                lib_marker = buf[t]
-                lib, t = _dec_str_arg(buf, t, end)
-                of_lib = _as_class_name(lib_marker, lib)
-                if grouped and (t >= end or buf[t] != S.FD):
-                    raise Unsupported("FOR EACH OF library unresolved")
-                t += 1 if grouped else 0
+                if t < end and buf[t] == S.FC:
+                    try:
+                        oes, ok = _dec_expr(buf, t + 1, end, syms,
+                                            stop_bytes=_IF_COND_STOP)
+                    except Unsupported:
+                        raise Unsupported("FOR EACH OF library unresolved")
+                    if len(oes) != 1 or ok >= end or buf[ok] != S.FD:
+                        raise Unsupported("FOR EACH OF library unresolved")
+                    of_lib = _emit(oes[0])
+                    t = ok + 1
+                else:
+                    if t + 2 > end or buf[t] not in (S.STR, S.STR2):
+                        raise Unsupported("FOR EACH OF library unresolved")
+                    lib_marker = buf[t]
+                    lib, t = _dec_str_arg(buf, t, end)
+                    of_lib = _as_class_name(lib_marker, lib)
         if t >= end or buf[t] != S.FOREACH_IN_MARK:
             raise Unsupported("FOR EACH IN clause missing")
         t += 1
@@ -16353,13 +16460,17 @@ def _dec_statement(buf, syms):
             # r224-liststruct: STRUCTURE rides the LIST lead only. The
             # DISPLAY twin (17cc) stays refused for the 0x17 lane.
             word = "STRUCTURE"
+        if word is None and buf[1] == 0x31:
+            # r346-disptables: TABLES (0x31) under DISPLAY/LIST — bare 17 31
+            # or TO [FILE] <bare|group> [ADDITIVE] [NOCONSOLE].
+            word = "TABLES"
         if word is not None:
             clause = word
             t = 2
         if lead == 0x17 and clause is not None and t == end:
             # The table's old one-tuple readings (17 / 17 1b / 17 cb),
-            # plus the measured 17 2e. Bare 2b+sub-word stays refused:
-            # no oracle row carries it.
+            # plus the measured 17 2e and 17 31. Bare 2b+sub-word stays
+            # refused: no oracle row carries it.
             return (verb + " " + clause,)
         if lead == 0x17 and clause == "MEMORY" and t + 1 < end \
                 and buf[t] == S.COPY_FIELDS_LIKE and buf[t + 1] == S.STR:
@@ -16381,12 +16492,13 @@ def _dec_statement(buf, syms):
         if end < t + 2 or buf[t] != S.TO_MARK or buf[t + 1] != S.COPY_FILE_MARK:
             raise Unsupported(bad)
         struct = (lead == 0x2B and clause == "STRUCTURE")
+        tables = (clause == "TABLES")
         bare_target = False
-        if struct:
-            # r224-liststruct: the TO file rides bare (an ungrouped fb/d9
-            # literal, the r47-appendfrom bare-filename pattern) or grouped
-            # (the shipped fc form, either quote style). Anything else keeps
-            # the shipped group reader's refusal.
+        if struct or tables:
+            # r224-liststruct / r346-disptables: the TO file rides bare (an
+            # ungrouped fb/d9 literal, the r47-appendfrom bare-filename
+            # pattern) or grouped (the shipped fc form, either quote style).
+            # Anything else keeps the shipped group reader's refusal.
             node, k = _dec_quoted_target(buf, t + 2, end)
             if node is not None:
                 if node.text == "" \
@@ -16429,11 +16541,11 @@ def _dec_statement(buf, syms):
                     or buf[k + 1:k + 4] != bytes([0xF8, 0x03, 0x00]):
                 raise Unsupported(tail_bad)
             noconsole, additive = True, False
-        elif struct:
-            # r224-liststruct: ADDITIVE (01) ahead of NOCONSOLE; NOCONSOLE
-            # is optional beside ADDITIVE and mandatory without it. The
-            # tailless TO, doubled ADDITIVE and NOCONSOLE-ahead-of-ADDITIVE
-            # keep the shipped refusal.
+        elif struct or tables:
+            # r224-liststruct / r346-disptables: ADDITIVE (01) ahead of
+            # NOCONSOLE (39). STRUCTURE requires at least one of ADDITIVE or
+            # NOCONSOLE (tailless LIST STRUCTURE stays refused per r224);
+            # TABLES accepts tailless TO FILE as well.
             additive = False
             if k < end and buf[k] == S.COPY_ADDITIVE_MARK:
                 additive = True
@@ -16442,7 +16554,7 @@ def _dec_statement(buf, syms):
             if k < end and buf[k] == S.REPORT_NOCONSOLE:
                 noconsole = True
                 k += 1
-            if k != end or not (additive or noconsole):
+            if k != end or (struct and not (additive or noconsole)):
                 raise Unsupported(tail_bad)
         else:
             if k + 1 != end or buf[k] != S.REPORT_NOCONSOLE:
@@ -16582,19 +16694,27 @@ def _dec_statement(buf, syms):
             t = 2
             if t + 3 <= end and buf[t] == S.SYM:
                 name, t = Sym(_sym(syms, S.u16(buf, t + 1))), t + 3
+            elif t + 5 <= end and buf[t] == S.WORKAREA_REF \
+                    and buf[t + 1] == 0x0D and buf[t + 2] == S.SYM:
+                # r346-showget-memvar: SHOW GET m.<var> wires 80 c1 f5 0d f7 <sym>
+                name, t = MemvarRef(_sym(syms, S.u16(buf, t + 3))), t + 5
             else:
                 raise Unsupported("SHOW GET name form")
             level = None
             if t < end and buf[t] == S.ARGJOIN:
                 level, t = _fc_group(buf, t + 1, end, syms)
-            prompt = None
-            if level is not None and t < end \
-                    and buf[t] == S.SHOW_GET_PROMPT_MARK:
-                prompt, t = _fc_group(buf, t + 1, end, syms)
             flag = ""
             if t < end and buf[t] == S.SHOW_GET_DISABLE_MARK:
                 flag, t = "DISABLE", t + 1
             elif t < end and buf[t] == S.SHOW_GET_ENABLE_MARK:
+                flag, t = "ENABLE", t + 1
+            prompt = None
+            if level is not None and t < end \
+                    and buf[t] == S.SHOW_GET_PROMPT_MARK:
+                prompt, t = _fc_group(buf, t + 1, end, syms)
+            if not flag and t < end and buf[t] == S.SHOW_GET_DISABLE_MARK:
+                flag, t = "DISABLE", t + 1
+            elif not flag and t < end and buf[t] == S.SHOW_GET_ENABLE_MARK:
                 flag, t = "ENABLE", t + 1
             if t != end:
                 raise Unsupported("statement lead 0x80 trailing bytes")
@@ -22523,40 +22643,54 @@ def _dec_statement(buf, syms):
                 return ClassMethodIndex(idx)
         raise Unsupported("statement lead 0x%02x" % lead)
     if lead in (S.PROTECTED_LEAD, S.HIDDEN_LEAD):
-        # r43-class: PROTECTED n -> a1 f7 <sym>; development compiled programs
-        # carry only that 4-byte shape (12 statements). r50-leadsweep compiled
-        # HIDDEN beside it — 9f, the SAME frame — and both words with a
-        # 07-joined list, which is the shared declaration-list grammar every
-        # other declaration verb uses.
-        # r215-prot: the carriers spend two more shapes on the same frame —
-        # the array declarator `f6 <arr> <dims>` with DIMENSION's own closer
-        # (03 paren, 16 bracket), and the m.-prefixed name `f5 0d f7 <sym>`.
-        # Both come singly; anything trailing them keeps the refusal.
+        # r43-class / r50-leadsweep / r215-prot / r345-protlist:
+        # PROTECTED (0xa1) and HIDDEN (0x9f) share one 07-joined declaration
+        # list grammar in class-init: each declarator is `f6 <arr> <dims>`
+        # (closer 03 paren or 16 bracket), `f5 0d f7 <sym>` (m.-prefixed), or
+        # `f7 <sym>`, each optionally followed by `51 <AS type> [c3 <OF lib>]`.
         word = "PROTECTED" if lead == S.PROTECTED_LEAD else "HIDDEN"
-        if end >= 4 and buf[1] == S.NAME:
+        items = []
+        single_arr = None
+        t = 1
+        while True:
+            arr_info = None
+            if t + 3 <= end and buf[t] == S.NAME:
+                arr_name = _sym(syms, S.u16(buf, t + 1))
+                try:
+                    dims, bracket, t = _dec_dim_dims(buf, t + 3, end, syms)
+                except Unsupported:
+                    raise Unsupported("statement lead 0x%02x" % lead)
+                item = _dim_declarator(arr_name, dims, bracket)
+                arr_info = (arr_name, dims, bracket)
+            elif t + 5 <= end and buf[t] == S.WORKAREA_REF \
+                    and buf[t + 1] == 0x0D and buf[t + 2] == S.SYM:
+                item = "m." + _sym(syms, S.u16(buf, t + 3))
+                t += 5
+            elif t + 3 <= end and buf[t] == S.SYM:
+                item = _sym(syms, S.u16(buf, t + 1))
+                t += 3
+            else:
+                raise Unsupported("statement lead 0x%02x" % lead)
+            typed_before = t
             try:
-                dims, bracket, t = _dec_dim_dims(buf, 4, end, syms)
+                item, t = _typed_extension(item, buf, t, end, syms, word)
             except Unsupported:
                 raise Unsupported("statement lead 0x%02x" % lead)
-            if t == end:
-                return ProtectedProp(_sym(syms, S.u16(buf, 2)), word=word,
-                                     dims=dims, bracket=bracket)
-            raise Unsupported("statement lead 0x%02x" % lead)
-        if end == 6 and buf[1] == S.WORKAREA_REF and buf[2] == 0x0D \
-                and buf[3] == S.SYM:
-            return ProtectedProp("m." + _sym(syms, S.u16(buf, 4)), word=word)
-        names, t = [], 1
-        while True:
-            if t + 3 > end or buf[t] != S.SYM:
-                raise Unsupported("statement lead 0x%02x" % lead)
-            names.append(_sym(syms, S.u16(buf, t + 1)))
-            t += 3
+            if t == typed_before and arr_info is not None and not items:
+                single_arr = arr_info
+            else:
+                single_arr = None
+            items.append(_fmt_param(item))
             if t == end:
                 break
             if buf[t] != S.ARGJOIN:
                 raise Unsupported("statement lead 0x%02x" % lead)
             t += 1
-        return ProtectedProp(names[0], more=names[1:], word=word)
+        if len(items) == 1 and single_arr is not None:
+            arr_name, dims, bracket = single_arr
+            return ProtectedProp(arr_name, word=word, dims=dims,
+                                 bracket=bracket)
+        return ProtectedProp(items[0], more=items[1:], word=word)
     if lead == 0x96:
         # r43-class: ADD OBJECT x AS cls [WITH ...]. WITH pairs are d1 then
         # f7 prop 10 fc expr, 07-joined; the last group's fd may be
@@ -23367,6 +23501,19 @@ def _dec_statement(buf, syms):
             return ("FLUSH",)
         if end == 2 and buf[1] == S.FLUSH_FORCE_MARK:
             return ("FLUSH FORCE",)
+        if buf[1] == S.SET_ORDER_IN_MARK:
+            # r346-flushin: `FLUSH IN <alias> [FORCE]` wires
+            # `5b 16 <in-alias> [ca]`.
+            alias, k = _dec_in_alias(
+                buf, 2, end, syms,
+                refusal="statement lead 0x5b trailing bytes")
+            force = False
+            if k < end and buf[k] == S.FLUSH_FORCE_MARK:
+                force, k = True, k + 1
+            if k != end:
+                raise Unsupported("statement lead 0x5b trailing bytes")
+            return CommandLine(
+                "FLUSH IN " + alias + (" FORCE" if force else ""))
         if buf[1] != S.FC:
             raise Unsupported("statement lead 0x5b trailing bytes")
         es, k = _dec_expr(buf, 2, end, syms, stop_bytes=_IF_COND_STOP)
@@ -26930,7 +27077,7 @@ def _emit_line(ast):
                 # r50-leadsweep: the one-byte command bank and its measured
                 # one-byte modifiers, plus the two TRANSACTION frames
                 "ASSIST", "CHANGE", "DIR", "DISPLAY", "DISPLAY MEMORY",
-                "DISPLAY STATUS", "DISPLAY OBJECTS",
+                "DISPLAY STATUS", "DISPLAY OBJECTS", "DISPLAY TABLES",
                 "EDIT", "EJECT", "EJECT PAGE", "RESUME",
                 "RETRY", "LOGOUT", "UNLOCK", "UNLOCK ALL", "FLUSH",
                 "FLUSH FORCE", "BLANK", "RESET", "ROLLBACK",

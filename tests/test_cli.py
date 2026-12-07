@@ -177,9 +177,9 @@ class TestDecompile:
 # magic-scanning the table bytes finds nothing and used to report a false
 # "no VFP modules found in input" for every form and class library.
 
-def _write_table(dirpath, records):
+def _write_table(dirpath, records, *, memo_field="METHODS"):
     """Author a minimal VFP-shaped .scx/.sct pair (OBJNAME C(10), METHODS M, OBJCODE M)."""
-    fields = [("OBJNAME", "C", 10), ("METHODS", "M", 4), ("OBJCODE", "M", 4)]
+    fields = [("OBJNAME", "C", 10), (memo_field, "M", 4), ("OBJCODE", "M", 4)]
     header_len = 32 + 32 * len(fields) + 1
     record_len = 1 + sum(ln for _, _, ln in fields)
     bs = 64

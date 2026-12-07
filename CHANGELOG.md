@@ -3,6 +3,13 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 0.9.12 — 2026-12-07
+
+- Read the embedded application directory in VFP9 COM server executables. Inspect standalone applications and executables through their directory without loading every member.
+- Use `--code-page` with `inspect`, `extract`, `assemble`, and `verify` to preserve filenames across single-byte and multibyte encodings. Recovered projects can start from a form and retain standalone memo and index files.
+- Verify embedded data files, form properties, class references, and report layout. Match live design records when the native compiler removes deleted rows.
+- Recover more VFP source, including `CLEAR ERROR`, `DO FORM ... NAME`, typed `PROTECTED` declarations, `SHOW GET`, SQL array targets, and `DISPLAY TABLES`.
+
 ## 0.9.11 — 2026-12-07
 
 - Add standalone `foxlift assemble` (pure-Python VFP9 `.pjx`/`.pjt` project synthesis with no template file required, preserving nested same-basename members, relative startup matching past 32 characters, and valid VFP9 precompiled member metadata) and `foxlift verify` (path-preserving, multiplicity-preserving container comparison separating empty-only table records explicitly).

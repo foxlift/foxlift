@@ -14,7 +14,7 @@ from foxlift import appcontainer
 from foxlift.appcontainer import ContainerError
 
 
-def build_container(entries, base=0):
+def build_container(entries, base=0, *, name_encoding="utf-8"):
     """entries: [(name, payload_bytes, col_x)] laid out as header | payloads | pool | records.
 
     Each record's col_y is the POOL-RELATIVE OFFSET OF ITS OWN NAME (the measured binding),
@@ -25,7 +25,7 @@ def build_container(entries, base=0):
 
     data_start = base + 21
     pool_start = data_start + len(payloads)
-    pool = b"".join(n.encode() + b"\x00" for n in names) + b"\x00"
+    pool = b"".join(n.encode(name_encoding) + b"\x00" for n in names) + b"\x00"
     pool_end = pool_start + len(pool)
 
     ranges, off = [], data_start

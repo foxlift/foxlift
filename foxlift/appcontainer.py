@@ -40,6 +40,10 @@ class Entry:
     col_x: int           # raw column 3; semantics UNMEASURED (varies: 0 / dir offset)
     col_y: int           # raw column 4 = name-pool offset of THIS entry's primary name
 
+    def filename(self, codec: str) -> str:
+        """Decode the bound name after byte-based pool offsets have been resolved."""
+        return self.name if codec == "latin1" else self.name.encode("latin1").decode(codec)
+
 
 @dataclass
 class HitClassification:
@@ -101,18 +105,26 @@ def pe_raw_end(buf: bytes) -> int | None:
 ICON_TRAILER = 14
 """r283-iconoverlay: bytes between an overlay's ICO file and its APP header."""
 
+COM_TRAILER = 14
+"""r347-comoverlay: bytes between a COM/OLEPUBLIC registration block and the next chunk/APP header."""
+COM_TRAILER_HEAD = b"\x00\x83C\x00\x00\x00\x00\x00\x00\x00"
+
 
 def container_base(buf: bytes) -> int:
-    """Scan-free base: 0 for a plain .app (magic at 0), else PE overlay end, past any icon.
+    """Scan-free base: 0 for a plain .app (magic at 0), else PE overlay end, past ICO/COM preambles.
 
     r283-iconoverlay: an EXE built with an application icon starts its overlay with the
     ICO file, then the APP header, measured on VFP 9 BUILD EXE output
     (probes/oracle_harvest/round283_icon_overlay.json):
         [overlay start][ICO: 6 + 16n directory + images, length L = max(offset+size)]
-        [10 bytes 00 83 49 00 00 00 00 00 00 00, not interpreted]
+        [10 bytes 00 83 49 00 00 00 00 00 00 00, 'I' chunk]
         [u32 LE = L + 14][APP header at overlay start + L + 14]
-    The u32 is checked against L + 14 before the base is trusted. An EXE without an icon
-    keeps the header at the overlay start.
+    r347-comoverlay: an EXE/DLL built with OLEPUBLIC classes carries a version-4 ASCII
+    length-prefixed COM/TypeLib registration block closed by the twin 14-byte 'C' trailer:
+        [4x 4-char ASCII header: ver=4, n_classes, flags, lcid]
+        [n_classes * 8 length-prefixed ASCII fields][3 TypeLib length-prefixed ASCII fields]
+        [10 bytes 00 83 43 00 00 00 00 00 00 00, 'C' chunk][u32 LE = L + 14]
+    Both chunks verify their trailer distance against the parsed length before advancing.
 
     Validated against the held-out single-program PE carrier where the derived value
     equals the magic-hit address 0x5e00 exactly (round 4)."""
@@ -121,9 +133,62 @@ def container_base(buf: bytes) -> int:
     end = pe_raw_end(buf)
     if end is None:
         raise ContainerError("not a plain APP container and not a PE wrapper")
-    if buf[end:end + 4] == MAGIC:
-        return end
-    return _icon_overlay_base(buf, end)
+    pos = end
+    for _ in range(2):
+        if buf[pos:pos + 4] == MAGIC:
+            return pos
+        nxt = _icon_overlay_base(buf, pos)
+        if nxt != pos:
+            pos = nxt
+            continue
+        nxt = _com_overlay_base(buf, pos)
+        if nxt != pos:
+            pos = nxt
+            continue
+        break
+    return pos
+
+
+def _com_overlay_base(buf: bytes, start: int) -> int:
+    """r347-comoverlay: header base behind a VFP9 COM/OLEPUBLIC registration block, else start.
+
+    A PE overlay that does not begin with a version-4 ASCII COM registration header returns
+    start unchanged. A block whose 14-byte 'C' trailer distance disagrees with its parsed
+    length is refused here, naming both numbers."""
+    if start + 16 > len(buf):
+        return start
+    hdr = []
+    pos = start
+    for _ in range(4):
+        tok = buf[pos:pos + 4]
+        if not (len(tok) == 4 and tok.strip().isdigit()):
+            return start
+        hdr.append(int(tok))
+        pos += 4
+    ver, n_classes = hdr[0], hdr[1]
+    if ver != 4 or n_classes < 1 or n_classes > 4096:
+        return start
+    for _ in range(n_classes * 8 + 3):
+        if pos + 4 > len(buf):
+            return start
+        tok = buf[pos:pos + 4]
+        if not tok.strip().isdigit():
+            return start
+        n = int(tok)
+        if pos + 4 + n > len(buf):
+            return start
+        pos += 4 + n
+    if pos + COM_TRAILER > len(buf):
+        return start
+    if buf[pos:pos + 10] != COM_TRAILER_HEAD:
+        return start
+    length = pos - start
+    distance = struct.unpack_from("<I", buf, pos + 10)[0]
+    if distance != length + COM_TRAILER:
+        raise ContainerError(
+            f"COM overlay at {start:#x}: trailer distance {distance} is not COM block "
+            f"length {length} + {COM_TRAILER}")
+    return start + length + COM_TRAILER
 
 
 def _icon_overlay_base(buf: bytes, end: int) -> int:

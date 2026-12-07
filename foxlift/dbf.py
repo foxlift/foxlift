@@ -45,6 +45,16 @@ CODE_PAGE_MARKS = {
 }
 
 
+def code_page_for_id(cpid: int) -> tuple[int, str]:
+    """Look up the VFP table mark and codec for a numeric code page."""
+    other_ids = {"gbk": 936, "mac_roman": 10000, "mac_greek": 10006,
+                 "mac_cyrillic": 10007, "mac_latin2": 10029}
+    for mark, codec in CODE_PAGE_MARKS.items():
+        if codec and (codec == f"cp{cpid}" or other_ids.get(codec) == cpid):
+            return mark, codec
+    raise ValueError(f"unsupported VFP code page: {cpid}")
+
+
 # Subset mapped when build/benchmark.json and build/benchmark2.json were frozen;
 # objcode_records keeps this set so frozen pair_id source digests stay stable.
 _FREEZE_CODE_PAGE_MARKS = {
@@ -467,7 +477,7 @@ def table_codec(path: Path) -> str | None:
     return CODE_PAGE_MARKS.get(t.code_page_mark)
 
 
-def code_records(path: Path):
+def code_records(path: Path | Table):
     """Yield (objname, bytecode, deleted) for every record that carries compiled code.
 
     A form or class library keeps it in OBJCODE (every record objcode_records yields, so a
@@ -477,7 +487,7 @@ def code_records(path: Path):
     in scored-split reports, all OBJTYPE 25 or 26). Deleted records come flagged, not
     skipped, so a caller can count them.
     """
-    t = Table(path)
+    t = path if isinstance(path, Table) else Table(path)
     names = {f.name for f in t.fields}
     if {"METHODS", "OBJCODE"} <= names:
         for row in t.records():

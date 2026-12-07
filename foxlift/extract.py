@@ -143,7 +143,7 @@ def _write(dest: Path, data: bytes) -> None:
     dest.write_bytes(data)
 
 
-def extract_container(path: Path, dest: Path, *, overwrite: bool = False) -> dict:
+def extract_container(path: Path, dest: Path, *, overwrite: bool = False, name_codec: str = "latin1") -> dict:
     """Write every directory entry under dest. dest is created; corpus paths refused.
 
     Compiled entries: restore magic, lift, write .prg/.mpr/.qpr/.spr. Form,
@@ -184,7 +184,8 @@ def extract_container(path: Path, dest: Path, *, overwrite: bool = False) -> dic
         payload = app.extract(buf, e)
         kind = payload_kind(payload, e.name)
         try:
-            wanted = output_name(e.name, kind)
+            entry_name = e.filename(name_codec)
+            wanted = output_name(entry_name, kind)
         except ValueError as exc:
             misses.append({"name": e.name, "order": e.order, "miss": str(exc)})
             rows.append({
@@ -230,21 +231,21 @@ def extract_container(path: Path, dest: Path, *, overwrite: bool = False) -> dic
         if collision_of is not None:
             collisions.append({
                 "order": e.order,
-                "entry_name": e.name,
+                "entry_name": entry_name,
                 "wanted": wanted,
                 "landed_as": out_name,
                 "collided_with": claimed.get(wanted.lower()),
             })
-        claimed.setdefault(out_name.lower(), e.name)
+        claimed.setdefault(out_name.lower(), entry_name)
 
         out_path = dest / out_name
         try:
             out_path.resolve().relative_to(dest_resolved)
         except ValueError:
-            miss = "directory entry escapes destination: %r" % e.name
+            miss = "directory entry escapes destination: %r" % entry_name
             rows.append({
                 "order": e.order,
-                "entry_name": e.name,
+                "entry_name": entry_name,
                 "kind": kind,
                 "out_name": out_name,
                 "size": len(payload),
@@ -252,7 +253,7 @@ def extract_container(path: Path, dest: Path, *, overwrite: bool = False) -> dic
                 "landed": False,
                 "miss": miss,
             })
-            misses.append({"name": e.name, "order": e.order, "miss": miss})
+            misses.append({"name": entry_name, "order": e.order, "miss": miss})
             continue
 
         miss = None
@@ -282,12 +283,12 @@ def extract_container(path: Path, dest: Path, *, overwrite: bool = False) -> dic
             if (e.order == header_startup_order
                     and kind in ("compiled_without_module_magic", "standalone_module_magic")):
                 startup = out_name
-            if startup_fallback is None and is_startup_fxp(payload, e.name):
+            if header_startup_order is None and startup_fallback is None and is_startup_fxp(payload, entry_name):
                 startup_fallback = out_name
 
         row = {
             "order": e.order,
-            "entry_name": e.name,
+            "entry_name": entry_name,
             "kind": kind,
             "out_name": out_name,
             "size": len(payload),
@@ -301,7 +302,7 @@ def extract_container(path: Path, dest: Path, *, overwrite: bool = False) -> dic
             row["existing_preserved"] = True
         rows.append(row)
         if miss:
-            misses.append({"name": e.name, "order": e.order, "miss": miss})
+            misses.append({"name": entry_name, "order": e.order, "miss": miss})
 
     reconstruct_notes = []
     for rel_name, table_path in sorted(extracted_tables, key=lambda item: item[0].lower()):

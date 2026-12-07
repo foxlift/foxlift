@@ -72,12 +72,27 @@ def _emit(data, as_json):
 
 # --- inspect -------------------------------------------------------------------------
 
+def _filename_codec(args):
+    page = getattr(args, "code_page", None)
+    return foxdbf.code_page_for_id(page)[1] if page is not None else "latin1"
+
+
 def cmd_inspect(args):
     path = Path(args.input)
     fmt, buf = _detect_format(path)
     result = {"file": str(path), "format": fmt, "size": len(buf)}
 
-    if fmt == "fxp":
+    app = _app_directory(path, buf)
+    if app is not None:
+        # A plain APP and a standalone FXP share their first four bytes. Only
+        # the accepted directory identifies the members of an application.
+        codec = _filename_codec(args)
+        result.update(format="app", entry_count=len(app.entries),
+                      startup_member=(app.entries[app.word_b].filename(codec)
+                                      if 0 <= app.word_b < len(app.entries) else None),
+                      entries=[{"order": e.order, "name": e.filename(codec), "size": e.end - e.start}
+                               for e in app.entries])
+    elif fmt == "fxp":
         mods = list(_iter_modules(buf))
         result["module_count"] = len(mods)
         result["modules"] = [_module_summary(off, m) for off, m in mods]
@@ -489,7 +504,8 @@ def cmd_extract(args):
 
     path = Path(args.input)
     outdir = Path(args.outdir)
-    result = extract_container(path, outdir, overwrite=bool(getattr(args, "overwrite", False)))
+    result = extract_container(path, outdir, overwrite=bool(getattr(args, "overwrite", False)),
+                               name_codec=_filename_codec(args))
     _emit(result, args.json)
     sys.exit(0 if result["landed"] == result["n_entries"] and not result["misses"] else 2)
 
@@ -501,6 +517,7 @@ def cmd_assemble(args):
         Path(args.tree),
         Path(args.out),
         startup_prg=args.startup,
+        filename_code_page=getattr(args, "code_page", None),
         timestamp=args.timestamp if args.timestamp is not None else VFP_DEFAULT_TIMESTAMP,
     )
     _emit(result, args.json)
@@ -513,7 +530,7 @@ def cmd_assemble(args):
 def cmd_verify(args):
     from foxlift.project import compare_apps
 
-    result = compare_apps(Path(args.orig), Path(args.rebuilt))
+    result = compare_apps(Path(args.orig), Path(args.rebuilt), name_codec=_filename_codec(args))
     _emit(result, args.json)
     sys.exit(0 if result["full_parity"] else 2)
 
@@ -557,7 +574,7 @@ def main():
     )
     p_a.add_argument("tree", help="extracted project directory")
     p_a.add_argument("-o", "--out", required=True, help="output .pjx path")
-    p_a.add_argument("--startup", default=None, help="relative path of startup program")
+    p_a.add_argument("--startup", default=None, help="relative path of startup program or form")
     p_a.add_argument("--timestamp", type=int, default=None, help="VFP packed PJX timestamp pin")
     p_a.add_argument("--json", action="store_true", help="JSON output")
 
@@ -568,6 +585,10 @@ def main():
     p_v.add_argument("orig", help="original .exe or .app")
     p_v.add_argument("rebuilt", help="rebuilt .app or .exe")
     p_v.add_argument("--json", action="store_true", help="JSON output")
+
+    for subparser in (p_i, p_e, p_a, p_v):
+        subparser.add_argument("--code-page", type=int, metavar="ID",
+                               help="VFP code page for application filenames and assembled project metadata")
 
     args = parser.parse_args()
     dispatch = {
