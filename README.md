@@ -66,6 +66,8 @@ CD recovered
 BUILD APP "../rebuilt.app" FROM "project.pjx" RECOMPILE
 ```
 
+For an unattended native build, start VFP9 with a build-specific configuration file containing `_STARTUP=` on its own line. This stops IDE startup applications from keeping a library in use while VFP recompiles a project member with the same name. The `-C` switch selects the configuration file for that process.
+
 For filenames stored in a known legacy code page, pass the same numeric `--code-page` to `inspect`, `extract`, `assemble`, and `verify`. For example, `--code-page 936` writes Chinese filenames to disk and records them in the project using GBK. This option applies to filenames and project metadata. Program and table contents keep their original encodings.
 
 Compare the two applications from the original directory.
@@ -74,7 +76,7 @@ Compare the two applications from the original directory.
 foxlift verify app.exe rebuilt.app --json
 ```
 
-`verify` checks member paths and counts, the startup program, compiled code, stored form properties and class references, report layout fields, and raw resources including data memos and indexes. Its result describes the contents of the compiled applications. Runtime behavior requires a separate check.
+`verify` checks member paths and counts, the startup program, compiled code, stored form properties and class references, report layout fields, and raw resources including data memos and indexes. Native code comparison checks the number and order of sections, their statement frames and symbols, and decoded procedure and class declarations. The JSON report lists the member and reason for each code difference. Its result describes the contents of the compiled applications. Runtime behavior requires a separate check.
 
 FoxLift works offline and does not require Visual FoxPro at runtime.
 

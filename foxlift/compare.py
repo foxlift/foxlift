@@ -2,6 +2,7 @@
 # ABOUTME: Deliberately conservative: equality is frames byte-equal AND symbol tables equal.
 
 from dataclasses import dataclass, field
+import struct
 
 from foxlift import container
 
@@ -91,6 +92,48 @@ def compare_compiled(fxp_a: bytes, fxp_b: bytes) -> Comparison:
     except ValueError as e:
         return Comparison(False, f"b unparsable: {e}")
     return _match_ordered(ma, mb)
+
+
+def _native_declarations(mod):
+    """Resolve stored names to section positions, independent of byte offsets."""
+    def name(text):
+        # Without a known code page, an ASCII-looking byte can be a DBCS trail.
+        return text.lower() if text.isascii() else text
+
+    positions = {sec.offset - container.PROLOGUE_BASE: i for i, sec in enumerate(mod.sections)}
+    procedures = sorted((name(n), positions[offset]) for n, offset in
+                        container.procedure_directory(mod.data, preserve_raw=True))
+    classes = [(name(c.name), name(c.as_base), name(c.of_lib), c.olepublic,
+                [name(m) for m in c.methods], c.method_vis)
+               for c in container.class_identities(mod.data, preserve_raw=True)]
+    return procedures, classes
+
+
+def compare_native_member(original: bytes, rebuilt: bytes) -> Comparison:
+    """Compare two native members, including procedure and class identities."""
+    try:
+        left = container.parse(original)
+        right = left if original == rebuilt else container.parse(rebuilt)
+    except (ValueError, IndexError, struct.error) as exc:
+        return Comparison(False, f"unparsable native member: {exc}")
+    if not left.sections:
+        return Comparison(False, "original has no parsed sections")
+    if len(left.sections) != len(right.sections):
+        return Comparison(False, f"section count {len(left.sections)} != {len(right.sections)}")
+    if left is not right:
+        for i, (a, b) in enumerate(zip(left.sections, right.sections)):
+            result = compare_sections(a, b)
+            if not result.equal:
+                return Comparison(False, f"section {i}: {result.reason}", result.detail)
+        try:
+            same_names = _native_declarations(left) == _native_declarations(right)
+        except (ValueError, KeyError, IndexError, struct.error) as exc:
+            return Comparison(False, f"invalid native declarations: {exc}")
+        if not same_names:
+            return Comparison(False, "native declaration names or bindings differ")
+    if all(s.is_empty for s in left.sections):
+        return Comparison(False, "only empty sections", {"empty_only": True})
+    return Comparison(True, "native sections and declarations match")
 
 
 def _match_ordered(ma, mb) -> Comparison:

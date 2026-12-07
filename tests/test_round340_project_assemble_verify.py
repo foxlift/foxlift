@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ if str(TESTS_DIR) not in sys.path:
 
 from foxlift import appcontainer, dbf, extract, project  # noqa: E402
 from test_appcontainer import build_container  # noqa: E402
+from test_container import _module  # noqa: E402
 
 
 def _make_minimal_app(path: Path, entries: list[tuple[str, bytes]], word_b: int = 0) -> Path:
@@ -337,3 +339,28 @@ def test_assemble_keeps_standalone_memos_and_indexes_without_duplicating_table_s
     assert all("data" + ext not in members for ext in (".fpt", ".cdx", ".frt"))
     for ext in (".fpt", ".frt", ".cdx", ".vct", ".sct", ".mnt", ".lbt"):
         assert members["assets\\data" + ext] == "x"
+
+def test_native_verification_checks_section_count_and_procedure_bindings(tmp_path):
+    stmt = bytes.fromhex("02f80301fe")
+    section = (0xfc, False, [stmt])
+    body = _module([section, section], header_pad=36)
+    # The second section is 12 bytes past the VFP procedure directory base.
+    def procedure(name, offset):
+        return struct.pack("<H", len(name)) + name + struct.pack("<IHH", offset, 0, 0xffff)
+
+    original = _make_minimal_app(tmp_path / "original.app", [("main.fxp", body + procedure(b"blue", 12))])
+    for changed in (body + procedure(b"rose", 12), body + procedure(b"blue", 0),
+                    _module([section, section, section], header_pad=36) + procedure(b"blue", 12)):
+        other = _make_minimal_app(tmp_path / "rebuilt.app", [("main.fxp", changed)])
+        result = project.compare_apps(original, other)
+        assert not result["full_parity"] and result["prg_diff"] == 1
+        assert result["code_diffs"][0]["path"] == "main.fxp"
+
+
+def test_native_verification_preserves_class_and_method_names(tmp_path):
+    fxp = bytes.fromhex((TESTS_DIR / "fixtures" / "g04_empty_method.fxp.hex").read_text())
+    original = _make_minimal_app(tmp_path / "original.app", [("main.fxp", fxp)])
+    for old, new in ((b"probe", b"shade"), (b"m1", b"m2")):
+        other = _make_minimal_app(tmp_path / "rebuilt.app", [("main.fxp", fxp.replace(old, new))])
+        assert not project.compare_apps(original, other)["full_parity"]
+    assert project.compare_apps(original, original)["full_parity"]

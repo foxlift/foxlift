@@ -160,6 +160,32 @@ def _dangling_dbcs_classification(raw: bytes, acp: int | None) -> tuple[list[int
     return bad, certain
 
 
+def _isolated_compiler(driver: str, bench: str, timeout_ms: int | None = None) -> str:
+    """Start VFP without an IDE startup app holding project files open."""
+    launch = rf"Start-Process '{VFP}' -ArgumentList '-c{driver}.fpw','-t','{driver}.prg'"
+    if timeout_ms is None:
+        run = launch + " -Wait | Out-Null"
+    else:
+        run = rf"""$p = {launch} -PassThru
+    if (-not $p.WaitForExit({timeout_ms})) {{
+        $p.Kill()
+        Set-Content '{bench}\_oracle_timeout.flag' -Value 'TIMEOUT' -Encoding ascii
+    }}"""
+    # Preserve the guest's compiler settings. The per-batch override also covers
+    # a startup application configured in the Windows user's VFP preferences.
+    return rf"""
+try {{
+    if (Test-Path -LiteralPath '{oracle_cache.CONFIG_FPW}') {{
+        Copy-Item -LiteralPath '{oracle_cache.CONFIG_FPW}' -Destination '{driver}.fpw'
+    }}
+    Add-Content -LiteralPath '{driver}.fpw' -Value "`r`n_STARTUP=" -Encoding ascii
+    {run}
+}} finally {{
+    Remove-Item -LiteralPath '{driver}.fpw' -Force -ErrorAction SilentlyContinue
+}}
+"""
+
+
 def driver_script(bench: str, in_zip: str, out_zip: str, driver: str,
                   compile_as: int | None = None) -> str:
     """Build the PowerShell guest script for one compile batch.
@@ -184,7 +210,7 @@ Expand-Archive -Path {in_zip} -DestinationPath '{bench}' -Force
 # missing filename. Batches of two or more files masked this since the harness was written.
 $cmds = @(Get-ChildItem '{bench}\*.prg' | ForEach-Object {{ 'COMPILE ' + $_.FullName{as_clause} }})
 Set-Content {driver}.prg -Value ($cmds + 'QUIT') -Encoding ascii
-Start-Process '{VFP}' -ArgumentList '-cC:\oracle\config.fpw','-t','{driver}.prg' -Wait | Out-Null
+{_isolated_compiler(driver, bench)}
 Compress-Archive -Path '{bench}\*' -DestinationPath {out_zip}
 Remove-Item -Recurse -Force '{bench}' -EA SilentlyContinue
 """
@@ -207,11 +233,7 @@ New-Item -ItemType Directory -Force -Path '{bench}' | Out-Null
 Expand-Archive -Path {in_zip} -DestinationPath '{bench}' -Force
 $cmds = @(Get-ChildItem '{bench}\*.prg' | ForEach-Object {{ 'COMPILE ' + $_.FullName{as_clause} }})
 Set-Content {driver}.prg -Value ($cmds + 'QUIT') -Encoding ascii
-$p = Start-Process '{VFP}' -ArgumentList '-cC:\oracle\config.fpw','-t','{driver}.prg' -PassThru
-if (-not $p.WaitForExit({ms})) {{
-    $p.Kill()
-    Set-Content '{bench}\_oracle_timeout.flag' -Value 'TIMEOUT' -Encoding ascii
-}}
+{_isolated_compiler(driver, bench, ms)}
 Compress-Archive -Path '{bench}\*' -DestinationPath {out_zip}
 Remove-Item -Recurse -Force '{bench}' -EA SilentlyContinue
 """

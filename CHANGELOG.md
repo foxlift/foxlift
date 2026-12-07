@@ -3,6 +3,12 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 0.9.13 — 2026-12-07
+
+- Tighten `foxlift verify` for native rebuilds. An extra procedure, a renamed method, or a shifted empty section now prevents a full match. Earlier versions could pass when all original non-empty sections appeared somewhere in the rebuilt member.
+- Include the member path, record name when applicable, and reason for each compiled-code difference in the JSON report.
+- Start native compiler batches with their own configuration so an IDE startup application cannot hold project libraries open. The build reuses the guest compiler settings and leaves the original configuration file intact.
+
 ## 0.9.12 — 2026-12-07
 
 - Read the embedded application directory in VFP9 COM server executables. Inspect standalone applications and executables through their directory without loading every member.

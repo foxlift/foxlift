@@ -11,7 +11,7 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-from foxlift import appcontainer, compare, container, dbf, extract
+from foxlift import appcontainer, compare, dbf, extract
 from foxlift.dbf import Table, refuse_corpus_dest, write_table
 
 # TYPE codes from docs/FORMAT.md plus D-family native APPEND (M menu, D table, B label).
@@ -547,7 +547,7 @@ def compare_apps(orig_path: Path, rebuilt_path: Path, *, name_codec: str = "lati
     Compares member sets by normalized relative path (never collapsing distinct directories
     to basenames), flags duplicate paths inside either container, verifies startup identity
     via AppContainer.word_b, checks raw resources byte-for-byte, and compares every compiled
-    .fxp/.mpx/.qpx/.spx and table code record (.scx/.vcx/.frx/.lbx) via compare_compiled.
+    .fxp/.mpx/.qpx/.spx and table code record (.scx/.vcx/.frx/.lbx) with native-member section and declaration checks.
     """
     obuf = Path(orig_path).read_bytes()
     rbuf = Path(rebuilt_path).read_bytes()
@@ -580,6 +580,7 @@ def compare_apps(orig_path: Path, rebuilt_path: Path, *, name_codec: str = "lati
     memo_pairs_checked = 0
     memo_pairs_missing = 0
     table_design_diffs = []
+    code_diffs = []
 
     code_tables = {ext: dbf.MEMO_EXT[ext] for ext in (".scx", ".vcx", ".frx", ".lbx")}
     code_memos = {memo: table for table, memo in code_tables.items()}
@@ -592,13 +593,14 @@ def compare_apps(orig_path: Path, rebuilt_path: Path, *, name_codec: str = "lati
                 try:
                     oblob = opay if okind == "standalone_module_magic" else extract.restore_compiled(opay)
                     rblob = rpay if rkind == "standalone_module_magic" else extract.restore_compiled(rpay)
-                    c = compare.compare_compiled(oblob, rblob)
-                    if c.equal:
-                        prg_eq += 1
-                    else:
-                        prg_diff += 1
-                except Exception:
+                    c = compare.compare_native_member(oblob, rblob)
+                except (ValueError, IndexError, struct.error) as exc:
+                    c = compare.Comparison(False, str(exc))
+                if c.equal:
+                    prg_eq += 1
+                else:
                     prg_diff += 1
+                    code_diffs.append({"path": rel_path, "occurrence": occurrence, "reason": c.reason})
             elif ext in code_tables:
                 mext = code_tables[ext]
                 mpath = rel_path[:-len(ext)] + mext
@@ -625,26 +627,24 @@ def compare_apps(orig_path: Path, rebuilt_path: Path, *, name_codec: str = "lati
                     orecs = [(n, c) for n, c, d in dbf.code_records(original_table) if not d and c]
                     rrecs = [(n, c) for n, c, d in dbf.code_records(rebuilt_table) if not d and c]
                     tbl_recs_orig += len(orecs)
-                    for (oname, oc), (rname, rc) in zip(orecs, rrecs):
-                        if oname != rname:
+                    for original_rec, rebuilt_rec in zip_longest(orecs, rrecs):
+                        oname, oc = original_rec or (None, None)
+                        rname, rc = rebuilt_rec or (None, None)
+                        if original_rec is None or rebuilt_rec is None:
+                            c = compare.Comparison(False, "extra record" if original_rec is None else "missing record")
+                        elif oname != rname:
+                            c = compare.Comparison(False, "record names differ")
+                        else:
+                            c = compare.compare_native_member(oc, rc)
+                        if c.equal:
+                            tbl_recs_eq += 1
+                        elif c.detail.get("empty_only"):
+                            tbl_recs_empty_only += 1
+                        else:
                             tbl_recs_diff += 1
-                            continue
-                        try:
-                            c = compare.compare_compiled(oc, rc)
-                            if c.equal:
-                                tbl_recs_eq += 1
-                            else:
-                                mo = container.parse(oc)
-                                mr = container.parse(rc)
-                                if (all(s.is_empty for s in mo.sections)
-                                        and all(s.is_empty for s in mr.sections)):
-                                    tbl_recs_empty_only += 1
-                                else:
-                                    tbl_recs_diff += 1
-                        except Exception:
-                            tbl_recs_diff += 1
-                    if len(orecs) != len(rrecs):
-                        tbl_recs_diff += abs(len(orecs) - len(rrecs))
+                            code_diffs.append({"path": rel_path, "occurrence": occurrence,
+                                               "original_record": oname, "rebuilt_record": rname,
+                                               "reason": c.reason})
             else:
                 if ext in code_memos:
                     table_path = rel_path[:-len(ext)] + code_memos[ext]
@@ -687,6 +687,7 @@ def compare_apps(orig_path: Path, rebuilt_path: Path, *, name_codec: str = "lati
         "prg_eq": prg_eq,
         "prg_diff": prg_diff,
         "table_design_diffs": table_design_diffs,
+        "code_diffs": code_diffs,
         "tbl_recs_orig": tbl_recs_orig,
         "tbl_recs_eq": tbl_recs_eq,
         "tbl_recs_empty_only": tbl_recs_empty_only,
