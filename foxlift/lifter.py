@@ -6125,6 +6125,10 @@ def _dec_do_with_list(buf, t, end, syms):
                 t += 5
             else:
                 raise Unsupported("DO WITH argument unwrapped")
+        elif buf[t] == S.SYSVAR_READ and t + 2 <= end \
+                and buf[t + 1] in S.SYSTEM_VARS:
+            args.append(Sym(S.SYSTEM_VARS[buf[t + 1]]))
+            t += 2
         elif buf[t] == S.FC:
             try:
                 es, k = _dec_expr(buf, t + 1, end, syms,
@@ -9260,8 +9264,24 @@ def _dec_fixed_e7(buf, j):
     """
     raw = _struct.unpack_from("<i", buf, j + 1)[0]
     a = abs(raw)
-    text = "%d.%016d" % (a >> 16, (a & 0xFFFF) * 152587890625)
-    text = text.rstrip("0").rstrip(".")
+    if (a & 0xFFFF) == 0:
+        text = "%d.0" % (a >> 16)
+    else:
+        # VFP9 truncates fixed-point coordinates to int(val * 65536). Pick the
+        # shortest decimal inside [a/65536, (a+1)/65536) around the midpoint so
+        # recompilation reproduces `raw` bit-for-bit without 1-ULP floor drift.
+        val = (a + 0.5) / 65536.0
+        text = None
+        for nd in range(1, 17):
+            cand = "%.*f" % (nd, val)
+            num = int(cand.replace(".", ""))
+            den = 10 ** nd
+            if a * den <= num * 65536 < (a + 1) * den:
+                text = cand
+                break
+        if text is None:
+            text = "%d.%016d" % (a >> 16, (a & 0xFFFF) * 152587890625)
+            text = text.rstrip("0").rstrip(".")
     if raw < 0:
         text = "-" + text
     return Flt(text), j + 5
@@ -9289,6 +9309,8 @@ def _emit_at_color(color) -> str:
     if kind == "code":
         return "COLOR %s" % _emit_at_color_code(color[1])
     if kind == "scheme":
+        if len(color) == 3:
+            return "COLOR SCHEME %s, %s" % (_emit(color[1]), _emit(color[2]))
         return "COLOR SCHEME %s" % _emit(color[1])
     if kind == "rgb":
         return "COLOR RGB(%s, %s, %s)" % (
@@ -9345,9 +9367,12 @@ def _dec_at_color(buf, t, end, syms):
     t += 1
     if t >= end:
         raise Unsupported("@ clause 0x0d unmeasured")
-    if buf[t] == 0x4E:  # COLOR SCHEME n
+    if buf[t] == 0x4E:  # COLOR SCHEME n [, m]
         t += 1
         sch, t = _fc_group(buf, t, end, syms)
+        if t < end and buf[t] == S.ARGJOIN:
+            sch2, t = _fc_group(buf, t + 1, end, syms)
+            return ("scheme", sch, sch2), t
         return ("scheme", sch), t
     if buf[t] in (0x42, S.ARGJOIN) or (
             t + 3 <= end and buf[t] == 0xF8 and buf[t + 1] == 0x03):
@@ -9598,6 +9623,11 @@ def _dec_at_get_bank(buf, j, end, syms, prior_syms, is_edit=False):
                 j += 1
                 sp = []
                 while True:
+                    if j < end and buf[j] == S.ARGJOIN and len(sp) < 2:
+                        # Omitted operand slot (e.g. SPINNER 1, , 100 or SPINNER , 0, 100)
+                        sp.append("")
+                        j += 1
+                        continue
                     op_e, j = _fc_group(buf, j, end, syms)
                     sp.append(_emit(op_e))
                     if len(sp) < 3 and j < end and buf[j] == S.ARGJOIN:
@@ -9621,10 +9651,13 @@ def _dec_at_get_bank(buf, j, end, syms, prior_syms, is_edit=False):
         with _sym_tap() as tap:
             err_e, j = _fc_group(buf, j + 1, end, syms)
         _add("ERROR %s" % _emit(err_e), tap.idx)
-    if not is_edit and j + 1 < end and buf[j] == S.AT_OPEN_MARK \
-            and buf[j + 1] == S.AT_WINDOW_MARK:
+    if not is_edit and (
+        (j + 1 < end and buf[j] == S.AT_OPEN_MARK and buf[j + 1] == S.AT_WINDOW_MARK)
+        or (j < end and buf[j] == S.AT_WINDOW_MARK)
+    ):
         with _sym_tap() as tap:
-            j += 2
+            is_open = buf[j] == S.AT_OPEN_MARK
+            j += 2 if is_open else 1
             if j + 3 <= end and buf[j] == S.SYM:
                 win_txt = _sym(syms, S.u16(buf, j + 1))
                 j += 3
@@ -9632,8 +9665,8 @@ def _dec_at_get_bank(buf, j, end, syms, prior_syms, is_edit=False):
                 win_e, j = _fc_group(buf, j, end, syms)
                 win_txt = _emit(win_e)
             else:
-                raise Unsupported("@ GET OPEN WINDOW form")
-        _add("OPEN WINDOW %s" % win_txt, tap.idx)
+                raise Unsupported("@ GET WINDOW form")
+        _add(("OPEN WINDOW %s" if is_open else "WINDOW %s") % win_txt, tap.idx)
     return var, clauses, j
 
 
@@ -10076,6 +10109,7 @@ def _dec_define_window(buf, end, syms):
     scheme = None
     color_pairs = []
     font = []
+    style = None
     title = None
     obj_name = None
     in_window = None
@@ -10083,12 +10117,17 @@ def _dec_define_window(buf, end, syms):
     flags = []
     seen = set()
 
+    def _coord(t):
+        if t + 5 <= end and buf[t] == 0xE7:
+            return _dec_fixed_e7(buf, t)
+        return _fc_group(buf, t, end, syms)
+
     def _pair(t, what):
-        """`<mark> fc<a>fd 07 fc<b>fd` — the shared coordinate-pair spelling."""
-        a, t = _fc_group(buf, t + 1, end, syms)
+        """`<mark> <coord> 07 <coord>` — the shared coordinate-pair spelling."""
+        a, t = _coord(t + 1)
         if t >= end or buf[t] != S.ARGJOIN:
             raise Unsupported("DEFINE WINDOW %s list tail" % what)
-        b, t = _fc_group(buf, t + 1, end, syms)
+        b, t = _coord(t + 1)
         return [a, b], t
 
     # The NAME clause rides BEFORE the position on the wire (f19/d02), so it is
@@ -10117,7 +10156,7 @@ def _dec_define_window(buf, end, syms):
                 if j >= end or buf[j] != S.TO_MARK:
                     raise Unsupported("DEFINE WINDOW TO missing")
                 j += 1
-            e, j = _fc_group(buf, j, end, syms)
+            e, j = _coord(j)
             frm.append(e)
             if idx in (0, 2):
                 if j >= end or buf[j] != S.ARGJOIN:
@@ -10141,29 +10180,49 @@ def _dec_define_window(buf, end, syms):
             j += 2
             scheme, j = _fc_group(buf, j, end, syms)
         elif buf[j] == 0x0D:
-            # r217-winrgb: COLOR <pair>,<pair>,<pair> — three f803 attribute
-            # codes joined by 07 (the carrier's 0x1f,0x3f,0x7f). The sibling
-            # 0d 42 RGB mark, bare 0d, and any other arity keep the refusal.
             if "COLOR" in seen:
                 raise Unsupported("duplicate DEFINE WINDOW clause")
-            codes = []
-            t = j + 1
-            for k in range(3):
-                if (t + 3 > end or buf[t] != S.INT8 or buf[t + 1] != 0x03):
+            if j + 1 < end and buf[j + 1] == 0x42:
+                # COLOR RGB(...) [, RGB(...)]* — shares the @ RGB group grammar.
+                rgb_parts = []
+                t = j + 1
+                while True:
+                    if t >= end or buf[t] != 0x42:
+                        raise Unsupported("DEFINE WINDOW clause 0x0d unmeasured")
+                    try:
+                        rgb_item, t = _dec_at_rgb(buf, t, end, syms)
+                    except Unsupported:
+                        raise Unsupported("DEFINE WINDOW clause 0x0d unmeasured")
+                    slots = [("" if s is None else _emit(s)) for s in rgb_item[1]]
+                    rgb_parts.append("RGB(%s)" % ", ".join(slots))
+                    if t < end and buf[t] == S.ARGJOIN:
+                        t += 1
+                        continue
+                    break
+                seen.add("COLOR")
+                color_pairs = rgb_parts
+                j = t
+            else:
+                # r217-winrgb: COLOR <pair>,<pair>,<pair> — three f803 attribute
+                # codes joined by 07 (the carrier's 0x1f,0x3f,0x7f).
+                codes = []
+                t = j + 1
+                for k in range(3):
+                    if (t + 3 > end or buf[t] != S.INT8 or buf[t + 1] != 0x03):
+                        raise Unsupported("DEFINE WINDOW clause 0x0d unmeasured")
+                    codes.append(buf[t + 2])
+                    t += 3
+                    if k < 2:
+                        if t >= end or buf[t] != S.ARGJOIN:
+                            raise Unsupported(
+                                "DEFINE WINDOW clause 0x0d unmeasured")
+                        t += 1
+                pairs = [_window_color_pair(c) for c in codes]
+                if any(p is None for p in pairs):
                     raise Unsupported("DEFINE WINDOW clause 0x0d unmeasured")
-                codes.append(buf[t + 2])
-                t += 3
-                if k < 2:
-                    if t >= end or buf[t] != S.ARGJOIN:
-                        raise Unsupported(
-                            "DEFINE WINDOW clause 0x0d unmeasured")
-                    t += 1
-            pairs = [_window_color_pair(c) for c in codes]
-            if any(p is None for p in pairs):
-                raise Unsupported("DEFINE WINDOW clause 0x0d unmeasured")
-            seen.add("COLOR")
-            color_pairs = pairs
-            j = t
+                seen.add("COLOR")
+                color_pairs = pairs
+                j = t
         elif buf[j] == S.DEFINE_WIN_FONT:
             if "FONT" in seen:
                 raise Unsupported("duplicate DEFINE WINDOW clause")
@@ -10176,6 +10235,11 @@ def _dec_define_window(buf, end, syms):
                     font.append(e)
                 else:
                     break
+        elif buf[j] == S.BAR_STYLE_MARK:
+            if "STYLE" in seen:
+                raise Unsupported("duplicate DEFINE WINDOW clause")
+            seen.add("STYLE")
+            style, j = _fc_group(buf, j + 1, end, syms)
         elif buf[j] == S.DEFINE_WIN_ICON:
             if "ICON" in seen:
                 raise Unsupported("duplicate DEFINE WINDOW clause")
@@ -10222,7 +10286,7 @@ def _dec_define_window(buf, end, syms):
                 "DEFINE WINDOW clause 0x%02x unmeasured" % buf[j])
     return DefineStmt("WINDOW", name=name, frm=frm, flags=flags, scheme=scheme,
                       color_pairs=color_pairs,
-                      at=at, size=size, font=font, title=title,
+                      at=at, size=size, font=font, style=style, title=title,
                       obj_name=obj_name, in_window=in_window,
                       icon_file=icon_file)
 
@@ -14886,18 +14950,23 @@ def _dec_statement(buf, syms):
     if lead == S.AT_LEAD:
         # r49-valsweep / r116 / r145 / r221 / r237 / r239 / r328:
         # `@ <row>, <col> ...` complete legacy command family.
+        def _at_coord(pos):
+            if pos + 5 <= end and buf[pos] == 0xE7:
+                return _dec_fixed_e7(buf, pos)
+            return _fc_group(buf, pos, end, syms)
+
         with _sym_tap() as head_tap:
-            row, j = _fc_group(buf, j, end, syms)
+            row, j = _at_coord(j)
             if j >= end or buf[j] != S.ARGJOIN:
                 raise Unsupported("@ column missing")
-            col, j = _fc_group(buf, j + 1, end, syms)
+            col, j = _at_coord(j + 1)
         prior_syms = set(head_tap.idx)
         # Branch 1: 4-coord `@ r1, c1, r2, c2 BOX [<str>]` (r328-attobox)
         if j < end and buf[j] == S.ARGJOIN:
-            r2, j = _fc_group(buf, j + 1, end, syms)
+            r2, j = _at_coord(j + 1)
             if j >= end or buf[j] != S.ARGJOIN:
                 raise Unsupported("@ BOX coord incomplete")
-            c2, j = _fc_group(buf, j + 1, end, syms)
+            c2, j = _at_coord(j + 1)
             if j >= end or buf[j] != S.AT_BOX_MARK:
                 raise Unsupported("@ 4-coord clause 0x%02x unmeasured" % (
                     buf[j] if j < end else 0))
@@ -14977,10 +15046,10 @@ def _dec_statement(buf, syms):
             fill = True
             j += 1
         if j < end and buf[j] == S.TO_MARK:
-            r2, j = _fc_group(buf, j + 1, end, syms)
+            r2, j = _at_coord(j + 1)
             if j >= end or buf[j] != S.ARGJOIN:
                 raise Unsupported("@ TO corner incomplete")
-            c2, j = _fc_group(buf, j + 1, end, syms)
+            c2, j = _at_coord(j + 1)
             corner = (r2, c2)
             if not clear and not fill:
                 # Box tail clauses in canonical wire order:
@@ -18349,10 +18418,20 @@ def _dec_statement(buf, syms):
             # (_webview refreshsource s0 stmt21 / _reports.vcx line 743);
             # c5 = OVERWRITE flag.
             j = 2
-            if j + 3 > end or buf[j] != S.SYM:
+            if j + 3 <= end and buf[j] == S.SYM:
+                fld = _sym(syms, S.u16(buf, j + 1))
+                j += 3
+            elif j + 6 <= end and buf[j] == S.MEMBER and buf[j + 3] == S.SYM:
+                fld = "%s.%s" % (_sym(syms, S.u16(buf, j + 1)),
+                                 _sym(syms, S.u16(buf, j + 4)))
+                j += 6
+            elif j + 5 <= end and buf[j] == S.WORKAREA_REF \
+                    and 1 <= buf[j + 1] <= 10 and buf[j + 2] == S.SYM:
+                fld = "%s.%s" % (chr(ord("A") + buf[j + 1] - 1),
+                                 _sym(syms, S.u16(buf, j + 3)))
+                j += 5
+            else:
                 raise Unsupported("APPEND MEMO field form")
-            fld = _sym(syms, S.u16(buf, j + 1))
-            j += 3
             if j >= end or buf[j] != S.APPEND_FROM_MARK:
                 raise Unsupported("APPEND MEMO FROM missing")
             j += 1
@@ -20414,6 +20493,10 @@ def _dec_statement(buf, syms):
                 return SetStmt("SET %s TO %s%s" % (name, es.text, additive))
             return SetStmt("SET %s TO %s%s%s"
                            % (name, _emit(es), rollover + pair, additive))
+        # SET KEYCOMP TO WINDOWS|DOS|MAC (`47 68 28 {2c|be|bf}`).
+        if end == 4 and buf[1] == 0x68 and buf[2] == S.TO_MARK \
+                and buf[3] in S.SET_KEYCOMP_MODES:
+            return SetStmt("SET KEYCOMP TO %s" % S.SET_KEYCOMP_MODES[buf[3]])
         raise Unsupported("SET variant outside forced subset")
     if lead == S.REPLACE_LEAD:
         pairs = []
@@ -21145,6 +21228,12 @@ def _dec_statement(buf, syms):
                 node = _dec_sysroot_elem_call(buf, j, end, syms)
                 if node is not None:
                     return ExprStmt(node, bare=True)
+            # 99 f5 0d f7 <sym>: bare `m.<var>` statement (oracle-measured;
+            # workareas a.f..j.f and bare <var> are VFP9 compiler errors).
+            if end == 6 and buf[j] == S.WORKAREA_REF \
+                    and buf[j + 1] == 0x0D and buf[j + 2] == S.SYM:
+                return ExprStmt(MemvarRef(_sym(syms, S.u16(buf, j + 3))),
+                                bare=True)
             # 99 f5 0d <f4 hop>+ f7 <term>: m.<var>.<path> bare invocation,
             # statement-final (round 33 lane R33-1); non-final or missing
             # terminal f7 stays with the stock reader unchanged.
@@ -21236,9 +21325,18 @@ def _dec_statement(buf, syms):
                     raise Unsupported("CLEAR trailing bytes")
                 return ClearStmt(word, expr=node)
             if word == "CLASS":
-                if end != 5 or buf[2] != S.SYM:
-                    raise Unsupported("CLEAR trailing bytes")
-                return ClearStmt("CLASS", [_sym(syms, S.u16(buf, 3))])
+                if end == 5 and buf[2] == S.SYM:
+                    return ClearStmt("CLASS", [_sym(syms, S.u16(buf, 3))])
+                if end >= 5 and buf[2] in (S.STR, S.STR2):
+                    try:
+                        text, t = _dec_str_arg(buf, 2, end)
+                    except Unsupported:
+                        raise Unsupported("CLEAR trailing bytes")
+                    if t != end:
+                        raise Unsupported("CLEAR trailing bytes")
+                    return ClearStmt("CLASS",
+                                     expr=Str(text, dq=(buf[2] == S.STR2)))
+                raise Unsupported("CLEAR trailing bytes")
             name, t = _dec_str_arg(buf, 2, end)
             if t != end:
                 raise Unsupported("CLEAR trailing bytes")
@@ -25552,12 +25650,13 @@ def _emit_vfp_string(text, dq):
         return '"' + text + '"'
     if not dq and "'" not in text:
         return "'" + text + "'"
-    if not dq and "[" not in text and "]" not in text:
+    if not dq and "]" not in text:
         # r205-strlead: a single-quoted-wire literal containing an
         # apostrophe cannot spell '...' and must not fall through to "..."
-        # (d9, wrong lead) — brackets wire fb whatever the payload, so the
-        # FrmArticulo carrier literals recompile to fb. Gated on not-dq:
-        # the dq-True fallthrough keeps round 47's pinned spelling.
+        # (d9, wrong lead) — brackets wire fb whatever the payload (including
+        # an inner '[', since only ']' closes the delimiter), so carrier
+        # literals recompile to fb. Gated on not-dq: the dq-True fallthrough
+        # keeps round 47's pinned spelling.
         return "[" + text + "]"
     if '"' not in text:
         return '"' + text + '"'
@@ -26275,6 +26374,8 @@ def _emit_line(ast):
                 txt += " IN WINDOW " + _emit(ast.in_window)
             if ast.font:
                 txt += " FONT " + ", ".join(_emit(e) for e in ast.font)
+            if ast.style is not None:
+                txt += " STYLE " + _emit(ast.style)
             if ast.title is not None:
                 txt += " TITLE " + _emit(ast.title)
             if ast.scheme is not None:

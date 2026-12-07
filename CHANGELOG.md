@@ -3,6 +3,14 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 0.9.15 — 2026-12-07
+
+- Preserve callable procedure, class and method names when a compiled program or form contains debug data. Recovered code can call these procedures and instantiate the original class members.
+- Verify empty compiled programs against their recorded source path. Verify report and label data-environment include caches while retaining checks on the report layout and ordered include names.
+- Preserve the native width and precision of more folded decimal expressions, including near floating-point limits.
+- Recover additional Visual FoxPro statements and operands, including bare memory variables, `CLEAR CLASS`, `SET KEYCOMP`, qualified `APPEND MEMO`, window colors and styles, and `DO ... WITH` system variables.
+- Recover the `WINDOW` clause in legacy `@ ... GET` screens and preserve omitted `SPINNER` arguments.
+
 ## 0.9.14 — 2026-12-07
 
 - Recover menu fonts and styles, window icon files and font character sets, named pad menus, and one- or two-position pad negotiation. Recover bare pad handlers and additional system popup names.

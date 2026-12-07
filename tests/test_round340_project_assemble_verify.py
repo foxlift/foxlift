@@ -364,3 +364,175 @@ def test_native_verification_preserves_class_and_method_names(tmp_path):
         other = _make_minimal_app(tmp_path / "rebuilt.app", [("main.fxp", fxp.replace(old, new))])
         assert not project.compare_apps(original, other)["full_parity"]
     assert project.compare_apps(original, original)["full_parity"]
+
+
+def test_verify_empty_program_checks_its_bound_source_and_other_bytes(tmp_path):
+    # VFP9-built comment-only program. Its sole native section has no statements or names.
+    empty = bytes.fromhex(
+        "fef2ff20000000002500000000000000000000002e000000010000002c000000"
+        "0531442a36000000fc03000300550000310000000000000000000000000000000000"
+    )
+    paths = ["specimen.fxp", "first/specimen.prg", "second/specimen.prg", "other.prg"]
+    offsets = {path: sum(len(name) + 1 for name in paths[:i]) for i, path in enumerate(paths)}
+
+    def make(label, timestamp, offset, change_tail=False):
+        blob = bytearray(empty)
+        blob[32:36] = timestamp.to_bytes(4, "little")
+        blob[36:40] = offset.to_bytes(4, "little")
+        if change_tail:
+            blob[-1] ^= 1
+        members = [(paths[0], bytes(blob[4:]))] + [(path, b"text") for path in paths[1:]]
+        return _make_minimal_app(tmp_path / (label + ".app"), members)
+
+    orig = make("original", 1, offsets[paths[1]])
+    rebuilt = make("rebuilt", 2, offsets[paths[2]])
+    for other in (orig, rebuilt):
+        report = project.compare_apps(orig, other)
+        assert report["full_parity"] and report["prg_empty_only"] == 1
+        assert report["prg_eq"] == report["prg_diff"] == 0
+    for other in (make("different", 1, offsets["other.prg"]),
+                  make("outside", 1, 0xFFFFFFFF),
+                  make("suffix", 1, offsets[paths[1]] + len("first/")),
+                  make("tail", 2, offsets[paths[2]], change_tail=True)):
+        report = project.compare_apps(orig, other)
+        assert not report["full_parity"]
+        assert report["prg_empty_only"] == 0 and report["prg_diff"] == 1
+
+
+def test_verify_report_dataenvironment_include_cache_keeps_layout_fontface_strict(tmp_path: Path):
+    import struct
+    from foxlift import container
+
+    def write_frx(path: Path, rows: list[tuple[bytes, bytes, bytes, bytes]]) -> Path:
+        # Build a minimal VFP9 FRX + FRT with OBJTYPE (N,2), FONTFACE (M), TAG (M), TAG2 (M)
+        specs = [
+            ("OBJTYPE", "N", 2),
+            ("FONTFACE", "M", 4),
+            ("TAG", "M", 4),
+            ("TAG2", "M", 4),
+        ]
+        memo_blocks = bytearray(b"\x00" * 512)
+        struct.pack_into(">I", memo_blocks, 0, 1)
+        struct.pack_into(">H", memo_blocks, 6, 64)
+
+        def add_memo(data: bytes) -> bytes:
+            if not data:
+                return b"\x00\x00\x00\x00"
+            blk = len(memo_blocks) // 64
+            chunk = struct.pack(">II", 1, len(data)) + data
+            pad = (-len(chunk)) % 64
+            memo_blocks.extend(chunk + b"\x00" * pad)
+            struct.pack_into(">I", memo_blocks, 0, len(memo_blocks) // 64)
+            return struct.pack("<I", blk)
+
+        rec_len = 1 + sum(length for _, _, length in specs)
+        hdr_len = 32 + 32 * len(specs) + 1 + 263
+        hdr = bytearray(hdr_len)
+        hdr[0] = 0x30
+        struct.pack_into("<I", hdr, 4, len(rows))
+        struct.pack_into("<HH", hdr, 8, hdr_len, rec_len)
+        hdr[28] = 0x02
+        hdr[29] = 0x03
+        off = 1
+        for i, (nm, typ, length) in enumerate(specs):
+            d = bytearray(32)
+            d[:len(nm)] = nm.encode("ascii")
+            d[11] = ord(typ)
+            struct.pack_into("<I", d, 12, off)
+            d[16] = length
+            hdr[32 + 32 * i:32 + 32 * (i + 1)] = d
+            off += length
+        hdr[32 + 32 * len(specs)] = 0x0D
+
+        body = bytearray()
+        for objtype, fontface, tag, tag2 in rows:
+            body.append(0x20)
+            body.extend(objtype.rjust(2))
+            body.extend(add_memo(fontface))
+            body.extend(add_memo(tag))
+            body.extend(add_memo(tag2))
+        body.append(0x1A)
+        path.write_bytes(bytes(hdr) + bytes(body))
+        path.with_suffix(".frt").write_bytes(bytes(memo_blocks))
+        return path
+
+    code_blob = container.MAGIC_VFP9 + b"\x00" * 40
+    inc_cache = (
+        b"\x01\x00" + b"\x06\x00def1.h" + b"\x4e\x7e\x00\x58\x1d\x5d"
+    )
+    inc_cache_other_ts = (
+        b"\x01\x00" + b"\x06\x00def1.h" + b"\xce\x69\x00\x58\x1d\x5d"
+    )
+    inc_cache_other_hdr = (
+        b"\x01\x00" + b"\x06\x00def2.h" + b"\x4e\x7e\x00\x58\x1d\x5d"
+    )
+    inc_cache_two_ab = (
+        b"\x02\x00"
+        + b"\x03\x00a.h" + b"\x01\x02\x03\x04\x05\x06"
+        + b"\x03\x00b.h" + b"\x01\x02\x03\x04\x05\x06"
+    )
+    inc_cache_two_ba = (
+        b"\x02\x00"
+        + b"\x03\x00b.h" + b"\x01\x02\x03\x04\x05\x06"
+        + b"\x03\x00a.h" + b"\x01\x02\x03\x04\x05\x06"
+    )
+
+    assert project._parse_frx_include_cache(b"") == []
+    assert project._parse_frx_include_cache(inc_cache) == [b"def1.h"]
+    assert project._parse_frx_include_cache(inc_cache_two_ab) == [b"a.h", b"b.h"]
+    assert project._parse_frx_include_cache(b"Arial") is None
+    assert project._parse_frx_include_cache(inc_cache + b"\x00") is None
+    assert project._parse_frx_include_cache(b"\x00\x00") is None
+
+    orig = write_frx(
+        tmp_path / "orig.frx",
+        [(b" 8", b"Arial", b"", b""), (b"25", inc_cache, b"orig", code_blob)],
+    )
+    rebuilt = write_frx(
+        tmp_path / "rebuilt.frx",
+        [(b" 8", b"Arial", b"", b""), (b"25", b"", b"expanded", code_blob)],
+    )
+    rebuilt_other_ts = write_frx(
+        tmp_path / "rebuilt_ts.frx",
+        [(b" 8", b"Arial", b"", b""), (b"25", inc_cache_other_ts, b"orig", code_blob)],
+    )
+    rebuilt_other_hdr = write_frx(
+        tmp_path / "rebuilt_hdr.frx",
+        [(b" 8", b"Arial", b"", b""), (b"25", inc_cache_other_hdr, b"orig", code_blob)],
+    )
+    orig_two_ab = write_frx(
+        tmp_path / "orig_ab.frx",
+        [(b" 8", b"Arial", b"", b""), (b"25", inc_cache_two_ab, b"orig", code_blob)],
+    )
+    rebuilt_two_ba = write_frx(
+        tmp_path / "rebuilt_ba.frx",
+        [(b" 8", b"Arial", b"", b""), (b"25", inc_cache_two_ba, b"orig", code_blob)],
+    )
+    orig_no_code = write_frx(
+        tmp_path / "orig_nocode.frx",
+        [(b" 8", b"Arial", b"", b""), (b"25", inc_cache, b"orig", b"")],
+    )
+    rebuilt_no_code = write_frx(
+        tmp_path / "rebuilt_nocode.frx",
+        [(b" 8", b"Arial", b"", b""), (b"25", b"", b"expanded", b"")],
+    )
+    mutated_layout = write_frx(
+        tmp_path / "mutated_layout.frx",
+        [(b" 8", b"Courier New", b"", b""), (b"25", b"", b"expanded", code_blob)],
+    )
+    corrupt_de_font = write_frx(
+        tmp_path / "corrupt_de.frx",
+        [(b" 8", b"Arial", b"", b""), (b"25", b"Courier New", b"expanded", code_blob)],
+    )
+
+    # Positive controls: original cache cleared on rebuild; same ordered header names with varying metadata
+    assert project._same_table_design(dbf.Table(orig), dbf.Table(rebuilt))
+    assert project._same_table_design(dbf.Table(orig), dbf.Table(rebuilt_other_ts))
+    # Negative controls: different header names, reordered headers, reverse added cache, missing TAG2, layout mutation, corrupt DE font
+    assert not project._same_table_design(dbf.Table(orig), dbf.Table(rebuilt_other_hdr))
+    assert not project._same_table_design(dbf.Table(orig_two_ab), dbf.Table(rebuilt_two_ba))
+    assert not project._same_table_design(dbf.Table(rebuilt), dbf.Table(orig))
+    assert not project._same_table_design(dbf.Table(orig_no_code), dbf.Table(rebuilt))
+    assert not project._same_table_design(dbf.Table(orig), dbf.Table(rebuilt_no_code))
+    assert not project._same_table_design(dbf.Table(orig), dbf.Table(mutated_layout))
+    assert not project._same_table_design(dbf.Table(orig), dbf.Table(corrupt_de_font))

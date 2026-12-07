@@ -88,6 +88,8 @@ COMPILE FORM METHODS (commandgroup `cdSave.Click`); a standalone PRG
 `foxlift.container.class_identities`, `procedure_names`, and
 `probes/oracle_harvest/round43_fxphdr_batch.py`.
 
+In an authored VFP9 APP with a comment-only PRG, the four bytes at inner-header B+28 store the source file's DOS timestamp. Changing only the file time changed these bytes and the program still returned true. The next four bytes at B+32 point into the APP name pool at the original PRG path. Adding other project members changed the offset while it still resolved to the same source filename. An added callable procedure changed the native sections, and an explicit false return changed both the sections and the runtime result. The application verifier counts matching empty PRGs separately and requires both source pointers to resolve, with every other byte equal.
+
 ## 3. Code sections
 
 A module holds one or more code sections. A section is:

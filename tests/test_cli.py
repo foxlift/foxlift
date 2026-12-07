@@ -134,9 +134,8 @@ class TestDecompile:
     def test_multisection_class_init_now_lifts(self, tmp_path):
         """g04: 0xa2 class-init was the unsupported section (exit 2). r43 lifts it.
 
-        Four sections: `? MAIN`, empty method, class-init 0xa2 (no source line),
-        empty trailer. Empty methods still marked. Statement-level honesty for
-        remaining unsupported leads is the 0xa1/0x96 ranking families.
+        Three real sections: `? MAIN`, empty method `m1`, and class-init 0xa2 (no
+        source line); the trailing debug-table bytes are excluded by header bounds.
         """
         outdir = tmp_path / 'multi'
         r = _run('decompile', str(FIXTURES / 'g04_empty_method.fxp'), '-o', str(outdir))
@@ -144,8 +143,8 @@ class TestDecompile:
         d = json.loads(r.stdout)
         assert d['verified'] is True
         meta = json.loads((outdir / 'module_000000' / 'meta.json').read_text())
-        assert len(meta['sections']) == 4, meta
-        assert [s['lifted'] for s in meta['sections']] == [True, True, True, True]
+        assert len(meta['sections']) == 3, meta
+        assert [s['lifted'] for s in meta['sections']] == [True, True, True]
         src = (outdir / 'module_000000' / 'source.prg').read_text()
         # 0xa2 class-init has no source line (r43-class); empty sections omit
         # the old '* --- section N (empty) ---' markers once lift_program

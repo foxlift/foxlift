@@ -87,3 +87,11 @@ def test_negative_guards_and_table_priority():
     assert FP.synthesize_float(0, 0, True, 1 / 3) is None
     assert FP.synthesize_float(21, 0, True, 99.0) is None
     assert FP.synthesize_float(11, 0, True, float("inf")) is None
+
+
+def test_marked_decimal_recovery_preserves_signed_width_and_bounds_extreme_values():
+    # Independently authored subtraction controls whose double lies above or below 0.7 in magnitude.
+    assert _lift_fa(9, 1, 0.7000000000000001) == "X = 000000.8-0.1"
+    assert _lift_fa(9, 1, -0.7000000000000001) == "X = -00000.8+0.1"
+    for value in (sys.float_info.max, -sys.float_info.max):
+        assert FP.synthesize_float(20, 6, True, value) is None

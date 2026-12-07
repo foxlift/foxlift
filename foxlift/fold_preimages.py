@@ -248,21 +248,165 @@ def _shortest_pow_offset(iv: int, value: float) -> str | None:
     return best
 
 
-def synthesize_float(width: int, decimals: int, marked: bool, value: float) -> str | None:
-    """General algebraic preimage for marked `fa <w> 00 <double> cc` constant folds (r342).
+def _vfp_decimal_parser_invariant(s: str, scale: int, scaled_int: int) -> bool:
+    """True when ``s`` parses to the same IEEE-754 double across exact strtod,
+    ``scaled_int / scale``, integer+fraction split, and digit-by-digit scaling.
 
-    Uses only exact integer-token arithmetic (immune to VFP9's 1-ULP decimal-parser
-    quirk) following the VFP9 SP2 fold-width laws measured in Round 81 and verified
-    on the oracle in Round 342:
-      - Non-integral `N/D` (`D >= 2`): compiles to `fa <len(N)> 00 <N/D> cc` where
-        `len(N)` includes `-` for negative numerators and leading zero-padding.
-      - Exact integer at `width == 11`: `B^E±K` (shortest when near a small power)
-        or `N^1+0` / `(N)^1+0` (`fa 0b 00 <N> cc`).
-      - Exact integer at `12 <= width <= 20`: `0..1*N^1` / `0..1*(N)^1`
-        (`i1 + 10 + 1 == width`, `fa <width> 00 <N> cc`).
+    VFP9's decimal literal parser can land 1 ULP off David Gay's ``strtod`` on
+    certain literals (e.g. ``5.94``). Restricting synthesized operands to
+    parser-invariant tokens guarantees VFP9 evaluates both operands identically
+    to Python's ``float(s)``.
+    """
+    py_val = float(s)
+    if float(scaled_int) / float(scale) != py_val:
+        return False
+    ip, fp = divmod(scaled_int, scale)
+    if float(ip) + float(fp) / float(scale) != py_val:
+        return False
+    # Digit-by-digit decimal accumulation check (catches 5.94-style drift).
+    acc = float(ip)
+    frac_str = s.split(".", 1)[1]
+    pow10 = 10.0
+    for ch in frac_str:
+        acc += int(ch) / pow10
+        pow10 *= 10.0
+    return acc == py_val
+
+
+def _vfp_aligned_decimal_width(op: str, left_neg: bool, sa: str, sb: str) -> int:
+    """Exact VFP9 SP2 constant-fold display width for aligned-decimal `+`/`-`.
+
+    Measured across 54 native VFP9 SP2 probes (signs, leading zeros, carry,
+    widths up to 21):
+      - unsigned token width is ``len(s)`` (for ``ip.fp`` with >= 1 integer digit)
+      - unary minus on the left adds ``+1``
+      - binary ``-`` adds ``+1`` to the right operand
+      - result width is ``max(w_left, w_right) + 1``
+    """
+    w_left = len(sa) + (1 if left_neg else 0)
+    w_right = len(sb) + (1 if op == "-" else 0)
+    return max(w_left, w_right) + 1
+
+
+def _synthesize_decimal_ulp(
+    width: int, decimals: int, value: float, want_bits: str
+) -> str | None:
+    """General preimage for marked `fa <w> <d> <double> cc` (`d > 0`) 1..2 ULP folds (r348/r350).
+
+    When a constant-folded decimal expression lands ±1..2 ULP off the rounded
+    `d`-decimal literal, emitting `(<literal>)` recompiles to the wrong ULP.
+    Using VFP9 SP2's exact aligned-decimal width law::
+
+        w(L + R) = max(w(L), w(R)) + 1
+        w(L - R) = max(w(L), w(R) + 1) + 1
+        w(-s)    = len(s) + 1,  w(s) = len(s)
+
+    we search parser-invariant `d`-decimal operand pairs (`sa+sb`, `sa-sb` for
+    ``value > 0``; `-sa-sb`, `-sa+sb` for ``value < 0``) that evaluate to the
+    exact 64-bit IEEE-754 double and whose exact VFP9 width equals ``width``.
+    Returns ``None`` if no sound preimage can be established.
+    """
+    if not (1 <= decimals <= 6 and decimals + 3 <= width <= 20):
+        return None
+    if value == 0.0:
+        return None
+    neg = value < 0.0
+    mag = -value if neg else value
+    scale = 10 ** decimals
+    # Bound magnitude BEFORE scaling so large finite floats (e.g. 1e307, 1e308,
+    # sys.float_info.max) cannot overflow `mag * scale` to inf in `round()`.
+    if mag > 10 ** 12 / scale + 1.0:
+        return None
+    scaled_f = mag * scale
+    if not math.isfinite(scaled_f):
+        return None
+    scaled = round(scaled_f)
+    if scaled < 1 or scaled > 10 ** 12:
+        return None
+    # Only engage when the direct `decimals`-place decimal literal does NOT match `value`.
+    direct = float(f"{mag:.{decimals}f}")
+    if bits_of(-direct if neg else direct) == want_bits:
+        return None
+    if abs(mag - direct) > 4.0 * math.ulp(mag):
+        return None
+
+    def _fmt(n: int) -> str:
+        ip, fp = divmod(n, scale)
+        return f"{ip}.{fp:0{decimals}d}"
+
+    def _build(op: str, left_neg: bool, a_int: int, b_int: int) -> str | None:
+        if a_int <= 0 or b_int <= 0:
+            return None
+        sa = _fmt(a_int)
+        sb = _fmt(b_int)
+        # Max unpadded token lengths allowed by VFP9's exact width law:
+        #   w_left = len(sa) + left_neg <= width - 1
+        #   w_right = len(sb) + (op == "-") <= width - 1
+        max_sa = width - 1 - (1 if left_neg else 0)
+        max_sb = width - 1 - (1 if op == "-" else 0)
+        if len(sa) > max_sa or len(sb) > max_sb:
+            return None
+        if not (_vfp_decimal_parser_invariant(sa, scale, a_int)
+                and _vfp_decimal_parser_invariant(sb, scale, b_int)):
+            return None
+        fa, fb = float(sa), float(sb)
+        lhs = -fa if left_neg else fa
+        got = (lhs + fb) if op == "+" else (lhs - fb)
+        if bits_of(got) != want_bits:
+            return None
+        # Zero-pad sa on the left only when needed to reach exact target width.
+        if _vfp_aligned_decimal_width(op, left_neg, sa, sb) < width:
+            sa = ("0" * (max_sa - len(sa))) + sa
+        if _vfp_aligned_decimal_width(op, left_neg, sa, sb) != width:
+            return None
+        prefix = "-" if left_neg else ""
+        return f"{prefix}{sa}{op}{sb}"
+
+    sum_op = "-" if neg else "+"
+    # 1. Small same-sign split: sa+sb (pos) or -sa-sb (neg).
+    if scaled >= 2:
+        lim = min(scaled // 2, 4096)
+        for a_int in range(1, lim + 1):
+            cand = _build(sum_op, neg, a_int, scaled - a_int)
+            if cand is not None:
+                return cand
+
+        # 2. Integer-part splits for large magnitudes (e.g. 2010.167+5906.000).
+        ip_total, fp_total = divmod(scaled, scale)
+        if ip_total >= 2:
+            step = max(1, ip_total // 2048)
+            for ip_a in range(1, ip_total, step):
+                a_int = ip_a * scale + fp_total
+                b_int = (ip_total - ip_a) * scale
+                cand = _build(sum_op, neg, a_int, b_int)
+                if cand is not None:
+                    return cand
+
+    # 3. Opposite-sign difference: sa-sb (pos) or -sa+sb (neg) when no same-sign
+    # sum lands on the target ULP (e.g. -1 ULP below a rounded value).
+    diff_op = "+" if neg else "-"
+    if width >= decimals + 4:
+        for b_int in range(1, min(scale * 4, 2048) + 1):
+            a_int = scaled + b_int
+            cand = _build(diff_op, neg, a_int, b_int)
+            if cand is not None:
+                return cand
+    return None
+
+
+def synthesize_float(width: int, decimals: int, marked: bool, value: float) -> str | None:
+    """General algebraic preimage for constant-folded `fa <w> <d> <double> [cc]` literals (r342, r348).
+
+    Uses exact integer-token arithmetic for `decimals == 0` (r342) and
+    parser-invariant aligned-decimal sums/differences for marked `decimals > 0`
+    ULP-drifted folds (r348), following the VFP9 SP2 fold-width laws:
+      - Non-integral `N/D` (`D >= 2`, `d == 0`): `fa <len(N)> 00 <N/D> cc`.
+      - Exact integer at `width == 11, d == 0`: `B^E±K` or `N^1+0` / `(N)^1+0`.
+      - Exact integer at `12 <= width <= 20, d == 0`: `0..1*N^1` / `0..1*(N)^1`.
+      - Marked decimal `1 <= d <= 6` off by 1..2 ULP: `s_a+s_b` / `-s_a-s_b`.
     Returns None when no exact IEEE-754 bit-matching preimage exists within bounds.
     """
-    if decimals != 0 or not (1 <= width <= 20):
+    if not (1 <= width <= 20):
         return None
     v = float(value)
     if not math.isfinite(v):
@@ -271,6 +415,11 @@ def synthesize_float(width: int, decimals: int, marked: bool, value: float) -> s
     if v == 0.0 and math.copysign(1.0, v) < 0:
         return None
     want_bits = bits_of(v)
+
+    if decimals != 0:
+        if marked:
+            return _synthesize_decimal_ulp(width, decimals, v, want_bits)
+        return None
 
     if not marked:
         # Unary negation of a positive marked rational fold `-(N/D)` strips `cc`

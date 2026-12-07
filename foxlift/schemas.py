@@ -988,6 +988,7 @@ SET_ONOFF_NAMES = {
     0x86: "COVERAGE",                       # landed HARVEST sweep (see above)
     0x88: "NULLDISPLAY",                    # landed HARVEST sweep (see above)
 }
+SET_KEYCOMP_MODES = {0x2C: "WINDOWS", 0xBE: "DOS", 0xBF: "MAC"}
 # Bare-TO settings: '47 <id> 28' with no operand — ORACLE-MEASURED
 # r52-setvalue, one program per SET command name spelling `SET <name> TO` and
 # nothing else. 49 names compile to exactly three bytes; the rest either have

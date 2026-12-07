@@ -392,14 +392,21 @@ def class_identities(buf: bytes, off: int = 0,
     secs = mod.sections
     if inits:
         first_init = inits[0]
-        prev = None
-        for s in secs:
-            if s is first_init:
-                break
-            prev = s
-        if prev is not None:
-            names = _method_names(buf, prev.end + 2, first_init.offset,
+        layout = _declared_layout(buf, off, end)
+        names: list[str] = []
+        if layout is not None and layout.method_dir is not None:
+            names = _method_names(buf, layout.method_dir[0], first_init.offset,
                                   codec=codec, preserve_raw=preserve_raw)
+        if not names:
+            prev = None
+            for s in secs:
+                if s is first_init:
+                    break
+                prev = s
+            if prev is not None:
+                names = _method_names(buf, prev.end + 2, first_init.offset,
+                                      codec=codec, preserve_raw=preserve_raw)
+        if names or (layout is not None and layout.method_dir is not None) or len(secs) > len(inits):
             for rec, sec in zip(recs, inits):
                 rec.methods = []
                 rec.method_vis = []
@@ -442,7 +449,11 @@ def procedure_names(buf: bytes, off: int = 0,
         return []
     if not mod.sections:
         return []
-    pos = _skip_symbol_table(buf, mod.sections[-1].end + 2, end)
+    layout = _declared_layout(buf, off, end)
+    if layout is not None and layout.proc_dir is not None:
+        pos = layout.proc_dir
+    else:
+        pos = _skip_symbol_table(buf, mod.sections[-1].end + 2, end)
     names: list[str] = []
     while pos + 10 <= end:
         nlen = _u16le(buf, pos)
@@ -493,11 +504,18 @@ def procedure_directory(buf: bytes, off: int = 0,
         return []
     nonempty = [s for s in mod.sections if not s.is_empty]
     offsets = {s.offset for s in mod.sections}
+    layout = _declared_layout(buf, off, end)
+    first = layout.first if layout is not None else None
+    dir_base = (first.offset - FIRST_SECTION_FIELD) if first is not None else PROLOGUE_BASE
+    starts: list[int] = []
+    if layout is not None and layout.proc_dir is not None:
+        starts.append(layout.proc_dir)
     anchors = [mod.sections[-1]]
     if nonempty and nonempty[-1] is not mod.sections[-1]:
         anchors.append(nonempty[-1])
     for anchor in anchors:
-        pos = _skip_symbol_table(buf, anchor.end + 2, end)
+        starts.append(_skip_symbol_table(buf, anchor.end + 2, end))
+    for pos in starts:
         out: list[tuple[str, int]] = []
         while pos + 10 <= end:
             nlen = _u16le(buf, pos)
@@ -514,8 +532,9 @@ def procedure_directory(buf: bytes, off: int = 0,
             pos += 2 + nlen + 8
         # Without the offset binding these are bytes that merely look like a
         # directory; an unbound name is worse than no name.
-        if out and all(o + PROLOGUE_BASE in offsets for _, o in out):
-            return out
+        if out and all(o + dir_base in offsets for _, o in out):
+            delta = dir_base - PROLOGUE_BASE
+            return [(n, o + delta) for n, o in out] if delta else out
     return []
 
 
@@ -790,20 +809,138 @@ FIRST_SECTION_FIELD = 37
 _HEADER_BASES = (4, 41)
 
 
+@dataclass(frozen=True)
+class _DeclaredLayout:
+    """Header-declared code boundaries for one module (r313-firstsection + directory/debug bounds)."""
+    first: Section
+    code_limit: int                   # exclusive end of all code sections (class/proc dir or debug map)
+    method_dir: tuple[int, int] | None = None  # [lo, hi) method directory between methods and class-inits
+    proc_dir: int | None = None                # validated start of non-class procedure directory
+
+
+def _walk_declared_proc_dir(buf: bytes, start: int, stop: int, count: int,
+                            dir_base: int, first_off: int,
+                            class_count: int) -> int | None:
+    """Validate ``count`` procedure/method-directory entries starting at ``start``; return end offset or None."""
+    pos = start
+    for _ in range(count):
+        if pos + 10 > stop:
+            return None
+        nlen = _u16le(buf, pos)
+        if not (1 <= nlen <= 128) or pos + 2 + nlen + 8 > stop:
+            return None
+        name_b = buf[pos + 2:pos + 2 + nlen]
+        if any(b < 0x20 or b == 0x7F for b in name_b):
+            return None
+        rel, member, cls = struct.unpack_from("<IHH", buf, pos + 2 + nlen)
+        if class_count:
+            if not ((member == 0 and cls == 0xFFFF)
+                    or (member == 1 and cls < class_count)):
+                return None
+        else:
+            if member != 0 or cls != 0xFFFF:
+                return None
+        target = rel + dir_base
+        if not (first_off <= target < start):
+            return None
+        pos += 2 + nlen + 8
+    return pos
+
+
+def _walk_declared_class_dir(buf: bytes, start: int, stop: int, count: int,
+                             dir_base: int, first_off: int) -> tuple[int | None, list[int]]:
+    """Validate ``count`` class-directory entries starting at ``start``; return (end_pos, init_offsets)."""
+    pos = start
+    inits: list[int] = []
+    for _ in range(count):
+        if pos + 6 > stop:
+            return None, []
+        nlen = _u16le(buf, pos)
+        if not (1 <= nlen <= 128) or pos + 2 + nlen + 2 > stop:
+            return None, []
+        name_b = buf[pos + 2:pos + 2 + nlen]
+        if any(b < 0x20 or b == 0x7F for b in name_b):
+            return None, []
+        j = pos + 2 + nlen
+        blen = _u16le(buf, j)
+        if not (1 <= blen <= 254) or j + 2 + blen + 6 > stop:
+            return None, []
+        base_b = buf[j + 2:j + 2 + blen]
+        if any(b < 0x20 or b == 0x7F for b in base_b):
+            return None, []
+        init_rel, ole = struct.unpack_from("<IH", buf, j + 2 + blen)
+        if ole not in (0, 1):
+            return None, []
+        init_off = init_rel + dir_base
+        if not (first_off <= init_off < start):
+            return None, []
+        inits.append(init_off)
+        pos = j + 2 + blen + 6
+    return pos, inits
+
+
+def _declared_layout(buf: bytes, off: int, end: int) -> "_DeclaredLayout | None":
+    """Read the module header's first section and validated directory/debug code boundaries."""
+    for rel_base in _HEADER_BASES:
+        base = off + rel_base
+        if base + FIRST_SECTION_FIELD > end:
+            continue
+        if struct.unpack_from("<I", buf, base + 4)[0] != FIRST_SECTION_FIELD:
+            continue
+        prologue = base + FIRST_SECTION_FIELD
+        first, _ = _try_read_section(buf, prologue - 1, wide=False)
+        if first is None:
+            first, _ = _try_read_section(buf, prologue + 1, wide=True)
+        if first is None or first.end + 2 > end:
+            continue
+        # A multi-member APP container has magic fe f2 ff 20 followed by entry_count > 1 at off + 5;
+        # its first member's inner header at +41 bounds only member 0, never the whole APP buffer.
+        if rel_base == 41 and off + 7 <= end and struct.unpack_from("<H", buf, off + 5)[0] != 1:
+            return _DeclaredLayout(first=first, code_limit=end)
+
+        dir_count, class_count = struct.unpack_from("<HH", buf, base)
+        pd_rel, cd_rel, dt_rel, dbg_lines, lm_rel = struct.unpack_from("<IIIII", buf, base + 8)
+        first_tail = first.end + 2
+        dir_base = first.offset - FIRST_SECTION_FIELD
+        code_limit = end
+        method_dir: tuple[int, int] | None = None
+        proc_dir: int | None = None
+
+        if class_count and cd_rel and first_tail <= base + cd_rel <= end:
+            cdir = base + cd_rel
+            c_end, init_offs = _walk_declared_class_dir(
+                buf, cdir, end, class_count, dir_base, first.offset)
+            if c_end is not None:
+                code_limit = cdir
+                if dir_count and pd_rel and first_tail <= base + pd_rel < cdir:
+                    pdir = base + pd_rel
+                    p_end = _walk_declared_proc_dir(
+                        buf, pdir, end, dir_count, dir_base, first.offset, class_count)
+                    if p_end is not None and p_end - 1 <= init_offs[0]:
+                        # Under u16 framing the last entry's final byte overlaps first_init's
+                        # marker (p_end - 1 == init_offs[0]); under u32 framing p_end < init_offs[0].
+                        method_dir = (pdir, p_end - 1)
+        elif not class_count and dir_count and pd_rel and first_tail <= base + pd_rel <= end:
+            pdir = base + pd_rel
+            p_end = _walk_declared_proc_dir(
+                buf, pdir, end, dir_count, dir_base, first.offset, 0)
+            if p_end is not None:
+                code_limit = pdir
+                proc_dir = pdir
+        elif not class_count and not dir_count and lm_rel and dt_rel:
+            lmap, dtbl = base + lm_rel, base + dt_rel
+            if first_tail <= lmap <= dtbl <= end and (dtbl - lmap) == 2 * dbg_lines:
+                code_limit = lmap
+
+        return _DeclaredLayout(first=first, code_limit=code_limit,
+                               method_dir=method_dir, proc_dir=proc_dir)
+    return None
+
+
 def _declared_first_section(buf: bytes, off: int, end: int) -> "Section | None":
     """The first section where the module header puts it (r313-firstsection), else None."""
-    for base in _HEADER_BASES:
-        field_at = off + base + 4
-        if field_at + 4 > end or struct.unpack_from("<I", buf, field_at)[0] \
-                != FIRST_SECTION_FIELD:
-            continue
-        prologue = off + base + FIRST_SECTION_FIELD
-        sec, _ = _try_read_section(buf, prologue - 1, wide=False)
-        if sec is None:
-            sec, _ = _try_read_section(buf, prologue + 1, wide=True)
-        if sec is not None and sec.end + 2 <= end:
-            return sec
-    return None
+    layout = _declared_layout(buf, off, end)
+    return layout.first if layout is not None else None
 
 
 def sections(buf: bytes, off: int = 0, end: int | None = None,
@@ -823,6 +960,13 @@ def sections(buf: bytes, off: int = 0, end: int | None = None,
     and class counts at 41 when both are 3. Round 314's cells move each field
     with the code fixed (a name one character longer, an empty procedure or
     class more or less), and the section comes and goes with the field.
+
+    Directory and debug bounds: when the module header declares validated
+    procedure/method-directory, class-directory, or debug line-map offsets,
+    candidates inside the method directory (e.g. class index 3 followed by a
+    3-character method name forming ``00 03 00 03 00``) or at/after the
+    post-code directory/debug boundary (e.g. adjacent debug table u32 values
+    forming ``00 03 00 00 00 03 00``) are metadata, not code sections.
 
     ``reject_trace``: optional list collecting ``(candidate_offset, reason)`` for every
     candidate that failed validation. OPT-IN and off by default — the corpus sweeps parse
@@ -850,8 +994,15 @@ def sections(buf: bytes, off: int = 0, end: int | None = None,
     found, pos = [], off + 8
     excl_hi = -1          # exclusive upper bound of the active symbol-table window
     heads = frozenset()   # r317-entryhead: that table's entry length fields
-    first = _declared_first_section(buf, off, end)
-    while pos < end - 4:
+    layout = _declared_layout(buf, off, end)
+    first = layout.first if layout is not None else None
+    code_limit = layout.code_limit if layout is not None else end
+    method_dir = layout.method_dir if layout is not None else None
+    scan_stop = (end - 4) if reject_trace is not None else min(end - 4, code_limit)
+    while pos < scan_stop:
+        if reject_trace is None and method_dir is not None and method_dir[0] <= pos < method_dir[1]:
+            pos = method_dir[1]
+            continue
         sec, reason16 = (first, None) if first is not None and pos == first.offset \
             else _try_read_section(buf, pos, wide=False)
         if sec is None and reject_trace is not None:
@@ -867,6 +1018,18 @@ def sections(buf: bytes, off: int = 0, end: int | None = None,
                 if reject_trace is not None:
                     reject_trace.append(
                         (pos, "ahead of the first section the module header declares"))
+                pos += 1
+                continue
+            if method_dir is not None and method_dir[0] <= pos < method_dir[1]:
+                if reject_trace is not None:
+                    reject_trace.append(
+                        (pos, "inside the module header's method directory"))
+                pos += 1
+                continue
+            if pos >= code_limit:
+                if reject_trace is not None:
+                    reject_trace.append(
+                        (pos, "at or after the module header's directory or debug boundary"))
                 pos += 1
                 continue
             if pos < excl_hi and _prologue_is_ascii_carve(buf, pos, sec.framing):

@@ -505,6 +505,61 @@ def _index_app_entries(app: appcontainer.AppContainer, buf: bytes, name_codec: s
     return by_path
 
 
+def _parse_frx_include_cache(blob: bytes) -> list[bytes] | None:
+    """Parse a VFP9 FRX/LBX OBJTYPE=25 #INCLUDE dependency cache into ordered header names.
+
+    VFP9 stores `#INCLUDE` header filenames and 6-byte file metadata inside the
+    `FONTFACE` memo column of a report/label DataEnvironment record (`OBJTYPE = 25`),
+    encoded as `<u16 count>` followed by `count` entries of `<u16 name_len><name><6 bytes>`.
+    Returns `[]` for empty `blob`, the ordered list of header filename bytes when
+    well-formed, or `None` when `blob` is not a valid dependency cache. Visual layout
+    records (`OBJTYPE != 25`) carry real font family names and never use this parser.
+    """
+    if not blob:
+        return []
+    if len(blob) < 2:
+        return None
+    count = int.from_bytes(blob[0:2], "little")
+    if count == 0:
+        return None
+    names: list[bytes] = []
+    pos = 2
+    for _ in range(count):
+        if pos + 2 > len(blob):
+            return None
+        name_len = int.from_bytes(blob[pos:pos + 2], "little")
+        pos += 2
+        if name_len == 0 or pos + name_len + 6 > len(blob):
+            return None
+        name = blob[pos:pos + name_len]
+        if any(b < 0x20 or b == 0x7F for b in name):
+            return None
+        names.append(name)
+        pos += name_len + 6
+    if pos != len(blob):
+        return None
+    return names
+
+
+def _same_frx_include_cache(original_blob: bytes, rebuilt_blob: bytes) -> bool:
+    """Compare DataEnvironment FONTFACE #INCLUDE caches strictly.
+
+    - Both blobs must parse as valid caches (or empty).
+    - If both are populated, their ordered dependency filename lists must match
+      (only the 6-byte native file metadata/timestamps may vary).
+    - An original non-empty cache cleared to empty on rebuild is accepted
+      (reconstructed macro-expanded TAG carries no #INCLUDE directives).
+    - The reverse (an empty original gaining an unexpected cache on rebuild) is rejected.
+    """
+    orig_names = _parse_frx_include_cache(original_blob)
+    reb_names = _parse_frx_include_cache(rebuilt_blob)
+    if orig_names is None or reb_names is None:
+        return False
+    if orig_names and reb_names:
+        return orig_names == reb_names
+    return bool(orig_names) and not reb_names
+
+
 def _same_table_design(original: Table, rebuilt: Table) -> bool:
     """Compare stored form, class and report design independently of compiled methods."""
     def schema(table):
@@ -513,7 +568,8 @@ def _same_table_design(original: Table, rebuilt: Table) -> bool:
     if original.code_page_mark != rebuilt.code_page_mark or schema(original) != schema(rebuilt):
         return False
 
-    if original.path.suffix.lower() in (".scx", ".vcx"):
+    suffix = original.path.suffix.lower()
+    if suffix in (".scx", ".vcx"):
         # VFP stores hierarchy, class references, control properties and embedded objects here.
         names = {"PLATFORM", "OBJNAME", "CLASS", "CLASSLOC", "BASECLASS", "PARENT",
                  "PROPERTIES", "OLE", "OLE2"}
@@ -527,8 +583,13 @@ def _same_table_design(original: Table, rebuilt: Table) -> bool:
     for left, right in zip_longest(original_rows, rebuilt_rows):
         if left is None or right is None:
             return False
-        code_tag = (left.get("TAG2", b"")[:4] in dbf.ACCEPTED_MAGICS
-                    or right.get("TAG2", b"")[:4] in dbf.ACCEPTED_MAGICS)
+        left_has_code = left.get("TAG2", b"")[:4] in dbf.ACCEPTED_MAGICS
+        right_has_code = right.get("TAG2", b"")[:4] in dbf.ACCEPTED_MAGICS
+        code_tag = left_has_code or right_has_code
+        de_row = (suffix in (".frx", ".lbx")
+                  and left_has_code and right_has_code
+                  and left.get("OBJTYPE", b"").strip() == b"25"
+                  and right.get("OBJTYPE", b"").strip() == b"25")
         for field in fields:
             if code_tag and field.name in ("TAG", "TAG2"):
                 continue  # Report DataEnvironment source and bytecode are checked as code.
@@ -537,8 +598,29 @@ def _same_table_design(original: Table, rebuilt: Table) -> bool:
                 a = original._memo(int.from_bytes(a, "little"))
                 b = rebuilt._memo(int.from_bytes(b, "little"))
             if a != b:
+                if (de_row and field.name == "FONTFACE"
+                        and _same_frx_include_cache(a, b)):
+                    continue
                 return False
     return True
+
+
+def _empty_prg_source_matches(blob, app, data, expected, codec):
+    """Check the source-path reference in an empty embedded program's native header."""
+    # VFP9 emits this compact inner header for a PRG with no statements, procedures or classes.
+    if len(blob) != 66 or struct.unpack_from("<HHI", blob, 4) != (0, 0, 37):
+        return False
+    offset = app.pool_start + struct.unpack_from("<I", blob, 36)[0]
+    if offset >= app.pool_end or (offset != app.pool_start and data[offset - 1] != 0):
+        return False
+    end = data.find(b"\0", offset, app.pool_end)
+    if end <= offset:
+        return False
+    try:
+        path = data[offset:end].decode(codec)
+    except UnicodeDecodeError:
+        return False
+    return _norm_base(path) == expected
 
 
 def compare_apps(orig_path: Path, rebuilt_path: Path, *, name_codec: str = "latin1") -> dict:
@@ -574,7 +656,7 @@ def compare_apps(orig_path: Path, rebuilt_path: Path, *, name_codec: str = "lati
                if 0 <= rapp.word_b < len(rapp.entries) else None)
     startup_match = o_start is not None and o_start == r_start
 
-    prg_eq = prg_diff = 0
+    prg_eq = prg_empty_only = prg_diff = 0
     tbl_recs_orig = tbl_recs_eq = tbl_recs_empty_only = tbl_recs_diff = 0
     res_eq = res_diff = 0
     memo_pairs_checked = 0
@@ -598,6 +680,18 @@ def compare_apps(orig_path: Path, rebuilt_path: Path, *, name_codec: str = "lati
                     c = compare.Comparison(False, str(exc))
                 if c.equal:
                     prg_eq += 1
+                elif (c.detail.get("empty_only") and ext == ".fxp"
+                      and okind == rkind == "compiled_without_module_magic"
+                      and oblob[:32] == rblob[:32] and oblob[40:] == rblob[40:]):
+                    # Only the source file's DOS timestamp and its path offset may vary.
+                    expected = _norm_base(rel_path)[:-4] + ".prg"
+                    if (_empty_prg_source_matches(oblob, oapp, obuf, expected, name_codec)
+                            and _empty_prg_source_matches(rblob, rapp, rbuf, expected, name_codec)):
+                        prg_empty_only += 1
+                    else:
+                        prg_diff += 1
+                        code_diffs.append({"path": rel_path, "occurrence": occurrence,
+                                           "reason": "unverified empty program header or source path"})
                 else:
                     prg_diff += 1
                     code_diffs.append({"path": rel_path, "occurrence": occurrence, "reason": c.reason})
@@ -685,6 +779,7 @@ def compare_apps(orig_path: Path, rebuilt_path: Path, *, name_codec: str = "lati
         "startup_rebuilt": r_start,
         "startup_match": startup_match,
         "prg_eq": prg_eq,
+        "prg_empty_only": prg_empty_only,
         "prg_diff": prg_diff,
         "table_design_diffs": table_design_diffs,
         "code_diffs": code_diffs,
