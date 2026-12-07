@@ -125,13 +125,24 @@ def compare_native_member(original: bytes, rebuilt: bytes) -> Comparison:
             result = compare_sections(a, b)
             if not result.equal:
                 return Comparison(False, f"section {i}: {result.reason}", result.detail)
-        try:
-            same_names = _native_declarations(left) == _native_declarations(right)
-        except (ValueError, KeyError, IndexError, struct.error) as exc:
-            return Comparison(False, f"invalid native declarations: {exc}")
-        if not same_names:
-            return Comparison(False, "native declaration names or bindings differ")
+    try:
+        left_decls = _native_declarations(left)
+        right_decls = left_decls if left is right else _native_declarations(right)
+    except (ValueError, KeyError, IndexError, struct.error) as exc:
+        return Comparison(False, f"invalid native declarations: {exc}")
+    if left_decls != right_decls:
+        return Comparison(False, "native declaration names or bindings differ")
     if all(s.is_empty for s in left.sections):
+        if left_decls[0] or left_decls[1]:
+            return Comparison(
+                True,
+                "native empty-body declarations match",
+                {
+                    "empty_body_declarations": True,
+                    "procedures": len(left_decls[0]),
+                    "classes": len(left_decls[1]),
+                },
+            )
         return Comparison(False, "only empty sections", {"empty_only": True})
     return Comparison(True, "native sections and declarations match")
 

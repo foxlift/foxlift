@@ -300,17 +300,19 @@ MENU_LINE_MARK = 0xC1     # the LINE sub-word behind DEFINE_WIN_AT under this
 MENU_NOMARGIN_MARK = 0xD2 # NOMARGIN flag; WHEN / JOIN / CDX elsewhere
 
 # CLEAR's operand bank under lead 0x0e — ONE keyword byte and nothing else,
-# swept whole on the oracle (r54-clearbank: every keyword VFP9's CLEAR accepts,
-# 25 programs). WINDOW and WINDOWS share 0x2c (r42-clear). CLEAR ECHO and a
-# bare CLEAR CLASSLIB are not in the language: VFP9 refuses both. The operands
-# that carry a payload keep their own arms and appear here for their BARE form
-# only — DLLS 0x56, RESOURCES 0xcc; CLASS 0x4f and CLASSLIB 0x52 have no bare
-# form at all and are absent.
+# swept whole on the oracle (r54-clearbank plus follow-up sweeps). WINDOW and
+# WINDOWS share 0x2c (r42-clear); SCREEN and SCREENS share 0x26; GET (0xc1) and
+# GETS (0xc2) are distinct VFP9 tokens because VFP matches keywords up to 4
+# characters. CLEAR ECHO and a bare CLEAR CLASSLIB are not in the language: VFP9
+# refuses both. The operands that carry a payload keep their own arms and appear
+# here for their BARE form only — DLLS 0x56, RESOURCES 0xcc; CLASS 0x4f and
+# CLASSLIB 0x52 have no bare form at all and are absent.
 CLEAR_KEYWORDS = {
     0x03: "ALL", 0x10: "ERROR", 0x11: "FIELDS", 0x1A: "MACROS", 0x1B: "MEMORY",
-    0x1C: "MENUS", 0x22: "PROMPT", 0x2C: "WINDOW", 0x4B: "PROGRAM",
-    0x56: "DLLS", 0xC2: "GETS", 0xC6: "POPUPS", 0xC8: "READ",
-    0xCA: "DEBUG", 0xCC: "RESOURCES", 0xD4: "TYPEAHEAD", 0xD5: "EVENTS",
+    0x1C: "MENUS", 0x22: "PROMPT", 0x26: "SCREEN", 0x2C: "WINDOW",
+    0x4B: "PROGRAM", 0x56: "DLLS", 0xC1: "GET", 0xC2: "GETS", 0xC6: "POPUPS",
+    0xC8: "READ", 0xCA: "DEBUG", 0xCC: "RESOURCES", 0xD4: "TYPEAHEAD",
+    0xD5: "EVENTS",
 }
 CLEAR_READ = 0xC8         # CLEAR READ ALL is READ's byte then ALL's own 0x03
 CLEAR_ALL = 0x03
@@ -355,6 +357,7 @@ DEFINE_WIN_SIZE = 0xD3    # SIZE <height> 07 <width>, always paired with AT
 DEFINE_WIN_NAME = 0x4A    # NAME <object-name> (f19 paren group; d02 bare string)
 DEFINE_WIN_FONT = 0x40    # FONT <name> [07 <size>] (f19 one operand, d04 two)
 DEFINE_WIN_TITLE = 0x27   # TITLE <expr> (f19/d05); BROWSE_TITLE_MARK's byte
+DEFINE_WIN_FOOTER = 0xC0  # FOOTER <expr> (same byte as DEFINE POPUP FOOTER)
 DEFINE_WIN_IN = 0x16      # IN WINDOW <expr> (f19/d06); GO_IN_CLAUSE's byte, and
                           # the same IN-WINDOW mark leads 0x74/0x80 carry
 DEFINE_WIN_ICON = 0xC4    # ICON FILE <file> = c4 12 (fb <bare> | fc <expr> [fd])
@@ -1083,6 +1086,19 @@ SET_NAME_ONLY_IDS = frozenset({0x5C})
 # ALTERNATE/PRINTER/COVERAGE (r71-additive), and on INDEX (r329-setproclist).
 # TEXTMERGE TO-file and TO MEMVAR also spend it.
 SET_ADDITIVE_IDS = frozenset({0x01, 0x21, 0x29, 0x2A, 0x2B, 0x62, 0x7E, 0x86})
+# SET COLOR OF <area> TO — area-keyword bytes behind `47 07 c3` (VFP9 SP2 measured).
+SET_COLOR_ID = 0x07
+SET_COLOR_SCHEME_MARK = 0x4E
+SET_COLOR_SET_MARK = 0xCA
+SET_COLOR_OF_AREAS = {
+    0xD6: "NORMAL",
+    0x1D: "MESSAGES",
+    0x27: "TITLES",
+    0x37: "BOX",
+    0xC0: "HIGHLIGHT",
+    0xC1: "INFORMATION",
+    0x11: "FIELDS",
+}
 SET_ADDITIVE_MARK = 0x01   # clause byte 'ADDITIVE' (CMD_SWEEP: same byte as
                            # RESTORE FROM ADDITIVE)
 # SET CLASSLIB clause marks — ORACLE-MEASURED r71-classlib. After the TO
@@ -2288,9 +2304,9 @@ SYSVAR_READ = 0xED
 # 0x53 _TOOLBOX, 0x58 _MENUDESIGNER, 0x59 _TOOLTIPTIMEOUT — every one rides
 # `ed <id>` on all three channels, every previously-mapped id confirmed
 # unchanged. r122-sys4b: 0x4b is _OBJECTBROWSER (value / PUT / STORE).
-# `_TASKLIST` compiles to 0x4a (stays outside this bank). `_CODESENSE` compiles
-# to 0x4f across value / PUT / STORE / DO channels and is mapped below.
-# Remaining gaps: 0x2c-0x2e, 0x4a, 0x4c, and past 0x59.
+# `_TASKLIST` (0x4a) and `_CODESENSE` (0x4f) are natively verified across
+# value / PUT / STORE / DO channels and mapped below.
+# Remaining gaps: 0x2c-0x2e, 0x4c, and past 0x59.
 SYSTEM_VARS = {
     0x00: "_ALIGNMENT", 0x01: "_BOX", 0x02: "_INDENT", 0x03: "_LMARGIN",
     0x04: "_PADVANCE", 0x05: "_PAGENO", 0x06: "_PBPAGE", 0x07: "_PCOLNO",
@@ -2310,8 +2326,8 @@ SYSTEM_VARS = {
     0x3E: "_ASCIICOLS", 0x3F: "_ASCIIROWS", 0x40: "_BROWSER",
     0x41: "_SCCTEXT", 0x42: "_COVERAGE", 0x43: "_VFP", 0x44: "_GALLERY",
     0x45: "_GETEXPR", 0x46: "_INCLUDE", 0x47: "_GENHTML",
-    0x48: "_RUNACTIVEDOC", 0x49: "_SAMPLES", 0x4B: "_OBJECTBROWSER",
-    0x4D: "_FOXCODE",
+    0x48: "_RUNACTIVEDOC", 0x49: "_SAMPLES", 0x4A: "_TASKLIST",
+    0x4B: "_OBJECTBROWSER", 0x4D: "_FOXCODE",
     0x4E: "_FOXTASK", 0x4F: "_CODESENSE", 0x50: "_INCSEEK", 0x51: "_PAGETOTAL",
     0x52: "_FOXREF", 0x53: "_TOOLBOX", 0x54: "_TASKPANE",
     0x55: "_REPORTBUILDER", 0x56: "_REPORTPREVIEW", 0x57: "_REPORTOUTPUT",

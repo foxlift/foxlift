@@ -15,6 +15,7 @@ from foxlift import container
 from foxlift import dbf as foxdbf
 from foxlift import lifter
 from foxlift import codepage
+from foxlift import typelib
 from foxlift.extract import COMPILED_SUFFIX, payload_kind, restore_compiled
 
 MAGICS = {b"\xfe\xf2\xff\x20", b"\xfe\xf2\xff\x22", b"\xfe\xf2\xff\x1f"}
@@ -94,6 +95,9 @@ def cmd_inspect(args):
                                       if 0 <= app.word_b < len(app.entries) else None),
                       entries=[{"order": e.order, "name": e.filename(codec), "size": e.end - e.start}
                                for e in app.entries])
+        tls = typelib.inspect_pe_typelibs(buf)
+        if tls:
+            result["typelibs"] = tls
     elif fmt == "fxp":
         mods = list(_iter_modules(buf))
         result["module_count"] = len(mods)
@@ -514,8 +518,18 @@ def cmd_extract(args):
 
     path = Path(args.input)
     outdir = Path(args.outdir)
-    result = extract_container(path, outdir, overwrite=bool(getattr(args, "overwrite", False)),
+    overwrite = bool(getattr(args, "overwrite", False))
+    result = extract_container(path, outdir, overwrite=overwrite,
                                name_codec=_filename_codec(args))
+    typelib_out = getattr(args, "typelib_out", None)
+    if typelib_out:
+        result["typelibs"] = typelib.write_pe_typelibs(
+            path.read_bytes(),
+            Path(typelib_out),
+            stem=path.stem,
+            overwrite=overwrite,
+            protected_paths=(path, *(outdir / row["out_name"] for row in result["entries"] if row.get("out_name"))),
+        )
     _emit(result, args.json)
     sys.exit(0 if result["landed"] == result["n_entries"] and not result["misses"] else 2)
 
@@ -529,6 +543,10 @@ def cmd_assemble(args):
         startup_prg=args.startup,
         filename_code_page=getattr(args, "code_page", None),
         timestamp=args.timestamp if args.timestamp is not None else VFP_DEFAULT_TIMESTAMP,
+        build_script=Path(args.build_script) if getattr(args, "build_script", None) else None,
+        com_target=getattr(args, "com_target", None),
+        com_typelib=Path(args.com_typelib) if getattr(args, "com_typelib", None) else None,
+        apply_com_signatures=bool(getattr(args, "apply_com_signatures", False)),
     )
     _emit(result, args.json)
     ok = bool(result["member_count"]) and (
@@ -576,6 +594,8 @@ def main():
     p_e.add_argument("-o", "--outdir", required=True, help="output directory")
     p_e.add_argument("--overwrite", action="store_true",
                      help="replace pre-existing files in output directory")
+    p_e.add_argument("--typelib-out", default=None,
+                     help="optional separate file or directory for embedded PE TYPELIB resource(s)")
     p_e.add_argument("--json", action="store_true", help="JSON output")
 
     p_a = sub.add_parser(
@@ -586,6 +606,13 @@ def main():
     p_a.add_argument("-o", "--out", required=True, help="output .pjx path")
     p_a.add_argument("--startup", default=None, help="relative path of startup program, form, query, or menu")
     p_a.add_argument("--timestamp", type=int, default=None, help="VFP packed PJX timestamp pin")
+    p_a.add_argument("--build-script", default=None, help="optional VFP9 two-stage native build script output path (.prg)")
+    p_a.add_argument("--com-target", choices=("mtdll",), default=None,
+                     help="optional proven COM server build script target (mtdll=action 5; requires --build-script)")
+    p_a.add_argument("--com-typelib", default=None,
+                     help="optional explicit .tlb or COM PE binary path to seed PJX RESERVED2 identities")
+    p_a.add_argument("--apply-com-signatures", action="store_true",
+                     help="opt-in rewrite of COM-visible OLEPUBLIC method signatures from --com-typelib")
     p_a.add_argument("--json", action="store_true", help="JSON output")
 
     p_v = sub.add_parser(

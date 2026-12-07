@@ -398,6 +398,52 @@ def test_verify_empty_program_checks_its_bound_source_and_other_bytes(tmp_path):
         assert not report["full_parity"]
         assert report["prg_empty_only"] == 0 and report["prg_diff"] == 1
 
+    # Multi-line comment/preprocessor-only empty PRGs emit 1+ debug line-skip entries (0x00F0..0xFFF0) + 0x31..0x3F.
+    def make_multiline(label, skips, final_byte=0x31, flag=0xFC, offset=None, mutate=None):
+        count = 1 + len(skips)
+        blob = bytearray(
+            project._NODEBUG_EMPTY_HEAD[:20]
+            + struct.pack("<III", 44 + 2 * count, count, 44)
+            + struct.pack("<II", 7, offsets[paths[1]] if offset is None else offset)
+            + bytes([flag])
+            + project._NODEBUG_EMPTY_SEC
+            + b"".join(struct.pack("<H", w) for w in skips)
+            + bytes([final_byte])
+            + (b"\x00" * 17)
+        )
+        if mutate is not None:
+            mutate(blob)
+        members = [(paths[0], bytes(blob[4:]))] + [(path, b"text") for path in paths[1:]]
+        return _make_minimal_app(tmp_path / (label + ".app"), members)
+
+    for tag, orig_kw, reb_app in (
+        ("ml_15lines", dict(skips=(), final_byte=0x3F), rebuilt),
+        ("ml_57lines", dict(skips=(0x0380,), final_byte=0x31), rebuilt),
+        ("ml_5000lines", dict(skips=(0xFFF0, 0x3880), final_byte=0x31), rebuilt),
+        ("ml_unmarked_cp0", dict(skips=(0x00F0,), final_byte=0x31, flag=0xFF), rebuilt),
+        ("ml_cp936_pair", dict(skips=(0x0100,), final_byte=0x31, flag=0x85),
+         make_multiline("reb_cp936", (), final_byte=0x31, flag=0x85, offset=offsets[paths[2]])),
+        ("ml_cp1250_pair", dict(skips=(0x00F0,), final_byte=0x31, flag=0x37),
+         make_multiline("reb_cp1250", (), final_byte=0x31, flag=0x37, offset=offsets[paths[2]])),
+    ):
+        report = project.compare_apps(make_multiline(tag, **orig_kw), reb_app)
+        assert report["full_parity"] and report["prg_empty_only"] == 1 and report["prg_diff"] == 0, (tag, report)
+
+    for tag, bad in (
+        ("bad_skip_lo", make_multiline("bad_skip_lo", (0x0381,))),
+        ("bad_skip_zero", make_multiline("bad_skip_zero", (0x0000,))),
+        ("bad_final_lo", make_multiline("bad_final_lo", (0x0380,), final_byte=0x30)),
+        ("bad_final_hi", make_multiline("bad_final_hi", (0x0380,), final_byte=0x40)),
+        ("bad_flag", make_multiline("bad_flag", (0x0380,), flag=0xAA)),
+        ("bad_cp_mismatch", make_multiline("bad_cp_mismatch", (0x0380,), flag=0x85)),
+        ("bad_line_end", make_multiline("bad_line_end", (0x0380,), mutate=lambda b: struct.pack_into("<I", b, 20, 46))),
+        ("bad_line_start", make_multiline("bad_line_start", (0x0380,), mutate=lambda b: struct.pack_into("<I", b, 28, 42))),
+        ("bad_trailer", make_multiline("bad_trailer", (0x0380,), mutate=lambda b: b.__setitem__(-1, 1))),
+        ("bad_src", make_multiline("bad_src", (0x0380,), offset=offsets["other.prg"])),
+    ):
+        report = project.compare_apps(bad, rebuilt)
+        assert not report["full_parity"] and report["prg_empty_only"] == 0 and report["prg_diff"] == 1, (tag, report)
+
 
 def test_verify_report_dataenvironment_include_cache_keeps_layout_fontface_strict(tmp_path: Path):
     import struct
@@ -910,7 +956,7 @@ def test_assemble_preserves_crm_and_xsl_resources_and_skips_unrelated_tool_outpu
     (tree / "cursors" / "drag.crm").write_bytes(b"\x00\x02\x01\x00CURSOR_MASK")
     (tree / "template.xsl").write_bytes(b"<xsl:stylesheet/>")
     # Unrelated tool/compiler output must NOT be pulled into the project.
-    for ignored in ("build.log", "main.err", "extract.json", "notes.bak", "scratch.tmp", "main.fxp", "old.pjx", "old.pjt"):
+    for ignored in ("build.log", "main.err", "extract.json", "notes.bak", "scratch.tmp", "main.fxp", "out.app", "out.exe"):
         (tree / ignored).write_bytes(b"tool-noise")
 
     pjx = tmp_path / "out.pjx"
@@ -936,4 +982,258 @@ def test_assemble_preserves_crm_and_xsl_resources_and_skips_unrelated_tool_outpu
         ]
         other = _make_minimal_app(tmp_path / f"mut_{Path(name).suffix[1:]}.app", entries)
         cmp = project.compare_apps(orig, other)
+        assert cmp["full_parity"] is False and cmp["res_diff"] == 1
+
+
+def test_assemble_build_script_emits_two_stage_vfp9_driver_and_excludes_self(tmp_path: Path):
+    """CLI --build-script emits a safe two-stage VFP9 script, guards collisions, handles spaces, and skips itself on re-runs."""
+    import pytest
+
+    tree = tmp_path / "My App"
+    (tree / "sub dir").mkdir(parents=True)
+    (tree / "sub dir" / "order entry.prg").write_bytes(b"RETURN 1\r\n")
+    (tree / "main.prg").write_bytes(b"RETURN 1\r\n")
+    (tree / "menu.mpr").write_bytes(b"SET SYSMENU TO DEFAULT\r\n")
+    pjx = tree / "my project.pjx"
+    bs_outer = tmp_path / "My Scripts" / "build app.prg"
+
+    r_ok = subprocess.run(
+        [sys.executable, "-m", "foxlift", "assemble", str(tree), "-o", str(pjx),
+         "--startup", "sub dir/order entry.prg", "--build-script", str(bs_outer), "--json"],
+        capture_output=True, text=True, check=True,
+    )
+    asm = json.loads(r_ok.stdout)
+    assert asm["member_count"] == 3
+    assert asm["startup_matched"] == "sub dir\\order entry.prg"
+    assert asm["build_script"] == str(bs_outer)
+    raw = bs_outer.read_bytes()
+    assert b"\r\n" in raw and raw.isascii()
+    text = raw.decode("ascii")
+    assert 'FULLPATH("..\\My App\\my project.pjx", lcScriptDir)' in text
+    assert "FDATE(tcFile, 1)" in text
+    assert "COMPILE FORM" in text and "COMPILE CLASSLIB" in text
+    assert "BUILD APP (lcTmpApp) FROM (lcPjx)" in text
+    assert "COPY FILE (lcTmpApp) TO (lcOutApp)" in text
+    assert "CD (lcPrevDir)" in text
+    assert "ERROR LEFT(" in text
+    assert "RECOMPILE" not in text.split("BUILD APP (lcTmpApp) FROM (lcPjx)", 1)[1]
+    assert "LOCAL ARRAY laMembers[1, 3]" in text
+    assert 'lcAlias = "_" + SYS(2015)' in text
+    assert "_fl_pjx" not in text
+    assert "lnPrevArea = SELECT(0)" in text and "SELECT (lnPrevArea)" in text
+    assert 'LOWER(JUSTEXT(lcOutApp)) != "app"' in text
+    assert "output target aliases project member:" in text
+    assert 'IF NOT (lcType $ "PQKVRB")' in text
+    assert "ExitProcess(1)" in text
+    # Stage 2 must stamp SYMBOLS/CKVAL/OBJREV on non-PQ members too so cache-cleared native PJXs pack without forced recompile.
+    else_stage2 = text.replace("\r\n", "\n").split("ELSE\n                REPLACE TIMESTAMP WITH lnTs", 1)[1].split("ENDIF", 1)[0]
+    assert "SYMBOLS WITH lcPreSyms" in else_stage2 and "CKVAL WITH 22339" in else_stage2 and "OBJREV WITH 544" in else_stage2
+
+    # Guard: refusing to overwrite an existing recovered source member (including case variant) or alias project/sidecar.
+    for bad_bs, pattern in (
+        (tree / "main.prg", "overwrite"),
+        (tree / "Main.prg", "overwrite"),
+        (pjx, "must end with .prg"),
+        (tree / "build.txt", "must end with .prg"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            project.assemble_project(tree, pjx, startup_prg="main.prg", build_script=bad_bs)
+    assert (tree / "main.prg").read_bytes() == b"RETURN 1\r\n"
+
+    # Guard: pre-existing hand-written non-generated .prg outside tree is NOT overwritten.
+    hand = tmp_path / "hand.prg"
+    hand.write_bytes(b"* user script\r\nRETURN 42\r\n")
+    with pytest.raises(ValueError, match="overwrite"):
+        project.assemble_project(tree, pjx, startup_prg="main.prg", build_script=hand)
+    assert hand.read_bytes() == b"* user script\r\nRETURN 42\r\n"
+
+    # Guard: pre-existing same-stem .fxp sibling (inside or outside tree) is protected before first generation.
+    for fxp_dir in (tree, tmp_path):
+        pre_fxp = fxp_dir / "compiled_sibling.fxp"
+        pre_fxp.write_bytes(b"KEEP_EXISTING_FXP")
+        with pytest.raises(ValueError, match="existing FXP sibling"):
+            project.assemble_project(
+                tree, pjx, startup_prg="main.prg", build_script=fxp_dir / "compiled_sibling.prg"
+            )
+        assert pre_fxp.read_bytes() == b"KEEP_EXISTING_FXP"
+        assert not (fxp_dir / "compiled_sibling.prg").exists()
+        pre_fxp.unlink()
+
+    # Repeated execution with --build-script inside tree (plus compiled .fxp sibling) NEVER packages build.prg!
+    bs_inner = tree / "build helper.prg"
+    rep1 = project.assemble_project(tree, pjx, startup_prg="main.prg", build_script=bs_inner)
+    assert rep1["member_count"] == 3
+    bs_inner.with_suffix(".fxp").write_bytes(b"COMPILED_HELPER")
+    # Re-run WITH --build-script (updates generated script cleanly, still excludes itself).
+    rep2 = project.assemble_project(tree, pjx, startup_prg="main.prg", build_script=bs_inner)
+    assert rep2["member_count"] == 3
+    # Re-run WITHOUT --build-script (marker detection STILL skips generated build helper!).
+    rep3 = project.assemble_project(tree, pjx, startup_prg="main.prg")
+    assert rep3["member_count"] == 3
+    names = {project._row_name(r).lower() for r in dbf.Table(pjx).records() if project._row_type(r) != "H"}
+    assert "build helper.prg" not in names and names == {"main.prg", "menu.mpr", "sub dir\\order entry.prg"}
+    assert 'FULLPATH("my project.pjx", lcScriptDir)' in bs_inner.read_text(encoding="ascii")
+
+    # Failed startup validation writes neither .pjx nor build script.
+    bad_pjx = tmp_path / "bad.pjx"
+    bad_bs = tmp_path / "bad_build.prg"
+    r_bad = subprocess.run(
+        [sys.executable, "-m", "foxlift", "assemble", str(tree), "-o", str(bad_pjx),
+         "--startup", "missing.prg", "--build-script", str(bad_bs), "--json"],
+        capture_output=True, text=True,
+    )
+    assert r_bad.returncode == 1
+    assert not bad_pjx.exists() and not bad_bs.exists()
+
+
+def test_build_script_non_ascii_code_page_encoding(tmp_path):
+    """Non-ASCII project-relative paths in --build-script use the selected filename code page."""
+    import pytest
+
+    pl_dir = tmp_path / "żółć"
+    pl_dir.mkdir()
+    (pl_dir / "żaba.qpr").write_text("SELECT 1 FROM dummy\n", encoding="cp1250")
+    pjx = pl_dir / "projekt.pjx"
+    bs = tmp_path / "build_pl.prg"
+
+    # Without --code-page, non-Latin1 Polish relative path fails cleanly instructing --code-page.
+    with pytest.raises(ValueError, match="code-page"):
+        project.write_native_build_script(bs, pjx, tree=pl_dir)
+    assert not bs.exists()
+
+    # With --code-page 1250 via normal CLI, both PJX and build script encode cleanly in cp1250.
+    r = subprocess.run(
+        [sys.executable, "-m", "foxlift", "assemble", str(pl_dir), "-o", str(pjx),
+         "--code-page", "1250", "--startup", "żaba.qpr", "--build-script", str(bs), "--json"],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    raw = bs.read_bytes()
+    expected_rel = "żółć\\projekt.pjx".encode("cp1250")
+    assert expected_rel in raw
+    assert 'FULLPATH("żółć\\projekt.pjx", lcScriptDir)' in raw.decode("cp1250")
+
+
+def test_assemble_preserves_nested_pjx_pjt_resources_and_excludes_generated_projects(tmp_path: Path):
+    """Nested template .pjx/.pjt resources assemble as type 'x', while generated/output/template projects are excluded."""
+    tree = tmp_path / "app_tree"
+    (tree / "templates").mkdir(parents=True)
+    (tree / "main.prg").write_bytes(b"RETURN 1\r\n")
+
+    # Author genuine nested template .pjx/.pjt resources (no FoxLift generated-project marker).
+    def _write_raw_nested_pjx(dest: Path) -> None:
+        rows = [
+            {
+                "NAME": (dest.name + "\x00").encode("latin1"),
+                "TYPE": "H",
+                "TIMESTAMP": project.VFP_DEFAULT_TIMESTAMP,
+                "OUTFILE": b"\x00",
+                "HOMEDIR": b"c:\\src\\wiz\x00",
+                "SAVECODE": True,
+                "DEBUG": False,
+                "ENCRYPT": False,
+                "NOLOGO": False,
+                "CMNTSTYLE": 1,
+                "OBJREV": 260,
+                "OBJECT": b"",
+                "KEY": dest.stem.upper(),
+            },
+            {
+                "NAME": b"upsize.dbc\x00",
+                "TYPE": "d",
+                "ID": project.VFP_DEFAULT_TIMESTAMP,
+                "TIMESTAMP": 0,
+                "EXCLUDE": False,
+                "MAINPROG": False,
+                "KEY": "UPSIZE",
+            },
+        ]
+        project._write_synth_pjx(dest, rows)
+
+    _write_raw_nested_pjx(tree / "project1.pjx")
+    _write_raw_nested_pjx(tree / "templates" / "blank.pjx")
+    (tree / "alone.pjt").write_bytes(b"STANDALONE_PJT_RESOURCE")
+
+    # 1. Assemble inside tree -> project.pjx/.pjt is excluded, nested resources + sidecars are included as 'x'.
+    out1 = tree / "project.pjx"
+    rep1 = project.assemble_project(tree, out1, startup_prg="main.prg")
+    expected_members = {
+        "main.prg": "P",
+        "project1.pjx": "x",
+        "project1.pjt": "x",
+        "templates\\blank.pjx": "x",
+        "templates\\blank.pjt": "x",
+        "alone.pjt": "x",
+    }
+    assert rep1["member_count"] == len(expected_members)
+    got1 = {
+        project._row_name(r).lower(): project._row_type(r)
+        for r in dbf.Table(out1).records()
+        if project._row_type(r) != "H"
+    }
+    assert got1 == expected_members
+    assert project._is_generated_project(out1)
+    assert not project._is_generated_project(tree / "project1.pjx")
+
+    # 2. Repeated assemble to SAME path or DIFFERENT path (inside or outside tree) NEVER packages generated project.pjx/.pjt!
+    rep1_again = project.assemble_project(tree, out1, startup_prg="main.prg")
+    assert rep1_again["member_count"] == len(expected_members)
+    out2 = tree / "second.pjx"
+    rep2 = project.assemble_project(tree, out2, startup_prg="main.prg")
+    assert rep2["member_count"] == len(expected_members)
+    got2 = {
+        project._row_name(r).lower(): project._row_type(r)
+        for r in dbf.Table(out2).records()
+        if project._row_type(r) != "H"
+    }
+    assert got2 == expected_members
+    assert "project.pjx" not in got2 and "project.pjt" not in got2
+
+    out_ext = tmp_path / "outside.pjx"
+    rep_ext = project.assemble_project(tree, out_ext, startup_prg="main.prg")
+    assert rep_ext["member_count"] == len(expected_members)
+    got_ext = {
+        project._row_name(r).lower(): project._row_type(r)
+        for r in dbf.Table(out_ext).records()
+        if project._row_type(r) != "H"
+    }
+    assert got_ext == expected_members
+
+    # 3. Template path: write_generated_pjx excludes BOTH its output and its template (.pjx/.pjt), marks output generated.
+    raw_tmpl = tree / "raw_tmpl.pjx"
+    _write_raw_nested_pjx(raw_tmpl)
+    # Give raw_tmpl a live P row so write_generated_pjx can clone it cleanly.
+    t_rt = dbf.Table(raw_tmpl)
+    t_rt.append_clone(1, NAME=b"main.prg\x00", TYPE="P", KEY="MAIN", EXCLUDE=False, MAINPROG=True)
+    dbf.write_table(t_rt, raw_tmpl)
+    from_tmpl = tree / "from_tmpl.pjx"
+    project.write_generated_pjx(from_tmpl, raw_tmpl, tree, project.VFP_DEFAULT_TIMESTAMP, "main.prg")
+    assert project._is_generated_project(from_tmpl)
+    got_tmpl = {
+        project._row_name(r).lower(): project._row_type(r)
+        for r in dbf.Table(from_tmpl).records()
+        if project._row_type(r) != "H"
+    }
+    for banned in ("project.pjx", "project.pjt", "second.pjx", "second.pjt",
+                   "from_tmpl.pjx", "from_tmpl.pjt", "raw_tmpl.pjx", "raw_tmpl.pjt"):
+        assert banned not in got_tmpl, (banned, got_tmpl)
+    for req in ("project1.pjx", "project1.pjt", "templates\\blank.pjx", "templates\\blank.pjt", "alone.pjt"):
+        assert got_tmpl.get(req) == "x", (req, got_tmpl)
+
+    # 4. compare_apps verifies exact raw bytes of nested .pjx and .pjt (and catches 1-byte mutation in either).
+    pjx_bytes = (tree / "project1.pjx").read_bytes()
+    pjt_bytes = (tree / "project1.pjt").read_bytes()
+    orig = _make_minimal_app(tmp_path / "orig_nested.app", [
+        ("project1.pjx", pjx_bytes),
+        ("project1.pjt", pjt_bytes),
+    ])
+    assert project.compare_apps(orig, orig)["full_parity"] is True
+    for which in ("pjx", "pjt"):
+        mut_pjx = (pjx_bytes[:-1] + bytes([pjx_bytes[-1] ^ 1])) if which == "pjx" else pjx_bytes
+        mut_pjt = (pjt_bytes[:-1] + bytes([pjt_bytes[-1] ^ 1])) if which == "pjt" else pjt_bytes
+        mut = _make_minimal_app(tmp_path / f"mut_{which}.app", [
+            ("project1.pjx", mut_pjx),
+            ("project1.pjt", mut_pjt),
+        ])
+        cmp = project.compare_apps(orig, mut)
         assert cmp["full_parity"] is False and cmp["res_diff"] == 1

@@ -12,8 +12,8 @@ from datetime import date as _date
 from foxlift import codepage as _codepage, fold_preimages, productions, schemas as S
 from foxlift.container import (
     PROLOGUE_BASE, PROLOGUE_U16, PROLOGUE_U32, class_identities,
-    class_init_offsets, procedure_directory, procedure_names, _method_names,
-    _ident_bytes, _skip_symbol_table,
+    class_init_offsets, procedure_directory, procedure_names, _declared_layout,
+    _method_names, _ident_bytes, _skip_symbol_table,
 )
 
 S.FC = 0xFC
@@ -1197,6 +1197,7 @@ class ShowWindowStmt:
     in_window: object
     verb: str = "SHOW"
     modifier: str = ""
+    extra_names: tuple = ()
 
 
 @dataclass
@@ -1271,6 +1272,7 @@ class ActivateWindowStmt:
     noshow: bool = False
     same: bool = False
     modifier: str = ""  # r117: TOP / BOTTOM between 2c and the name
+    extra_names: tuple = ()
 
 
 @dataclass
@@ -1996,6 +1998,7 @@ class DefineStmt:
     size: list = field(default_factory=list)    # WINDOW: SIZE height, width
     font: list = field(default_factory=list)    # WINDOW: FONT name[, size]
     title: object = None            # WINDOW: TITLE expression
+    footer: object = None           # WINDOW: FOOTER expression
     obj_name: object = None         # WINDOW: NAME expression
     in_window: object = None        # WINDOW: IN WINDOW expression
     bar_num: str = ""               # ordinal, Paren-unwrapped ('Define Bar 1 Of …')
@@ -2199,6 +2202,7 @@ class CreateStmt:
     cls_from: str | None = None   # FROM <classlib>
     classlib: str | None = None   # CREATE CLASSLIB file name (r169-cr52);
                                   # "" when the keyword stood alone
+    vue_file: str | None = None   # CREATE VIEW <file> (.vue, lead 13 d6)
 
 
 @dataclass
@@ -9579,6 +9583,53 @@ def _dec_at_color(buf, t, end, syms):
     return ("expr", es[0]), k
 
 
+def _dec_set_color_pairs(buf, t, end, syms):
+    """Decode a SET COLOR pair list to statement end: comma-separated slots of
+    `f8 03 <byte>`, `42 <rgb>`, or empty (skipped slot)."""
+    parts = []
+    while True:
+        if t < end and buf[t] == 0x42:
+            try:
+                rgb_item, t = _dec_at_rgb(buf, t, end, syms)
+            except Unsupported:
+                raise Unsupported("SET variant outside forced subset")
+            slots = [("" if s is None else _emit(s)) for s in rgb_item[1]]
+            parts.append("RGB(%s)" % ", ".join(slots))
+        elif t + 3 <= end and buf[t] == 0xF8 and buf[t + 1] == 0x03:
+            parts.append(_emit_at_color_code(buf[t + 2]))
+            t += 3
+        else:
+            parts.append("")
+        if t == end:
+            break
+        if buf[t] == S.ARGJOIN:
+            t += 1
+            continue
+        raise Unsupported("SET trailing bytes")
+    return ",".join(parts)
+
+
+def _dec_set_color_tail(buf, t, end, syms):
+    """Decode the value behind `SET COLOR [OF ...] TO`."""
+    if t < end and (buf[t] in (0x42, S.ARGJOIN)
+                    or (t + 3 <= end and buf[t] == 0xF8 and buf[t + 1] == 0x03)):
+        return _dec_set_color_pairs(buf, t, end, syms)
+    if t < end and buf[t] == S.FC:
+        es, k, _u = dec_set_value(buf, t, end, syms, sid=None)
+        if k != end:
+            raise Unsupported("SET trailing bytes")
+        return _emit(es)
+    if t + 3 <= end and buf[t] in (S.STR, S.STR2):
+        n = S.u16(buf, t + 1)
+        if t + 3 + n > end:
+            raise Unsupported("SET variant outside forced subset")
+        if t + 3 + n != end:
+            raise Unsupported("SET trailing bytes")
+        return _emit(Str(_payload_text(buf[t + 3:t + 3 + n]),
+                         dq=(buf[t] == S.STR2)))
+    raise Unsupported("SET variant outside forced subset")
+
+
 def _dec_at_font(buf, j, end, syms):
     """FONT <face>[, <size>] behind 0x40 (r237-atfont, r328-atsay)."""
     j += 1
@@ -9831,6 +9882,38 @@ def _dec_at_get_bank(buf, j, end, syms, prior_syms, is_edit=False):
                 raise Unsupported("@ GET WINDOW form")
         _add(("OPEN WINDOW %s" if is_open else "WINDOW %s") % win_txt, tap.idx)
     return var, clauses, j
+
+
+def _dec_window_name_item(buf, t, end, syms, err_msg):
+    """One window name operand: bare f7 <sym>, quoted d9/fb string, or fc-group.
+
+    Returns (node, next_pos, closed_fc) where ``closed_fc`` is False only when
+    an fc-group reached ``end`` with a reader-stripped closing fd (so it cannot
+    be followed by a 0x07 comma separator).
+    """
+    if t + 3 <= end and buf[t] == S.SYM:
+        return Sym(_sym(syms, S.u16(buf, t + 1))), t + 3, True
+    if t + 3 <= end and buf[t] in (S.STR, S.STR2):
+        dq = buf[t] == S.STR2
+        txt, nt = _dec_str_arg(buf, t, end)
+        return Str(txt, dq=dq), nt, True
+    if t < end and buf[t] == S.FC:
+        node, nt = _fc_group(buf, t, end, syms)
+        closed_fc = nt > t + 1 and buf[nt - 1] == S.FD
+        return node, nt, closed_fc
+    raise Unsupported(err_msg)
+
+
+def _dec_window_name_list(buf, t, end, syms, err_msg):
+    """Comma-separated window name list joined by 0x07 (S.ARGJOIN) for HIDE/SHOW/ACTIVATE WINDOW."""
+    first, t, closed = _dec_window_name_item(buf, t, end, syms, err_msg)
+    extras = []
+    while t < end and buf[t] == S.ARGJOIN:
+        if not closed:
+            raise Unsupported(err_msg)
+        nxt, t, closed = _dec_window_name_item(buf, t + 1, end, syms, err_msg)
+        extras.append(nxt)
+    return first, tuple(extras), t
 
 
 def _fc_group(buf, t, end, syms):
@@ -10247,15 +10330,15 @@ def _dec_window_name(buf, j, end, syms, verb="DEFINE"):
 
 
 def _window_color_pair(code: int):
-    """One f803 COLOR code as an explicit FG/BG pair name, or None.
+    """One f803 COLOR code as an explicit FG/BG pair name.
 
-    The r217-winrgb matrix measures every code as `f8 03 <byte>` with the
-    attribute byte split fg + 16 * bg; only plain backgrounds (bg 0-7)
-    have a pair spelling, so anything brighter stays unmeasured."""
+    Attribute byte splits as fg (low nibble) + 16 * bg (high nibble):
+    bit 3 of fg is `+` (bright fg) and bit 3 of bg is `*` (bright/blinking bg),
+    matching VFP9 SP2's COLOR pair encoding (e.g. `W+/B` -> 0x1f, `W+/B*` -> 0x9f).
+    """
     fg, bg = code & 0x0F, (code >> 4) & 0x0F
-    if bg > 7:
-        return None
-    return "%s/%s" % (_at_color_name(fg), _at_color_name(bg))
+    bg_name = _at_color_name(bg & 7) + ("*" if bg & 8 else "")
+    return "%s/%s" % (_at_color_name(fg), bg_name)
 
 
 def _dec_define_window(buf, end, syms):
@@ -10274,6 +10357,7 @@ def _dec_define_window(buf, end, syms):
     font = []
     style = None
     title = None
+    footer = None
     obj_name = None
     in_window = None
     icon_file = None
@@ -10345,47 +10429,46 @@ def _dec_define_window(buf, end, syms):
         elif buf[j] == 0x0D:
             if "COLOR" in seen:
                 raise Unsupported("duplicate DEFINE WINDOW clause")
-            if j + 1 < end and buf[j + 1] == 0x42:
-                # COLOR RGB(...) [, RGB(...)]* — shares the @ RGB group grammar.
-                rgb_parts = []
-                t = j + 1
-                while True:
-                    if t >= end or buf[t] != 0x42:
-                        raise Unsupported("DEFINE WINDOW clause 0x0d unmeasured")
+            # COLOR <pair-list>: comma-separated (0x07) mix of DOS attribute bytes
+            # (`f8 03 <attr>`), RGB(...) groups (`42 ...`), and omitted slots (`,`).
+            # Bare `0d` or all-empty slots stay refused as unmeasured.
+            parts = []
+            t = j + 1
+            while t < end:
+                if buf[t] == S.ARGJOIN:
+                    parts.append("")
+                    t += 1
+                    if t >= end:
+                        parts.append("")
+                        break
+                    continue
+                if buf[t] == 0x42:
                     try:
                         rgb_item, t = _dec_at_rgb(buf, t, end, syms)
                     except Unsupported:
                         raise Unsupported("DEFINE WINDOW clause 0x0d unmeasured")
                     slots = [("" if s is None else _emit(s)) for s in rgb_item[1]]
-                    rgb_parts.append("RGB(%s)" % ", ".join(slots))
-                    if t < end and buf[t] == S.ARGJOIN:
-                        t += 1
-                        continue
-                    break
-                seen.add("COLOR")
-                color_pairs = rgb_parts
-                j = t
-            else:
-                # r217-winrgb: COLOR <pair>,<pair>,<pair> — three f803 attribute
-                # codes joined by 07 (the carrier's 0x1f,0x3f,0x7f).
-                codes = []
-                t = j + 1
-                for k in range(3):
-                    if (t + 3 > end or buf[t] != S.INT8 or buf[t + 1] != 0x03):
-                        raise Unsupported("DEFINE WINDOW clause 0x0d unmeasured")
-                    codes.append(buf[t + 2])
+                    parts.append("RGB(%s)" % ", ".join(slots))
+                elif t + 3 <= end and buf[t] == S.INT8 and buf[t + 1] == 0x03:
+                    parts.append(_window_color_pair(buf[t + 2]))
                     t += 3
-                    if k < 2:
-                        if t >= end or buf[t] != S.ARGJOIN:
-                            raise Unsupported(
-                                "DEFINE WINDOW clause 0x0d unmeasured")
-                        t += 1
-                pairs = [_window_color_pair(c) for c in codes]
-                if any(p is None for p in pairs):
-                    raise Unsupported("DEFINE WINDOW clause 0x0d unmeasured")
-                seen.add("COLOR")
-                color_pairs = pairs
-                j = t
+                else:
+                    break
+                if t < end and buf[t] == S.ARGJOIN:
+                    t += 1
+                    if t >= end or (
+                            buf[t] not in (0x42, S.ARGJOIN)
+                            and not (t + 3 <= end and buf[t] == S.INT8
+                                     and buf[t + 1] == 0x03)):
+                        parts.append("")
+                        break
+                    continue
+                break
+            if not parts or all(p == "" for p in parts):
+                raise Unsupported("DEFINE WINDOW clause 0x0d unmeasured")
+            seen.add("COLOR")
+            color_pairs = parts
+            j = t
         elif buf[j] == S.DEFINE_WIN_FONT:
             if "FONT" in seen:
                 raise Unsupported("duplicate DEFINE WINDOW clause")
@@ -10425,6 +10508,11 @@ def _dec_define_window(buf, end, syms):
                 raise Unsupported("duplicate DEFINE WINDOW clause")
             seen.add("TITLE")
             title, j = _fc_group(buf, j + 1, end, syms)
+        elif buf[j] == S.DEFINE_WIN_FOOTER:
+            if "FOOTER" in seen:
+                raise Unsupported("duplicate DEFINE WINDOW clause")
+            seen.add("FOOTER")
+            footer, j = _fc_group(buf, j + 1, end, syms)
         elif buf[j] == S.DEFINE_WIN_IN:
             if "IN" in seen:
                 raise Unsupported("duplicate DEFINE WINDOW clause")
@@ -10450,7 +10538,7 @@ def _dec_define_window(buf, end, syms):
     return DefineStmt("WINDOW", name=name, frm=frm, flags=flags, scheme=scheme,
                       color_pairs=color_pairs,
                       at=at, size=size, font=font, style=style, title=title,
-                      obj_name=obj_name, in_window=in_window,
+                      footer=footer, obj_name=obj_name, in_window=in_window,
                       icon_file=icon_file)
 
 
@@ -11607,6 +11695,24 @@ _CREATE_READER = productions.Reader(
 )
 
 
+def _dec_view_name_expr(buf, j, end, syms, refusal):
+    """Quoted or expression CREATE [SQL] VIEW name/connection group (`fc .. [fd]`).
+
+    VFP9 wraps quoted strings (`"v"`, `'v'`, `[v]`), parenthesised name
+    expressions (`(lc_v)`, `(m.lc_v)`, `(this.cv)`, `(lc_p + "v")`), string
+    expressions (`"a" + "b"`), and function calls (`ALLTRIM(lc_v)`) in `fc`.
+    Unparenthesised identifiers or numeric literals compile to bare `fb`, never
+    `fc`, so bare Sym/MemvarRef/MemberPath/Num/Flt nodes inside `fc` stay refused.
+    """
+    try:
+        node, k = _fc_group(buf, j, end, syms)
+    except Unsupported:
+        raise Unsupported(refusal)
+    if isinstance(node, (Sym, MemvarRef, MemberPath, Num, Flt)):
+        raise Unsupported(refusal)
+    return _emit(node), k
+
+
 def _dec_create(buf, end, syms):
     # bare CREATE <name> = 13 fb<name> (CMD_SWEEP); CREATE REPORT =
     # 13 33 <file-group> 15 <from-group> (round-26 c3); groups carry explicit
@@ -11661,19 +11767,26 @@ def _dec_create(buf, end, syms):
         # pcph/checkmatinput et al. carry no c2 and bincode1.scx::frmbincode
         # s2[6] carries a lone d1 — so d2 is optional before d1 and c2 optional
         # after the conn name; each renders only when its byte was present.
-        # Bare `13 c4` (`CREATE VIEW` / `CREATE SQL VIEW`), `13 c4 cc` (`?`),
-        # and designer/remote-without-connection forms (`13 c4 fb<view> [d2]
-        # [d1 fb<conn> [c2]] [51 fb<query>]`) are measured on VFP9 SP2.
+        # Bare `13 c4` (`CREATE VIEW` / `CREATE SQL VIEW`), prompt `13 c4 cc`
+        # (`?`), designer/remote/connection forms with bare `fb` or grouped `fc`
+        # quoted/expression names (`"v"`, `'v'`, `[v]`, `(lc_v)`, `ALLTRIM(...)`),
+        # and `AS <query>` are measured on VFP9 SP2.
         j = 2
         if j == end:
-            return CreateStmt(sql_view="", as_query=None,
-                              remote=False, share=False)
-        if j + 1 == end and buf[j] == 0xCC:
-            return CreateStmt(sql_view="?", as_query=None,
-                              remote=False, share=False)
-        if j + 3 > end or buf[j] not in (S.STR, S.STR2):
+            view = ""
+        elif buf[j] == 0xCC:
+            view, j = "?", j + 1
+        elif buf[j] in (0xD2, 0xD1):
+            view = ""
+        elif buf[j] == S.STR:
+            view, j = _dec_str_arg(buf, j, end)
+            if view == "" or any(ch in view for ch in " \t\"'"):
+                raise Unsupported("CREATE SQL VIEW name form")
+        elif buf[j] == S.FC:
+            view, j = _dec_view_name_expr(
+                buf, j, end, syms, "CREATE SQL VIEW name form")
+        else:
             raise Unsupported("CREATE SQL VIEW name form")
-        view, j = _dec_str_arg(buf, j, end)
         if j == end:
             return CreateStmt(sql_view=view, as_query=None,
                               remote=False, share=False)
@@ -11685,9 +11798,15 @@ def _dec_create(buf, end, syms):
         share = False
         if j < end and buf[j] == 0xD1:
             j += 1
-            if j + 3 > end or buf[j] not in (S.STR, S.STR2):
+            if j < end and buf[j] == S.STR:
+                conn, j = _dec_str_arg(buf, j, end)
+                if conn == "" or any(ch in conn for ch in " \t\"'"):
+                    raise Unsupported("CREATE SQL VIEW connection name form")
+            elif j < end and buf[j] == S.FC:
+                conn, j = _dec_view_name_expr(
+                    buf, j, end, syms, "CREATE SQL VIEW connection name form")
+            else:
                 raise Unsupported("CREATE SQL VIEW connection name form")
-            conn, j = _dec_str_arg(buf, j, end)
             if j < end and buf[j] == 0xC2:
                 share = True
                 j += 1
@@ -11697,6 +11816,8 @@ def _dec_create(buf, end, syms):
             raise Unsupported("CREATE SQL VIEW REMOTE CONNECTION missing")
         query = None
         if j < end and buf[j] == S.AS_CLAUSE_MARK:
+            if not view or view == "?":
+                raise Unsupported("CREATE SQL VIEW name form")
             j += 1
             if j >= end or buf[j] not in (S.STR, S.STR2):
                 raise Unsupported("CREATE SQL VIEW query form")
@@ -11705,6 +11826,27 @@ def _dec_create(buf, end, syms):
             raise Unsupported("CREATE trailing bytes")
         return CreateStmt(sql_view=view, remote_connection=conn,
                           as_query=query, remote=remote, share=share)
+    if kw == 0xD6:
+        # Native non-SQL `.vue` environment view: `CREATE VIEW <file|?>`
+        # (`13 d6 {cc | fb<file> | fc<name-expr> [fd]}`). Bare `CREATE VIEW`
+        # compiles to `13 c4`, never `13 d6`, and VFP9 accepts no trailing clauses.
+        j = 2
+        if j >= end:
+            raise Unsupported("CREATE VIEW name form")
+        if buf[j] == 0xCC:
+            vue, j = "?", j + 1
+        elif buf[j] == S.STR:
+            vue, j = _dec_str_arg(buf, j, end)
+            if vue == "" or any(ch in vue for ch in " \t\"'"):
+                raise Unsupported("CREATE VIEW name form")
+        elif buf[j] == S.FC:
+            vue, j = _dec_view_name_expr(
+                buf, j, end, syms, "CREATE VIEW name form")
+        else:
+            raise Unsupported("CREATE VIEW name form")
+        if j != end:
+            raise Unsupported("CREATE VIEW trailing bytes")
+        return CreateStmt(vue_file=vue)
     if kw == S.CREATE_REPORT_KW:
         file_e, j = _fc_group(buf, 2, end, syms)
         if j >= end or buf[j] != S.DEFINE_FROM_MARK:
@@ -14573,71 +14715,77 @@ def _sql_agg_expr(buf, i, end, syms, distinct):
 
 
 def _dec_browse_fields(buf, t, end, syms):
-    """The `11` FIELDS item list: `f7 <field> [attributes]` joined by 07.
+    """The `11` FIELDS item list: `<head> [= <expr>] [attributes]` joined by 07.
 
-    Round-28 W4 measured the items (pricelistdetail Command1 s0 stmt16,
-    preorder Command4 s0 stmt35, bincode CdCost s0 stmt39): a name, an optional
-    `c9 <int>` width and an optional `c2 10 fc<picture>[fd]` :P operand.
-    Round-31 added `bf 10 fc<heading>fd` = :H (testrecord /
-    attendancereadrecord frmattendancerecord s3 'code:10 :H = ..' and s4
-    'code:h=..:10') and, having only those two carriers, closed the per-item
-    grammar to the six sequences they spell: ∅ | W | P | W P | W H | H W.
+    Item heads (measured against VFP9 SP2):
+    - bare field name: `f7 <field>`
+    - named alias + field: `f4 <alias> f7 <field>`
+    - work-area letter alias A..J + field: `f5 <1..10> f7 <field>` (`0x0d` m.
+      and any other work-area code stay refused; VFP9 refuses `m.f1`)
 
-    r53-browsefield authored all fifteen orderings of the three attributes and
-    VFP9 compiled every one, so the set is closed by MULTIPLICITY and not by
-    order: each attribute at most once, in whatever order the source wrote
-    them, and a repetition raises. Unlike the statement's own clause list, a
-    field spec stores the SOURCE's order (r49-menusweep), so each column
-    records the order it was written in and the emitter writes it back.
+    Optional calculated field expression immediately follows the head:
+    - `10 fc <expr> [fd]` (`<head> = <expr>`)
 
-    r253-browsefield: an item may open with exactly one member hop,
-    `f4 <alias> f7 <field>`, read as alias.field. The hop carries no
-    attribute. A second hop and the :10 / :H / :P bytes on a hop stay
-    refused — measured, and no carrier spends them.
+    Item attributes follow in source order (any head, including alias/work-area
+    and calculated fields):
+    - `:n` width: `c9 <INT8|INT16>`
+    - `:P = <expr>` picture: `c2 10 fc <expr> [fd]`
+    - `:H = <expr>` heading: `bf 10 fc <expr> [fd]` (non-`10` sub-ops refused)
+    - `:W = <expr>` when: `bd 10 fc <expr> [fd]` (bare `bd` without `10` leaves
+      the item so `_dec_browse` reads `NOLINK`)
+    - `:R` read-only flag: `c8`
+    - `:V = <expr>` valid: `bc 10 fc <expr> [fd]`
+    - `:E = <expr>` error: `be 10 fc <expr> [fd]`
+    - `:F` forced validation/bounds flag: `c6`
+    - `:B = <lo>, <hi>` bounds: `c7 10 fc <lo> fd 07 fc <hi> [fd]`
+
+    Multiplicity: repeating `:n`, `:P`, or `:H` raises (historical r53 law).
     """
     fields = []
     while True:
-        hop = (t + 6 <= end and buf[t] == S.MEMBER and buf[t + 3] == S.SYM)
-        if hop:
+        if t + 6 <= end and buf[t] == S.MEMBER and buf[t + 3] == S.SYM:
             fname = (_sym(syms, S.u16(buf, t + 1)) + "."
                      + _sym(syms, S.u16(buf, t + 4)))
             t += 6
-            # :10 is c9, :H is bf, :P is c2 10. On a bare name the loop
-            # below reads them. On a hop they are uncarried.
-            if t < end and (buf[t] == 0xC9 or buf[t] == 0xBF
-                            or (t + 1 < end and buf[t] == 0xC2
-                                and buf[t + 1] == S.EQ)):
-                raise Unsupported("BROWSE FIELDS name form")
-            fields.append((fname, None, None, None, tuple()))
-        else:
-            if t + 3 > end or buf[t] != S.SYM:
-                raise Unsupported("BROWSE FIELDS name form")
+        elif (t + 5 <= end and buf[t] == S.WORKAREA_REF
+              and 1 <= buf[t + 1] <= 10 and buf[t + 2] == S.SYM):
+            fname = chr(0x40 + buf[t + 1]) + "." + _sym(syms, S.u16(buf, t + 3))
+            t += 5
+        elif t + 3 <= end and buf[t] == S.SYM:
             fname = _sym(syms, S.u16(buf, t + 1))
             t += 3
-        if hop:
-            if t >= end:
-                return fields, t
-            if buf[t] == S.ARGJOIN:
-                t += 1
-                continue
-            return fields, t
+        else:
+            raise Unsupported("BROWSE FIELDS name form")
+
+        calc_expr = None
+        if t < end and buf[t] == S.EQ:
+            t += 1
+            if t >= end or buf[t] != S.FC:
+                raise Unsupported("BROWSE FIELDS calculated expression unresolved")
+            try:
+                calc_expr, t = _fc_group(buf, t, end, syms)
+            except Unsupported:
+                raise Unsupported("BROWSE FIELDS calculated expression unresolved")
+
         width = None
         pic = None
         heading = None
         order = []              # measured-sequence state, reset per item
+        attrs = []              # ordered (tag, value) pairs for faithful emission
         while t < end:
             if buf[t] == 0xC9:
                 order.append("w")
                 t += 1
                 # measured width operands are plain int tokens only
-                if buf[t] == S.INT8 and t + 3 <= end:
+                if t + 3 <= end and buf[t] == S.INT8:
                     width = str(buf[t + 2])
                     t += 3
-                elif buf[t] == S.INT16 and t + 4 <= end:
+                elif t + 4 <= end and buf[t] == S.INT16:
                     width = str(_struct.unpack_from("<h", buf, t + 2)[0])
                     t += 4
                 else:
                     raise Unsupported("BROWSE FIELDS width form")
+                attrs.append(("w", width))
             elif t + 1 < end and buf[t] == 0xC2 and buf[t + 1] == S.EQ:
                 order.append("p")
                 t += 2
@@ -14645,6 +14793,7 @@ def _dec_browse_fields(buf, t, end, syms):
                     pic, t = _fc_group(buf, t, end, syms)
                 except Unsupported:
                     raise Unsupported("BROWSE FIELDS picture unresolved")
+                attrs.append(("p", pic))
             elif buf[t] == 0xBF:
                 # :H heading — only the measured sub-op 10 (the same EQ byte
                 # the :P arm reads after c2) is admitted
@@ -14656,15 +14805,69 @@ def _dec_browse_fields(buf, t, end, syms):
                     heading, t = _fc_group(buf, t + 1, end, syms)
                 except Unsupported:
                     raise Unsupported("BROWSE FIELDS heading unresolved")
+                attrs.append(("h", heading))
+            elif t + 1 < end and buf[t] == 0xBD and buf[t + 1] == S.EQ:
+                # :W = <expr>; bare 0xBD without 0x10 is statement-level NOLINK
+                order.append("when")
+                t += 2
+                if t >= end or buf[t] != S.FC:
+                    raise Unsupported("BROWSE FIELDS when unresolved")
+                try:
+                    when_expr, t = _fc_group(buf, t, end, syms)
+                except Unsupported:
+                    raise Unsupported("BROWSE FIELDS when unresolved")
+                attrs.append(("when", when_expr))
+            elif buf[t] == 0xC8:
+                order.append("r")
+                t += 1
+                attrs.append(("r", None))
+            elif t + 1 < end and buf[t] == 0xBC and buf[t + 1] == S.EQ:
+                order.append("v")
+                t += 2
+                if t >= end or buf[t] != S.FC:
+                    raise Unsupported("BROWSE FIELDS valid unresolved")
+                try:
+                    valid_expr, t = _fc_group(buf, t, end, syms)
+                except Unsupported:
+                    raise Unsupported("BROWSE FIELDS valid unresolved")
+                attrs.append(("v", valid_expr))
+            elif t + 1 < end and buf[t] == 0xBE and buf[t + 1] == S.EQ:
+                order.append("e")
+                t += 2
+                if t >= end or buf[t] != S.FC:
+                    raise Unsupported("BROWSE FIELDS error unresolved")
+                try:
+                    err_expr, t = _fc_group(buf, t, end, syms)
+                except Unsupported:
+                    raise Unsupported("BROWSE FIELDS error unresolved")
+                attrs.append(("e", err_expr))
+            elif buf[t] == 0xC6:
+                order.append("f")
+                t += 1
+                attrs.append(("f", None))
+            elif t + 1 < end and buf[t] == 0xC7 and buf[t + 1] == S.EQ:
+                order.append("b")
+                t += 2
+                if t >= end or buf[t] != S.FC:
+                    raise Unsupported("BROWSE FIELDS bounds unresolved")
+                try:
+                    lo_expr, t = _fc_group(buf, t, end, syms)
+                except Unsupported:
+                    raise Unsupported("BROWSE FIELDS bounds unresolved")
+                if t >= end or buf[t] != S.ARGJOIN or t + 1 >= end or buf[t + 1] != S.FC:
+                    raise Unsupported("BROWSE FIELDS bounds unresolved")
+                try:
+                    hi_expr, t = _fc_group(buf, t + 1, end, syms)
+                except Unsupported:
+                    raise Unsupported("BROWSE FIELDS bounds unresolved")
+                attrs.append(("b", (lo_expr, hi_expr)))
             else:
                 break
-        # closed by multiplicity: r53-browsefield compiled all fifteen
-        # orderings, so any order lifts and only a REPEATED attribute — which
-        # no frame carries, the compiler having refused every source that
-        # writes one twice — raises.
-        if len(order) != len(set(order)):
+        # Preserve r53-browsefield multiplicity refusal on :n, :P, :H
+        wph = [a for a in order if a in ("w", "p", "h")]
+        if len(wph) != len(set(wph)):
             raise Unsupported("BROWSE FIELDS attribute sequence unmeasured")
-        fields.append((fname, width, pic, heading, tuple(order)))
+        fields.append((fname, width, pic, heading, tuple(order), calc_expr, tuple(attrs)))
         if t >= end:
             return fields, t
         if buf[t] == S.ARGJOIN:
@@ -16082,37 +16285,24 @@ def _dec_statement(buf, syms):
         # flag, then the IN-WINDOW argument FIRST — SHOW WINDOW's (lead 0x80)
         # wire order; both operands parenthesised fc-groups. The WINDOW
         # keyword byte is context-local to this lead, as under 09/3c/80.
-        if end >= 4 and buf[1] == S.DEFINE_WINDOW_KW \
-                and buf[2] == S.ACTIVATE_WIN_SAME:
-            # r40-H + r353: `74 2c cf <name>` = ACTIVATE WINDOW <name> SAME.
-            if buf[3] == S.SYM:
-                if end != 6:
-                    raise Unsupported("ACTIVATE WINDOW trailing bytes")
-                name = Sym(_sym(syms, S.u16(buf, 4)))
-            elif buf[3] in (S.STR, S.STR2):
-                dq = buf[3] == S.STR2
-                ntxt, t = _dec_str_arg(buf, 3, end)
-                if t != end:
-                    raise Unsupported("ACTIVATE WINDOW trailing bytes")
-                name = Str(ntxt, dq=dq)
-            else:
-                name, t = _fc_group(buf, 3, end, syms)
-                if t != end:
-                    raise Unsupported("ACTIVATE WINDOW trailing bytes")
-            return ActivateWindowStmt(name, None, same=True)
         if end >= 4 and buf[1] == S.DEFINE_WINDOW_KW:
             t = 2
-            # r117: TOP=29 / BOTTOM=36 sit between 2c and NOSHOW/IN/name
-            # (corpus `74 2c 29 fc…`; round-42 n0002/u_bottom). Wire order
-            # is TOP/BOTTOM then NOSHOW (`29 ce` / `36 ce`).
+            # r117 / r354: SAME=cf, TOP=29 / BOTTOM=36, NOSHOW=ce sit between
+            # 2c and optional IN (16 <parent>) followed by 07-joined window names.
+            same = False
             modifier = ""
-            if t < end and buf[t] in (0x29, 0x36):
-                modifier = {0x29: "TOP", 0x36: "BOTTOM"}[buf[t]]
-                t += 1
             noshow = False
-            if t < end and buf[t] == S.TEXT_FLAG_NOSHOW:
-                noshow = True
+            if t < end and buf[t] == S.ACTIVATE_WIN_SAME:
+                same = True
                 t += 1
+            else:
+                if t < end and buf[t] in (0x29, 0x36):
+                    modifier = {0x29: "TOP", 0x36: "BOTTOM"}[buf[t]]
+                    t += 1
+                if t < end and buf[t] == S.TEXT_FLAG_NOSHOW:
+                    noshow = True
+                    t += 1
+            in_win = None
             if t < end and buf[t] == S.GO_IN_CLAUSE:
                 # r114-fcwrap + r353: IN <parent> accepts bare f7, quoted d9/fb, or fc-group.
                 if t + 4 <= end and buf[t + 1] == S.SYM:
@@ -16123,37 +16313,25 @@ def _dec_statement(buf, syms):
                     in_win = Str(ptxt, dq=dq)
                 else:
                     in_win, t = _fc_group(buf, t + 1, end, syms)
-                if t + 3 <= end and buf[t] == S.SYM:
-                    name, t = Sym(_sym(syms, S.u16(buf, t + 1))), t + 3
-                elif t + 3 <= end and buf[t] in (S.STR, S.STR2):
-                    dq = buf[t] == S.STR2
-                    ntxt, t = _dec_str_arg(buf, t, end)
-                    name = Str(ntxt, dq=dq)
-                else:
-                    name, t = _fc_group(buf, t, end, syms)
-                if t != end:
-                    raise Unsupported("ACTIVATE WINDOW trailing bytes")
-                return ActivateWindowStmt(name, in_win, noshow,
-                                          modifier=modifier)
-            # r42-I7 / r117 / r353: bare f7, quoted d9/fb, or fc-group.
-            if t < end and buf[t] in (S.SYM, S.STR, S.STR2, S.FC):
-                if buf[t] == S.SYM:
-                    if t + 3 != end:
-                        raise Unsupported("ACTIVATE WINDOW frame shape")
-                    name = Sym(_sym(syms, S.u16(buf, t + 1)))
-                elif buf[t] in (S.STR, S.STR2):
-                    dq = buf[t] == S.STR2
-                    ntxt, t = _dec_str_arg(buf, t, end)
-                    if t != end:
-                        raise Unsupported("ACTIVATE WINDOW frame shape")
-                    name = Str(ntxt, dq=dq)
-                else:
-                    name, t = _fc_group(buf, t, end, syms)
-                    if t != end:
-                        raise Unsupported("ACTIVATE WINDOW frame shape")
-                return ActivateWindowStmt(name, None, noshow,
-                                          modifier=modifier)
-            raise Unsupported("ACTIVATE WINDOW frame shape")
+            err_msg = (
+                "ACTIVATE WINDOW trailing bytes"
+                if (same or in_win is not None)
+                else "ACTIVATE WINDOW frame shape"
+            )
+            item_err = (
+                "expected fc-wrapped expression"
+                if in_win is not None
+                else "ACTIVATE WINDOW frame shape"
+            )
+            name, extras, t = _dec_window_name_list(
+                buf, t, end, syms, item_err
+            )
+            if t != end:
+                raise Unsupported(err_msg)
+            return ActivateWindowStmt(
+                name, in_win, noshow, same=same,
+                modifier=modifier, extra_names=extras,
+            )
         raise Unsupported("ACTIVATE POPUP frame shape")
     if lead == S.DEACTIVATE_POPUP_LEAD:
         # 75 <word> <name>[, <name>...] — the whole word bank, r77-deactivate.
@@ -17096,6 +17274,11 @@ def _dec_statement(buf, syms):
         if lead == 0x80 and t < end and buf[t] in S.SHOW_WINDOW_MODIFIERS:
             modifier = S.SHOW_WINDOW_MODIFIERS[buf[t]]
             t += 1
+        elif lead == 0x87 and t < end and buf[t] in (0x25, 0x36):
+            # r354: HIDE WINDOW <names> BOTTOM (0x36) | SAVE (0x25).
+            # HIDE WINDOW ALL with any modifier still refuses as "HIDE WINDOW name form".
+            modifier = {0x25: "SAVE", 0x36: "BOTTOM"}[buf[t]]
+            t += 1
         in_win = None
         if t < end and buf[t] == 0x16:
             # r114-fcwrap + r353: IN <parent> accepts bare f7, quoted d9/fb, or fc-group.
@@ -17107,19 +17290,18 @@ def _dec_statement(buf, syms):
                 in_win = Str(ptxt, dq=dq)
             else:
                 in_win, t = _fc_group(buf, t + 1, end, syms)
-        if t + 3 <= end and buf[t] == S.SYM:
-            name, t = Sym(_sym(syms, S.u16(buf, t + 1))), t + 3
-        elif t + 3 <= end and buf[t] in (S.STR, S.STR2):
-            dq = buf[t] == S.STR2
-            ntxt, t = _dec_str_arg(buf, t, end)
-            name = Str(ntxt, dq=dq)
-        elif t < end and buf[t] == S.FC:
-            name, t = _fc_group(buf, t, end, syms)
-        else:
-            raise Unsupported("%s WINDOW name form" % verb)
+            if lead == 0x80 and not modifier and t < end and buf[t] == 0xC4:
+                # r354: SHOW WINDOW <names> IN WINDOW <parent> REFRESH places 0xc4 AFTER IN.
+                modifier = "REFRESH"
+                t += 1
+        name, extras, t = _dec_window_name_list(
+            buf, t, end, syms, "%s WINDOW name form" % verb
+        )
         if t != end:
             raise Unsupported("statement lead 0x%02x trailing bytes" % lead)
-        return ShowWindowStmt(name, in_win, verb=verb, modifier=modifier)
+        return ShowWindowStmt(
+            name, in_win, verb=verb, modifier=modifier, extra_names=extras
+        )
     if lead == 0xAA:
         # DEBUGOUT <expr>[, <expr>...]: aa fc <e1> fd 07 fc <e2> …, the final
         # argument running UNCLOSED to end-of-statement (CMD_SWEEP.md row
@@ -20220,6 +20402,71 @@ def _dec_statement(buf, syms):
         # ahead of the end==3 pre-gate because the new ids are outside its
         # ONOFF table. Spellings the compiler declines stay refused.
         sid = buf[1]
+        # SET COLOR — ON/OFF and bare TO keep the generic end==3 arms below;
+        # TO <pairs|expr|str>, OF SCHEME <n> TO [SCHEME <m>|<pairs|expr|str>],
+        # OF <area> TO [<pairs|expr|str>], and SET TO [<name|expr|str>] decode here.
+        if sid == S.SET_COLOR_ID and end > 3:
+            if buf[2] == S.SET_OF_MARK:
+                if end >= 5 and buf[3] == S.SET_COLOR_SCHEME_MARK:
+                    if buf[4] != S.FC:
+                        raise Unsupported("SET variant outside forced subset")
+                    try:
+                        sch, k = _fc_group(buf, 4, end, syms)
+                    except Unsupported:
+                        raise Unsupported("SET variant outside forced subset")
+                    if k >= end or buf[k] != S.TO_MARK:
+                        raise Unsupported("SET variant outside forced subset")
+                    k += 1
+                    prefix = "SET COLOR OF SCHEME %s TO" % _emit(sch)
+                    if k == end:
+                        return SetStmt(prefix)
+                    if buf[k] == S.SET_COLOR_SCHEME_MARK:
+                        if k + 1 >= end or buf[k + 1] != S.FC:
+                            raise Unsupported("SET variant outside forced subset")
+                        try:
+                            src_sch, k = _fc_group(buf, k + 1, end, syms)
+                        except Unsupported:
+                            raise Unsupported("SET variant outside forced subset")
+                        if k != end:
+                            raise Unsupported("SET trailing bytes")
+                        return SetStmt("%s SCHEME %s" % (prefix, _emit(src_sch)))
+                    return SetStmt("%s %s" % (
+                        prefix, _dec_set_color_tail(buf, k, end, syms)))
+                if end >= 5 and buf[3] in S.SET_COLOR_OF_AREAS \
+                        and buf[4] == S.TO_MARK:
+                    prefix = "SET COLOR OF %s TO" % S.SET_COLOR_OF_AREAS[buf[3]]
+                    if end == 5:
+                        return SetStmt(prefix)
+                    return SetStmt("%s %s" % (
+                        prefix, _dec_set_color_tail(buf, 5, end, syms)))
+                raise Unsupported("SET variant outside forced subset")
+            if buf[2] == S.SET_COLOR_SET_MARK and buf[3] == S.TO_MARK:
+                if end == 4:
+                    return SetStmt("SET COLOR SET TO")
+                if buf[4] == S.SYM:
+                    if end != 7:
+                        raise Unsupported("SET trailing bytes")
+                    return SetStmt("SET COLOR SET TO %s"
+                                   % _sym(syms, S.u16(buf, 5)))
+                if buf[4] == S.FC:
+                    es, k, _u = dec_set_value(buf, 4, end, syms, sid=None)
+                    if k != end:
+                        raise Unsupported("SET trailing bytes")
+                    return SetStmt("SET COLOR SET TO %s" % _emit(es))
+                if end >= 7 and buf[4] in (S.STR, S.STR2):
+                    n = S.u16(buf, 5)
+                    if 7 + n > end:
+                        raise Unsupported("SET variant outside forced subset")
+                    if 7 + n != end:
+                        raise Unsupported("SET trailing bytes")
+                    return SetStmt("SET COLOR SET TO %s" % _emit(
+                        Str(_payload_text(buf[7:7 + n]),
+                            dq=(buf[4] == S.STR2))))
+                raise Unsupported("SET variant outside forced subset")
+            if buf[2] == S.TO_MARK:
+                return SetStmt("SET COLOR TO %s"
+                               % _dec_set_color_tail(buf, 3, end, syms))
+            raise Unsupported("SET variant outside forced subset")
         # SET FUNCTION <key> TO [<expr>] — the key rides a bare fb string;
         # a quoted key is unmeasured and stays refused.
         if sid == 0x1D and end >= 6 and buf[2] == S.STR:
@@ -22278,15 +22525,31 @@ def _dec_statement(buf, syms):
                 raise Unsupported(
                     f"DECLARE return type 0x{buf[t]:02x} unmeasured")
             t += 1
-        if t + 3 > end or buf[t] != S.STR:
+        if t < end and buf[t] == S.STR:
+            if t + 3 > end:
+                raise Unsupported("DECLARE function name missing")
+            n = S.u16(buf, t + 1)
+            if t + 3 + n > end:
+                raise Unsupported("DECLARE function name truncated")
+            fname = _payload_text(buf[t + 3:t + 3 + n])
+            t += 3 + n
+        elif t < end and buf[t] == S.FC:
+            # Name-expression or quoted function name: DECLARE [ret] (expr)/"name" IN ...
+            # Unlike IN <lib> and AS <alias>, the function name is never statement-final
+            # because IN <lib> always follows, so an explicit fd closer is required.
+            es, k = _dec_expr(buf, t + 1, end, syms, stop_bytes=_IF_COND_STOP)
+            if len(es) != 1 or k >= end or buf[k] != S.FD:
+                raise Unsupported("DECLARE function name unresolved")
+            fname = _emit(es[0])
+            t = k + 1
+        else:
             raise Unsupported("DECLARE function name missing")
-        n = S.u16(buf, t + 1)
-        fname = _payload_text(buf[t + 3:t + 3 + n])
-        t += 3 + n
         if t >= end or buf[t] != S.DECLARE_IN_MARK:
             raise Unsupported("DECLARE IN clause missing")
         t += 1
         if t < end and buf[t] == S.STR:
+            if t + 3 > end:
+                raise Unsupported("DECLARE library truncated")
             n = S.u16(buf, t + 1)
             if t + 3 + n > end:
                 raise Unsupported("DECLARE library truncated")
@@ -22313,11 +22576,25 @@ def _dec_statement(buf, syms):
         alias = None
         if t < end and buf[t] == S.DECLARE_AS_MARK:
             t += 1
-            if t + 3 > end or buf[t] != S.STR:
+            if t < end and buf[t] == S.STR:
+                if t + 3 > end:
+                    raise Unsupported("DECLARE alias missing")
+                n = S.u16(buf, t + 1)
+                if t + 3 + n > end:
+                    raise Unsupported("DECLARE alias truncated")
+                alias = _payload_text(buf[t + 3:t + 3 + n])
+                t += 3 + n
+            elif t < end and buf[t] == S.FC:
+                # Name-expression or quoted AS alias: reader strips fd when statement-final
+                # (no parameter list follows), identical to the IN <lib> group above.
+                es, k = _dec_expr(buf, t + 1, end, syms, stop_bytes=_IF_COND_STOP)
+                k2 = _clause_group_close(buf, k, end)
+                if len(es) != 1 or k2 is None:
+                    raise Unsupported("DECLARE alias unresolved")
+                alias = _emit(es[0])
+                t = k2
+            else:
                 raise Unsupported("DECLARE alias missing")
-            n = S.u16(buf, t + 1)
-            alias = _payload_text(buf[t + 3:t + 3 + n])
-            t += 3 + n
         params = []
         trailing_comma = False
         while t < end:
@@ -25101,6 +25378,8 @@ def lift_program(mod):
     inits = [s for s in rest if s.offset in init_offs]
     if len(inits) != nclass:
         inits = rest_ne[-nclass:] if len(rest_ne) >= nclass else []
+    dir_entries = []
+    dir_base = secs[0].offset - _DIRECTORY_LEAD if secs else 0
     if inits:
         # r47-emptymethod: a method with an empty body still occupies a section
         # in source order and still spends its class-init a2 index, so an empty
@@ -25114,10 +25393,28 @@ def lift_program(mod):
         # PROTECTED and HIDDEN, and across two classes in one module. Reading
         # the whole run as padding drops the first member of any class whose
         # first method is empty and renames every later one.
+        # r354-mixed-lead: when free procedures follow ENDDEFINE, `first_init -
+        # slots` counts those free procedures too, NOT leading padding. Anchor
+        # the member directory via `_declared_layout` so bound sections and
+        # declared free-procedure slots are never stripped as padding.
         first_init = next(i for i, sec in enumerate(rest) if sec is inits[0])
         slots = sum(_method_index_count(sec) for sec in inits)
+        layout = _declared_layout(mod.data, mod.offset, span_end)
+        if layout is not None and layout.method_dir is not None:
+            dir_lo, dir_hi = layout.method_dir
+        elif first_init > 0:
+            dir_lo, dir_hi = rest[first_init - 1].end + 2, inits[0].offset
+        else:
+            dir_lo, dir_hi = 0, 0
+        if dir_hi > dir_lo:
+            dir_entries = _member_directory(
+                mod.data, dir_lo, dir_hi,
+                codec=c_codec, preserve_raw=c_preserve)
+        bound_offs = {dir_base + off for _, off, _, _ in dir_entries}
+        declared_slots = max(slots, len(dir_entries))
         lead = 0
-        while lead < first_init - slots and rest[lead].is_empty:
+        while (lead < first_init - declared_slots and rest[lead].is_empty
+               and rest[lead].offset not in bound_offs):
             lead += 1
         procs = rest[lead:first_init]
     else:
@@ -25225,9 +25522,18 @@ def lift_program(mod):
         for block in blocks[done:]:
             out.extend(block)
     if leftover_procs:
+        free_by_off = {
+            dir_base + off: name
+            for name, off, is_member, _ in dir_entries
+            if not is_member
+        }
         used = {n for ident in ids for n in ident.methods}
         extra_names = []
-        if secs:
+        if dir_entries:
+            extra_names = [
+                name for name, _, is_member, _ in dir_entries if not is_member
+            ]
+        elif secs:
             prev = secs[-nclass - 1] if len(secs) > nclass else None
             if prev is not None:
                 extra_names = [
@@ -25239,8 +25545,9 @@ def lift_program(mod):
         for pi, psec in enumerate(leftover_procs):
             body = [ln for ln in lift_section(psec, keep_marks=True)
                     if _blank_or_payload(ln)]
-            name = extra_names[pi] if pi < len(extra_names) else (
-                "_m%d" % (pi + 1))
+            name = (free_by_off.get(psec.offset)
+                    or (extra_names[pi] if pi < len(extra_names) else
+                        ("_m%d" % (pi + 1))))
             out.append("PROCEDURE %s" % name)
             out.extend(body)
             out.append("ENDPROC")
@@ -25302,8 +25609,13 @@ def _index_placement(mod, secs, inits, *,
     first = next((k for k, sec in enumerate(secs) if sec is inits[0]), None)
     if first is None or first < 2:
         return None
-    entries = _member_directory(mod.data, secs[first - 1].end + 2,
-                                inits[0].offset,
+    span_end = mod.extent if mod.extent else len(mod.data)
+    layout = _declared_layout(mod.data, mod.offset, span_end)
+    if layout is not None and layout.method_dir is not None:
+        dir_lo, dir_hi = layout.method_dir
+    else:
+        dir_lo, dir_hi = secs[first - 1].end + 2, inits[0].offset
+    entries = _member_directory(mod.data, dir_lo, dir_hi,
                                 codec=codec, preserve_raw=preserve_raw)
     leads = (bytes([S.CLASS_INIT_METHOD]),
              bytes([S.CLASS_INIT_PROTECTED]),
@@ -26752,6 +27064,8 @@ def _emit_line(ast):
                 txt += " STYLE " + _emit(ast.style)
             if ast.title is not None:
                 txt += " TITLE " + _emit(ast.title)
+            if ast.footer is not None:
+                txt += " FOOTER " + _emit(ast.footer)
             if ast.scheme is not None:
                 txt += " COLOR SCHEME " + _emit(ast.scheme)
             if ast.color_pairs:
@@ -26880,18 +27194,42 @@ def _emit_line(ast):
                else "%s WINDOW %s" % (ast.verb, ast.window))
         if ast.fields:
             cols = []
-            for fname, width, pic, heading, order in ast.fields:
-                # r49-menusweep measured that a field spec stores the SOURCE's
-                # attribute order, and r53-browsefield that every ordering
-                # exists, so emission follows the order the frame recorded
-                col = fname
-                for attr in order:
-                    if attr == "w":
-                        col += ":%s" % width
-                    elif attr == "h":
-                        col += " :H = %s" % _emit(heading)
-                    else:
-                        col += " :P = %s" % _emit(pic)
+            for item in ast.fields:
+                fname, width, pic, heading, order = item[:5]
+                calc_expr = item[5] if len(item) > 5 else None
+                attrs = item[6] if len(item) > 6 else None
+                col = (fname if calc_expr is None
+                       else "%s = %s" % (fname, _emit(calc_expr)))
+                if attrs is not None:
+                    for idx_a, (tag, val) in enumerate(attrs):
+                        if tag == "w":
+                            col += (" :%s" if (calc_expr is not None and idx_a == 0)
+                                    else ":%s") % val
+                        elif tag == "h":
+                            col += " :H = %s" % _emit(val)
+                        elif tag == "p":
+                            col += " :P = %s" % _emit(val)
+                        elif tag == "when":
+                            col += " :W = %s" % _emit(val)
+                        elif tag == "r":
+                            col += " :R"
+                        elif tag == "v":
+                            col += " :V = %s" % _emit(val)
+                        elif tag == "e":
+                            col += " :E = %s" % _emit(val)
+                        elif tag == "f":
+                            col += " :F"
+                        elif tag == "b":
+                            lo, hi = val
+                            col += " :B = %s, %s" % (_emit(lo), _emit(hi))
+                else:
+                    for attr in order:
+                        if attr == "w":
+                            col += ":%s" % width
+                        elif attr == "h":
+                            col += " :H = %s" % _emit(heading)
+                        else:
+                            col += " :P = %s" % _emit(pic)
                 cols.append(col)
             txt += " FIELDS " + ", ".join(cols)
         if ast.title is not None:
@@ -27586,6 +27924,8 @@ def _emit_line(ast):
                 fname, tchar, bank.spell(values, S.CREATE_FIELD))
             for fname, tchar, values in ast.fields)
     if isinstance(ast, CreateStmt):
+        if ast.vue_file is not None:
+            return "CREATE VIEW %s" % ast.vue_file
         if ast.sql_view is not None:
             out = "CREATE SQL VIEW"
             if ast.sql_view:
@@ -27735,7 +28075,9 @@ def _emit_line(ast):
         if ast.name == "ALL":
             out = "%s WINDOW ALL" % verb
         else:
-            out = "%s WINDOW %s" % (verb, _emit(ast.name))
+            extras = getattr(ast, "extra_names", ())
+            names = ", ".join(_emit(n) for n in (ast.name, *extras)) if extras else _emit(ast.name)
+            out = "%s WINDOW %s" % (verb, names)
         if ast.in_window is not None:
             out += " IN WINDOW " + _emit(ast.in_window)
         if getattr(ast, "modifier", ""):
@@ -27759,7 +28101,9 @@ def _emit_line(ast):
     if isinstance(ast, ShowPopupStmt):
         return "%s POPUP %s" % (ast.verb, _emit(ast.name))
     if isinstance(ast, ActivateWindowStmt):
-        out = "ACTIVATE WINDOW " + _emit(ast.name)
+        extras = getattr(ast, "extra_names", ())
+        names = ", ".join(_emit(n) for n in (ast.name, *extras)) if extras else _emit(ast.name)
+        out = "ACTIVATE WINDOW " + names
         if ast.in_window is not None:
             out += " IN WINDOW " + _emit(ast.in_window)
         if getattr(ast, "modifier", ""):

@@ -45,6 +45,20 @@ foxlift decompile app.exe -o recovered
 
 For an `.app`, a VFP executable, or a VFP COM DLL with a readable embedded application directory, `decompile` writes each compiled program, form, class library, and report to its own `NNNN_<name>/` folder. FoxLift reads DLLs directly from disk. You can inspect and extract them on any supported platform without registering them with Windows.
 
+For a VFP COM DLL, `foxlift inspect` also reports embedded type libraries. To save the original type library bytes alongside the recovered source, run:
+
+```console
+foxlift extract server.dll -o recovered --typelib-out metadata/server.tlb
+```
+
+The embedded type library records the library, class and interface identifiers used by COM clients. FoxLift can read it without loading the server. To build a multithreaded COM DLL, pass the saved type library to `assemble` and use the `startup_prg` reported by `extract`. The example uses `worker.prg`. The optional `--apply-com-signatures` updates public method declarations in the recovered source tree with the parameter and return types recorded in that library.
+
+```console
+foxlift assemble recovered -o recovered/server.pjx --startup worker.prg --com-target mtdll --com-typelib metadata/server.tlb --apply-com-signatures --build-script build-server.prg
+```
+
+Run `DO build-server.prg` in Visual FoxPro 9. Native COM builds can register their output on the Windows build machine. The JSON from `foxlift verify` compares the embedded application. Check the rebuilt type library separately when an existing COM client will use the replacement.
+
 Extract an application into a named project tree:
 
 ```console
@@ -66,9 +80,25 @@ CD recovered
 BUILD APP "../rebuilt.app" FROM "project.pjx" RECOMPILE
 ```
 
+When an application calls a generated menu (`.mpr` without its original `.mnx`) or references a class library excluded by its original project, `BUILD APP ... RECOMPILE` can prompt for missing upstream files. Pass `--build-script` to emit a two-stage VFP9 build script that compiles each recovered member first, stamps native file timestamps and compiled objects into the project, and packs the `.app` without `RECOMPILE` (preserving any existing `.app` if a compile fails):
+
+```console
+foxlift assemble recovered -o recovered/project.pjx --startup main.prg --build-script build.prg
+```
+
+Run it interactively in VFP9 (raises an error on compile failure and restores work area, settings, and directory) or in a dedicated unattended VFP9 process with `SCREEN=OFF` and `_STARTUP=` in a config file (exits nonzero on failure and writes `OK` or `FAILED` to `recovered/project.log`; verify both the exit code and the first line of `project.log`):
+
+```foxpro
+DO build.prg WITH "rebuilt.app"
+```
+
+```console
+vfp9.exe -cisolated.fpw -t build.prg
+```
+
 For an unattended native build, start VFP9 with a build-specific configuration file containing `_STARTUP=` on its own line. This stops IDE startup applications from keeping a library in use while VFP recompiles a project member with the same name. The `-C` switch selects the configuration file for that process.
 
-For filenames stored in a known legacy code page, pass the same numeric `--code-page` to `inspect`, `extract`, `assemble`, and `verify`. For example, `--code-page 936` writes Chinese filenames to disk and records them in the project using GBK. This option applies to filenames and project metadata. Program and table contents keep their original encodings.
+For filenames stored in a known legacy code page, pass the same numeric `--code-page` to `inspect`, `extract`, `assemble`, and `verify`. For example, `--code-page 936` writes Chinese filenames to disk and records them in the project using GBK. This option applies to filenames and project metadata. Program and table contents keep their original encodings. When rebuilding DOS sources, set the native compiler to the original code page as well. For example, put `CODEPAGE=437` in the VFP configuration file and start VFP9 with `-c<path-to-config.fpw>`. Check `CPCURRENT()` in that session. The Windows system locale also matters when its multibyte character rules affect the source.
 
 Compare the two applications from the original directory.
 

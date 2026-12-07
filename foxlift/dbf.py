@@ -182,6 +182,12 @@ def changed_ranges(before: bytes, after: bytes) -> list[tuple[int, int]]:
     return ranges
 
 
+# FoxPro 2.x table with FPT memo sidecar: M fields store 10-byte right-aligned
+# ASCII decimal block numbers (blank spaces when empty) instead of VFP's 4-byte
+# little-endian unsigned integers.
+FOX2X_MEMO_VERSION = 0xF5
+
+
 class Table:
     def __init__(self, path: Path):
         self.path = path
@@ -189,6 +195,7 @@ class Table:
         why = header_bounds(self.data)
         if why is not None:
             raise MalformedTable("%s: %s" % (path, why))
+        self.version = self.data[0]
         self.memo = self._open_memo()
 
         self.record_count = struct.unpack_from("<I", self.data, 4)[0]
@@ -220,6 +227,51 @@ class Table:
             ))
             off += 32
 
+    @property
+    def uses_ascii_memo_pointers(self) -> bool:
+        """True for FoxPro 2.x (0xF5) tables whose M fields store ASCII decimal block numbers."""
+        return self.version == FOX2X_MEMO_VERSION
+
+    def _decode_memo_ptr(self, raw: bytes) -> int:
+        """Decode a memo block pointer from raw field bytes according to table format.
+
+        FoxPro 2.x (0xF5) tables store right-aligned ASCII decimal block numbers
+        (space-padded when blank). Visual FoxPro tables store 4-byte little-endian
+        unsigned integers. Malformed, negative, non-ASCII, or truncated pointers
+        return 0 safely.
+        """
+        if self.uses_ascii_memo_pointers:
+            if not raw:
+                return 0
+            text = raw.strip(b" \x00")
+            if not text or not all(0x30 <= b <= 0x39 for b in text):
+                return 0
+            return int(text)
+        if len(raw) < 4:
+            return 0
+        return struct.unpack_from("<I", raw, 0)[0]
+
+    def _encode_memo_ptr(self, block: int, length: int) -> bytes:
+        """Encode a memo block pointer into ``length`` bytes, preserving field width."""
+        if block < 0:
+            raise ValueError(f"memo block pointer must be non-negative: {block}")
+        if self.uses_ascii_memo_pointers:
+            if block == 0:
+                return b" " * length
+            digits = str(block).encode("ascii")
+            if len(digits) > length:
+                raise ValueError(
+                    f"memo block {block} exceeds {length}-byte ASCII pointer width"
+                )
+            return digits.rjust(length, b" ")
+        if block == 0:
+            return struct.pack("<I", 0)[:length].ljust(length, b"\x00")
+        if length < 4 or block > 0xFFFFFFFF:
+            raise ValueError(
+                f"memo block {block} does not fit in {length}-byte binary pointer"
+            )
+        return struct.pack("<I", block).ljust(length, b"\x00")
+
     def _open_memo(self) -> tuple[bytes, int] | None:
         ext = MEMO_EXT.get(self.path.suffix.lower())
         if not ext:
@@ -227,13 +279,14 @@ class Table:
         for cand in (self.path.with_suffix(ext), self.path.with_suffix(ext.upper())):
             if cand.exists():
                 buf = cand.read_bytes()
+                if len(buf) < 8:
+                    return None
                 block = struct.unpack_from(">H", buf, 6)[0] or 512
                 return buf, block
         return None
 
     def _memo_from(self, buf: bytes | None, size: int | None, block: int) -> bytes:
-        # Block numbers are stored binary little-endian in VFP tables, not as ASCII digits.
-        if not block or not buf or not size:
+        if not block or block < 0 or not buf or not size:
             return b""
         pos = block * size
         if pos + 8 > len(buf):
@@ -264,8 +317,7 @@ class Table:
                 raw = rec[pos:pos + f.length]
                 pos += f.length
                 if f.type == "M":
-                    row[f.name] = self._memo(struct.unpack_from("<I", raw)[0]
-                                             if len(raw) >= 4 else 0)
+                    row[f.name] = self._memo(self._decode_memo_ptr(raw))
                 else:
                     row[f.name] = raw
             row["_deleted"] = deleted
@@ -287,8 +339,9 @@ class Table:
         """Allocate new blocks at next-free. Leaves existing memo bytes in place."""
         bs = self.memo_block_size or 64
         if self.memo_bytes is None:
-            hdr = bytearray(bs)
-            struct.pack_into(">I", hdr, 0, 1)
+            hdr_blocks = max(1, (512 + bs - 1) // bs)
+            hdr = bytearray(hdr_blocks * bs)
+            struct.pack_into(">I", hdr, 0, hdr_blocks)
             struct.pack_into(">H", hdr, 6, bs)
             self.memo_bytes = bytes(hdr)
             self.memo_block_size = bs
@@ -313,11 +366,13 @@ class Table:
         f = next(x for x in self.fields if x.name == name)
         if f.type == "M":
             if value in (None, b"", ""):
-                self._patch_record(rec_index, off, struct.pack("<I", 0)[:ln].ljust(ln, b"\x00"))
+                self._patch_record(rec_index, off, self._encode_memo_ptr(0, ln))
                 return
+            old_ptr = self._memo_ptr_in(self.record_bytes[rec_index], name)
+            typ = self._memo_type(old_ptr) if old_ptr else 1
             payload = value if isinstance(value, bytes) else str(value).encode("latin1")
-            ptr = self._append_memo(payload, typ=1)
-            self._patch_record(rec_index, off, struct.pack("<I", ptr)[:ln])
+            ptr = self._append_memo(payload, typ=typ)
+            self._patch_record(rec_index, off, self._encode_memo_ptr(ptr, ln))
             return
         if f.type == "L":
             ch = b"T" if value else b"F"
@@ -335,9 +390,7 @@ class Table:
 
     def _memo_ptr_in(self, rec: bytes, name: str) -> int:
         off, ln = self.field_offset(name)
-        if ln < 4:
-            return 0
-        return struct.unpack_from("<I", rec, off)[0]
+        return self._decode_memo_ptr(rec[off:off + ln])
 
     def _memo_type(self, block: int) -> int:
         if not block or not self.memo_bytes or not self.memo_block_size:
@@ -365,11 +418,14 @@ class Table:
             ptr = self._memo_ptr_in(src, f.name)
             if not ptr:
                 continue
+            off, ln = self.field_offset(f.name)
+            if (not self.memo_bytes or not self.memo_block_size
+                    or ptr * self.memo_block_size + 8 > len(self.memo_bytes)):
+                self._patch_record(idx, off, self._encode_memo_ptr(0, ln))
+                continue
             payload = self._memo(ptr)
             new_ptr = self._append_memo(payload, typ=self._memo_type(ptr))
-            off, ln = self.field_offset(f.name)
-            packed = struct.pack("<I", new_ptr)[:ln].ljust(ln, b"\x00")
-            self._patch_record(idx, off, packed)
+            self._patch_record(idx, off, self._encode_memo_ptr(new_ptr, ln))
         for name, value in fields.items():
             self.set_field(idx, name, value)
         return idx
@@ -408,14 +464,15 @@ class Table:
         before_dbf, before_memo = self.serialize()
         m_off, m_len = self.field_offset(src_field)
         rec = self.record_bytes[rec_index]
-        old_ptr = struct.unpack_from("<I", rec, m_off)[0] if m_len >= 4 else 0
+        old_ptr = self._decode_memo_ptr(rec[m_off:m_off + m_len])
         if not self._overwrite_memo_same_length(old_ptr, source):
-            new_ptr = self._append_memo(source, typ=1)
-            self._patch_record(rec_index, m_off, struct.pack("<I", new_ptr))
+            typ = self._memo_type(old_ptr) if old_ptr else 1
+            new_ptr = self._append_memo(source, typ=typ)
+            self._patch_record(rec_index, m_off, self._encode_memo_ptr(new_ptr, m_len))
         if code_field:
             o_off, o_len = self.field_offset(code_field)
-            if o_len >= 4:
-                self._patch_record(rec_index, o_off, struct.pack("<I", 0))
+            if o_len > 0:
+                self._patch_record(rec_index, o_off, self._encode_memo_ptr(0, o_len))
         after_dbf, after_memo = self.serialize()
         ptr_intent = ("%s/%s pointer" % (src_field, code_field)
                       if code_field else "%s pointer" % src_field)

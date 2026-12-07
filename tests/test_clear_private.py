@@ -18,6 +18,23 @@ def test_clear_events_and_dlls_forms():
         "CLEAR DLLS LIB1, LIB2"
 
 
+def test_clear_get_gets_and_screen_forms():
+    # VFP9 distinguishes 3-letter GET (0xc1) from 4-letter GETS (0xc2),
+    # and collapses SCREEN/SCREENS onto 0x26.
+    assert _source("0ec1") == "CLEAR GET"
+    assert _source("0ec2") == "CLEAR GETS"
+    assert _source("0e26") == "CLEAR SCREEN"
+
+
+@pytest.mark.parametrize(
+    "stream",
+    ["0ec100", "0ec103", "0ec1f70000", "0ec200", "0e2600", "0e2603", "0e99"],
+)
+def test_clear_keyword_trailing_and_unknown_bytes_fail_loudly(stream):
+    with pytest.raises(lifter.Unsupported, match="CLEAR trailing bytes"):
+        _source(stream, ["X"])
+
+
 def test_private_name_list_and_all_like_forms():
     assert _source("35f7000007f7010007f70200", ["PA", "PB", "PC"]) == \
         "PRIVATE PA, PB, PC"

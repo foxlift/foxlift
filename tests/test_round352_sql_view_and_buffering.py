@@ -24,12 +24,27 @@ def test_create_sql_view_bare_prompt_and_designer_forms() -> None:
     cases = [
         ("13c4", [], "CREATE SQL VIEW"),
         ("13c4cc", [], "CREATE SQL VIEW ?"),
+        ("13c4d2", [], "CREATE SQL VIEW REMOTE"),
+        ("13c4ccd2", [], "CREATE SQL VIEW ? REMOTE"),
+        ("13c4d1fb06006d79636f6e6e", ["MYCONN"], "CREATE SQL VIEW CONNECTION myconn"),
+        ("13c4d2d1fb06006d79636f6e6e", ["MYCONN"], "CREATE SQL VIEW REMOTE CONNECTION myconn"),
+        ("13c4ccd1fb06006d79636f6e6e", ["MYCONN"], "CREATE SQL VIEW ? CONNECTION myconn"),
+        (
+            "13c4ccd2d1fb06006d79636f6e6ec2",
+            ["MYCONN"],
+            "CREATE SQL VIEW ? REMOTE CONNECTION myconn SHARE",
+        ),
         ("13c4fb06006d7976696577", ["MYVIEW"], "CREATE SQL VIEW myview"),
         ("13c4fb06006d7976696577d2", ["MYVIEW"], "CREATE SQL VIEW myview REMOTE"),
         (
             "13c4fb06006d7976696577d1fb06006d79636f6e6e",
             ["MYVIEW", "MYCONN"],
             "CREATE SQL VIEW myview CONNECTION myconn",
+        ),
+        (
+            "13c4fb06006d7976696577d1fb01003fc2",
+            ["MYVIEW"],
+            "CREATE SQL VIEW myview CONNECTION ? SHARE",
         ),
         (
             "13c4fb06006d7976696577d2d1fb06006d79636f6e6e",
@@ -56,23 +71,105 @@ def test_create_sql_view_bare_prompt_and_designer_forms() -> None:
         assert L.statement_source(bytes.fromhex(hx), syms) == want
 
 
-def test_create_sql_view_invalid_forms_stay_refused() -> None:
-    # Trailing garbage behind bare `13 c4`, SHARE without CONNECTION,
-    # fc-group quoted/variable SQL VIEW designer names (`13 c4 fc ...`),
-    # and `.vue` CREATE VIEW <name> (`13 d6 ...`) stay loudly refused.
+def test_create_sql_view_quoted_and_expression_names() -> None:
+    cases = [
+        ("13c4fcd90300765f71", [], 'CREATE SQL VIEW "v_q"'),
+        ("13c4fcfb0400765f7371", [], "CREATE SQL VIEW 'v_sq'"),
+        ("13c4fcf7000003", ["LC_V"], "CREATE SQL VIEW (LC_V)"),
+        ("13c4fcf50df7000003", ["LC_V"], "CREATE SQL VIEW (m.LC_V)"),
+        ("13c4fcf40000f7010003", ["THIS", "CV"], "CREATE SQL VIEW (THIS.CV)"),
+        ("13c4fcf70000d9020076310603", ["LC_P"], 'CREATE SQL VIEW (LC_P + "v1")'),
+        ("13c4fcd9010061d901006206", [], 'CREATE SQL VIEW "a" + "b"'),
+        ("13c4fc43f700009b", ["LC_V"], "CREATE SQL VIEW ALLTRIM(LC_V)"),
+        ("13c4fcd90300765f71fdd2", [], 'CREATE SQL VIEW "v_q" REMOTE'),
+        ("13c4fcf7000003fdd2", ["LC_V"], "CREATE SQL VIEW (LC_V) REMOTE"),
+        (
+            "13c4fcd90300765f71fdd1fcd90300635f71",
+            [],
+            'CREATE SQL VIEW "v_q" CONNECTION "c_q"',
+        ),
+        (
+            "13c4fcfb0400765f7371fdd1fcfb0400635f7371",
+            [],
+            "CREATE SQL VIEW 'v_sq' CONNECTION 'c_sq'",
+        ),
+        (
+            "13c4fcf7000003fdd2d1fcf7010003fdc2",
+            ["LC_V", "LC_C"],
+            "CREATE SQL VIEW (LC_V) REMOTE CONNECTION (LC_C) SHARE",
+        ),
+        (
+            "13c4fcf7000003fd51fb100053454c454354202a2046524f4d207431",
+            ["LC_V"],
+            "CREATE SQL VIEW (LC_V) AS SELECT * FROM t1",
+        ),
+        (
+            "13c4fcd90300765f71fdd2d1fcd90300635f71fdc251fb100053454c454354202a2046524f4d207431",
+            [],
+            'CREATE SQL VIEW "v_q" REMOTE CONNECTION "c_q" SHARE AS SELECT * FROM t1',
+        ),
+        (
+            "13c4fb06006d7976696577d1fcf7010003fdc2",
+            ["MYVIEW", "LC_C"],
+            "CREATE SQL VIEW myview CONNECTION (LC_C) SHARE",
+        ),
+    ]
+    for hx, syms, want in cases:
+        assert L.statement_source(bytes.fromhex(hx), syms) == want
+
+
+def test_create_vue_view_native_forms() -> None:
+    cases = [
+        ("13d6cc", [], "CREATE VIEW ?"),
+        ("13d6fb05006d79767565", ["MYVUE"], "CREATE VIEW myvue"),
+        ("13d6fb09006d797675652e767565", ["MYVUE", "VUE"], "CREATE VIEW myvue.vue"),
+        ("13d6fb0e00646972315c6d797675652e767565", ["DIR1"], "CREATE VIEW dir1\\myvue.vue"),
+        ("13d6fcd90300765f71", [], 'CREATE VIEW "v_q"'),
+        ("13d6fcd90700765f712e767565", [], 'CREATE VIEW "v_q.vue"'),
+        ("13d6fcfb0400765f7371", [], "CREATE VIEW 'v_sq'"),
+        ("13d6fcf7000003", ["LC_V"], "CREATE VIEW (LC_V)"),
+        ("13d6fcf50df7000003", ["LC_V"], "CREATE VIEW (m.LC_V)"),
+        ("13d6fcf40000f7010003", ["THIS", "CV"], "CREATE VIEW (THIS.CV)"),
+        ("13d6fcf70000d904002e7675650603", ["LC_P"], 'CREATE VIEW (LC_P + ".vue")'),
+        ("13d6fcd9010061d904002e76756506", [], 'CREATE VIEW "a" + ".vue"'),
+        ("13d6fc43f700009b", ["LC_V"], "CREATE VIEW ALLTRIM(LC_V)"),
+    ]
+    for hx, syms, want in cases:
+        assert L.statement_source(bytes.fromhex(hx), syms) == want
+
+
+def test_create_sql_view_and_vue_invalid_forms_stay_refused() -> None:
+    # Malformed CREATE SQL VIEW (`13 c4`) and CREATE VIEW (`13 d6`) streams stay loudly refused.
     for hx, syms in [
+        # SHARE without CONNECTION
         ("13c4c2", []),
         ("13c4fb06006d7976696577c2", ["MYVIEW"]),
-        # CREATE SQL VIEW "v_q" / 'v_sq' / (lc_v) [REMOTE] [AS ...]
-        ("13c4fcd90300765f71", []),
-        ("13c4fcfb0400765f7371", []),
-        ("13c4fcf7000003", ["LC_V"]),
-        ("13c4fcd90300765f71fdd2", []),
-        ("13c4fcf7000003fdd2", ["LC_V"]),
-        ("13c4fcf7000003fd51fb100053454c454354202a2046524f4d207431", ["LC_V"]),
-        # CREATE VIEW "v_q" / (lc_v) compiles to distinct 0xd6 (.vue) subcode
-        ("13d6fcd90300765f71", []),
-        ("13d6fcf7000003", ["LC_V"]),
+        ("13c4fcd90300765f71fdc2", []),
+        ("13c4fcf7000003fdc2", ["LC_V"]),
+        # Ungrouped d9 name, empty bare fb name, bare unparenthesised Sym inside fc, truncated fc
+        ("13c4d90300765f71", []),
+        ("13c4fb0000", []),
+        ("13c4fb0300612062", []),
+        ("13c4fcf70000", ["LC_V"]),
+        ("13c4fc", []),
+        # Missing / malformed CONNECTION name, AS without view name, AS with missing query
+        ("13c4fb06006d7976696577d1", ["MYVIEW"]),
+        ("13c4fb06006d7976696577d1d90300635f71", ["MYVIEW"]),
+        ("13c4fb06006d7976696577d1fcf70100", ["MYVIEW", "LC_C"]),
+        ("13c451fb100053454c454354202a2046524f4d207431", []),
+        ("13c4cc51fb100053454c454354202a2046524f4d207431", []),
+        ("13c4fb06006d797669657751", ["MYVIEW"]),
+        # Malformed `.vue` CREATE VIEW (`13 d6`): bare 13 d6, ungrouped d9, empty/space fb,
+        # bare Sym inside fc, truncated fc, and any trailing bytes
+        ("13d6", []),
+        ("13d6d90300765f71", []),
+        ("13d6fb0000", []),
+        ("13d6fb0300612062", []),
+        ("13d6fcf70000", ["LC_V"]),
+        ("13d6fc", []),
+        ("13d6cc01", []),
+        ("13d6fb05006d79767565d2", ["MYVUE"]),
+        ("13d6fcd90300765f71fdd2", []),
     ]:
         with pytest.raises(L.Unsupported):
             L.statement_source(bytes.fromhex(hx), syms)

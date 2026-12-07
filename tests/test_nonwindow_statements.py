@@ -42,6 +42,25 @@ def test_sysvar_codesense_all_channels():
         L.statement_source(bytes.fromhex("54f7000010fced4c"), syms)
 
 
+def test_sysvar_tasklist_all_channels():
+    syms = ["X", "XPROC"]
+    assert L.statement_source(bytes.fromhex("54f7000010fced4a"), syms) == "X = _TASKLIST"
+    assert L.statement_source(
+        bytes.fromhex("54ed4a10fcfb0300616263"), syms
+    ) == "_TASKLIST = 'abc'"
+    assert L.statement_source(
+        bytes.fromhex("4afcfb0300616263fd28ed4a"), syms
+    ) == "STORE 'abc' TO _TASKLIST"
+    assert L.statement_source(bytes.fromhex("18fced4a03"), syms) == "DO (_TASKLIST)"
+    assert L.statement_source(bytes.fromhex("18f70100d1ed4a"), syms) == "DO XPROC WITH _TASKLIST"
+    assert L.statement_source(
+        bytes.fromhex("54f7000010fc4343ed4aead5eacd"), syms
+    ) == "X = ADDBS(JUSTPATH(_TASKLIST))"
+    for gap in ("2c", "2d", "4c", "5a", "ff"):
+        with pytest.raises(L.Unsupported, match="unmapped"):
+            L.statement_source(bytes.fromhex("54f7000010fced" + gap), syms)
+
+
 def test_add_object_protected_and_noinit():
     syms = ["O1", "CUSTOM", "O2", "O3", "O4", "O5", "P1", "O6", "P2", "O7", "O8"]
     assert L.statement_source(
@@ -195,3 +214,121 @@ def test_list_record_fields_off_scope_and_to_file():
         L.statement_source(bytes.fromhex("2b1f11f80302f70000"), syms)
     with pytest.raises(L.Unsupported, match="statement lead 0x2b trailing bytes"):
         L.statement_source(bytes.fromhex("2b2812fcf50df7020003fdf80300"), syms)
+
+
+def test_declare_dll_expression_and_quoted_function_and_alias():
+    # Authored VFP9 SP2 controls: DECLARE [ret] <func> IN <lib> [AS <alias>] [params]
+    # where <func>, <lib>, and <alias> each accept bare STR (fb) or fc-wrapped
+    # name-expressions / quoted strings (statement-final fd stripped on lib/alias).
+    syms = ["LCPROC", "LCLIB", "LCALIAS"]
+    assert L.statement_source(
+        bytes.fromhex("7cd1fcf7000003fd16fb08006b65726e656c3332"), syms
+    ) == "DECLARE INTEGER (LCPROC) IN kernel32"
+    assert L.statement_source(
+        bytes.fromhex("7cd1fcf7000003fd16fcf7010003"), syms
+    ) == "DECLARE INTEGER (LCPROC) IN (LCLIB)"
+    assert L.statement_source(
+        bytes.fromhex("7cfcf7000003fd16fb08006b65726e656c3332"), syms
+    ) == "DECLARE (LCPROC) IN kernel32"
+    assert L.statement_source(
+        bytes.fromhex("7cfcf7000003fd16fcf7010003"), syms
+    ) == "DECLARE (LCPROC) IN (LCLIB)"
+    assert L.statement_source(
+        bytes.fromhex("7cd1fcf50df7000003fd16fb08006b65726e656c3332"), syms
+    ) == "DECLARE INTEGER (m.LCPROC) IN kernel32"
+    assert L.statement_source(
+        bytes.fromhex("7cd1fcf70000f701000603fd16fb08006b65726e656c3332"),
+        ["LCPRE", "LCSUF"],
+    ) == "DECLARE INTEGER (LCPRE + LCSUF) IN kernel32"
+    assert L.statement_source(
+        bytes.fromhex("7cd1fcd90c004765745469636b436f756e74fd16fb08006b65726e656c3332"), []
+    ) == 'DECLARE INTEGER "GetTickCount" IN kernel32'
+    assert L.statement_source(
+        bytes.fromhex("7cd1fcfb0c004765745469636b436f756e74fd16fb08006b65726e656c3332"), []
+    ) == "DECLARE INTEGER 'GetTickCount' IN kernel32"
+    assert L.statement_source(
+        bytes.fromhex("7cfcd90c004765745469636b436f756e74fd16fb08006b65726e656c3332"), []
+    ) == 'DECLARE "GetTickCount" IN kernel32'
+    assert L.statement_source(
+        bytes.fromhex("7c0ffcf7000003fd16fb08006b65726e656c33320f"), syms
+    ) == "DECLARE DOUBLE (LCPROC) IN kernel32 DOUBLE"
+    assert L.statement_source(
+        bytes.fromhex("7c57fcf7000003fd16fb08006b65726e656c33325718"), syms
+    ) == "DECLARE SHORT (LCPROC) IN kernel32 SHORT @"
+    assert L.statement_source(
+        bytes.fromhex("7cd1fcf7000003fd16fcf7010003fdd107d618"), syms
+    ) == "DECLARE INTEGER (LCPROC) IN (LCLIB) INTEGER, STRING @"
+    assert L.statement_source(
+        bytes.fromhex("7cd1fcf7000003fd16fcf7010003fdd107"), syms
+    ) == "DECLARE INTEGER (LCPROC) IN (LCLIB) INTEGER,"
+    assert L.statement_source(
+        bytes.fromhex("7cd1fcf7000003fd16fcf7010003fd51fb07004d79416c696173d107d618"), syms
+    ) == "DECLARE INTEGER (LCPROC) IN (LCLIB) AS MyAlias INTEGER, STRING @"
+    # AS <alias> fc-wrapped forms (both statement-final stripped fd and followed by params)
+    assert L.statement_source(
+        bytes.fromhex("7cd1fb0c004765745469636b436f756e7416fb08006b65726e656c333251fcf7020003"),
+        syms,
+    ) == "DECLARE INTEGER GetTickCount IN kernel32 AS (LCALIAS)"
+    assert L.statement_source(
+        bytes.fromhex("7cd1fb0c004765745469636b436f756e7416fb08006b65726e656c333251fcf7020003fdd107d618"),
+        syms,
+    ) == "DECLARE INTEGER GetTickCount IN kernel32 AS (LCALIAS) INTEGER, STRING @"
+    assert L.statement_source(
+        bytes.fromhex("7cd1fb0c004765745469636b436f756e7416fb08006b65726e656c333251fcd906004d795469636b"),
+        [],
+    ) == 'DECLARE INTEGER GetTickCount IN kernel32 AS "MyTick"'
+    assert L.statement_source(
+        bytes.fromhex("7cd1fb0c004765745469636b436f756e7416fb08006b65726e656c333251fcfb06004d795469636b"),
+        [],
+    ) == "DECLARE INTEGER GetTickCount IN kernel32 AS 'MyTick'"
+    assert L.statement_source(
+        bytes.fromhex("7cd1fb0c004765745469636b436f756e7416fb08006b65726e656c333251fcd906004d795469636bfdd1"),
+        [],
+    ) == 'DECLARE INTEGER GetTickCount IN kernel32 AS "MyTick" INTEGER'
+    assert L.statement_source(
+        bytes.fromhex("7cd1fcf7000003fd16fcf7010003fd51fcf7020003"), syms
+    ) == "DECLARE INTEGER (LCPROC) IN (LCLIB) AS (LCALIAS)"
+    assert L.statement_source(
+        bytes.fromhex("7cfcf7000003fd16fcf7010003fd51fcf7020003"), syms
+    ) == "DECLARE (LCPROC) IN (LCLIB) AS (LCALIAS)"
+    assert L.statement_source(
+        bytes.fromhex("7cd1fcf7000003fd16fcf7010003fd51fcf7020003fdd107d618"), syms
+    ) == "DECLARE INTEGER (LCPROC) IN (LCLIB) AS (LCALIAS) INTEGER, STRING @"
+    assert L.statement_source(
+        bytes.fromhex(
+            "7cd1fcd90c004765745469636b436f756e74fd16"
+            "fcd90c006b65726e656c33322e646c6cfd51fcd906004d795469636b"
+        ),
+        [],
+    ) == 'DECLARE INTEGER "GetTickCount" IN "kernel32.dll" AS "MyTick"'
+    # Unparenthesized string concat expressions accepted by VFP9 in all three slots
+    assert L.statement_source(
+        bytes.fromhex("7cd1fcd9010061d901006206fd16fb08006b65726e656c3332"), []
+    ) == 'DECLARE INTEGER "a" + "b" IN kernel32'
+    assert L.statement_source(
+        bytes.fromhex("7cd1fb0300466f6f16fb08006b65726e656c333251fcd9010061d901006206"), []
+    ) == 'DECLARE INTEGER Foo IN kernel32 AS "a" + "b"'
+
+    # Malformed negatives stay loud Unsupported (never IndexError or silent drop)
+    with pytest.raises(L.Unsupported, match="DECLARE function name missing"):
+        L.statement_source(bytes.fromhex("7cd1fb05"), syms)
+    with pytest.raises(L.Unsupported, match="DECLARE function name truncated"):
+        L.statement_source(bytes.fromhex("7cd1fb05004142"), syms)
+    with pytest.raises(L.Unsupported, match="DECLARE function name unresolved"):
+        L.statement_source(bytes.fromhex("7cd1fcf7000003"), syms)
+    with pytest.raises(L.Unsupported, match="DECLARE function name unresolved"):
+        L.statement_source(bytes.fromhex("7cd1fcfd16fb01004c"), syms)
+    with pytest.raises(L.Unsupported, match="DECLARE library truncated"):
+        L.statement_source(bytes.fromhex("7cd1fb01004616fb05"), syms)
+    with pytest.raises(L.Unsupported, match="DECLARE alias missing"):
+        L.statement_source(bytes.fromhex("7cd1fb01004616fb01004c51fb05"), syms)
+    with pytest.raises(L.Unsupported, match="DECLARE alias truncated"):
+        L.statement_source(bytes.fromhex("7cd1fb01004616fb01004c51fb05004142"), syms)
+    with pytest.raises(L.Unsupported, match="DECLARE alias unresolved"):
+        L.statement_source(bytes.fromhex("7cd1fb01004616fb01004c51fcfd"), syms)
+    with pytest.raises(L.Unsupported):
+        L.statement_source(bytes.fromhex("7cd1fb01004616fb01004c51fcf7020003d1"), syms)
+    with pytest.raises(L.Unsupported, match="DECLARE alias unresolved"):
+        L.statement_source(bytes.fromhex("7cd1fb01004616fb01004c51fcf7020003f70100fd"), syms)
+    with pytest.raises(L.Unsupported, match="DECLARE alias missing"):
+        L.statement_source(bytes.fromhex("7cd1fb01004616fb01004c5107"), syms)

@@ -77,16 +77,15 @@ def test_activate_window_quoted_names():
 
 
 def test_window_quoted_name_negative_controls():
-    # Comma-separated window lists stay refused (unadopted).
-    with pytest.raises(lifter.Unsupported):
-        _lift("872cd9050057696e204107d9050057696e2042", [])
-    with pytest.raises(lifter.Unsupported):
-        _lift("742cd9050057696e204107d9050057696e2042", [])
-    # Truncated string operand in HIDE/ACTIVATE WINDOW stays refused.
+    # Truncated string operand and trailing comma in HIDE/ACTIVATE WINDOW stay refused.
     with pytest.raises(lifter.Unsupported):
         _lift("872cd905005769", [])
     with pytest.raises(lifter.Unsupported):
         _lift("742cd905005769", [])
+    with pytest.raises(lifter.Unsupported):
+        _lift("872cd9050057696e204107", [])
+    with pytest.raises(lifter.Unsupported):
+        _lift("742cd9050057696e204107", [])
 
 
 # ---------------------------------------------------------------------------

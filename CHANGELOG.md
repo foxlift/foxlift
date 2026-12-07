@@ -3,6 +3,16 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 1.0.0 — 2026-12-08
+
+- Rebuild a recovered project with `foxlift assemble --build-script`. The generated Visual FoxPro 9 script compiles recovered programs and design tables, then builds the application. It writes a build log, signals compile errors and preserves an existing application on failure.
+- Preserve embedded project and memo files when a program ships a project template. Keep the project's callable sections in their original order when a class starts with an empty method and has free procedures after it.
+- Verify named procedures with empty bodies and recognize empty programs compiled with or without debug line maps. Changed procedure names, missing sections and changed executable code still fail comparison.
+- Inspect COM class and interface identifiers in VFP DLLs and export the original embedded type libraries with `foxlift extract --typelib-out`. Use `assemble --com-target mtdll` to generate a native multithreaded COM build script. An explicit type library supplies the original server identities, method signatures and help strings, public property names and class order.
+- Read and update the memo fields in FoxPro 2.x tables that store their block numbers as decimal text. Project member names, report text and other memo contents are preserved when the table is rewritten.
+- Recover calculated fields and field-level options in `BROWSE` and `EDIT`, comma-separated window commands, more SQL view declarations, the native task-list variable, and DLL declarations that compute or quote a function name or alias. Recover additional folded decimal divisions with the compiler's recorded value, width and scale.
+- Recover legacy window color lists and footers, DOS color schemes and screen-area color settings.
+
 ## 0.9.16 — 2026-12-07
 
 - Inspect, extract and decompile VFP COM DLLs with a readable embedded application directory. These commands read the file directly without loading or registering the DLL.

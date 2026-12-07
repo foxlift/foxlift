@@ -515,6 +515,151 @@ def _synthesize_rational_fold(
     return None
 
 
+def _synthesize_decimal_div(
+    width: int, decimals: int, marked: bool, value: float, want_bits: str
+) -> str | None:
+    """General reduced-rational decimal-division preimage for `fa <w> <d> <double> [cc]` (r354).
+
+    Measured across 48 native VFP9 SP2 decimal-numerator divisions:
+      - Positive marked `N / Q` (`Q >= 2`, `d >= 1`): `fa <len(N)> <d> <double> cc`
+        regardless of `len(Q)` (e.g. `2083.333/2` -> `fa 08 03`, `01.44/508` ->
+        `fa 05 02`, `1.44/100000` -> `fa 04 02`).
+      - Negative marked `-N / Q`: `fa <len(N) + 1> <d> <double> cc`.
+      - Negative unmarked `-(N / Q)`: `fa <len(N) + 1> <d> <double>` (no `cc`).
+
+    Derives the reduced rational `p / q` of `abs(value) * 10**decimals` (bounded
+    to `q in [2, 100_000]`), formats `p` as a `decimals`-place token zero-padded
+    to the exact required width, and verifies both VFP9 decimal-parser invariance
+    (`float(s) == float(p) / scale == float(ip) + float(fp) / scale`) and exact
+    64-bit IEEE-754 bit equality before accepting.
+    """
+    if not (1 <= decimals <= 12 and 1 <= width <= 20):
+        return None
+    if value == 0.0:
+        return None
+    neg = value < 0.0
+    if not marked and not neg:
+        return None
+    need_len = width - (1 if neg else 0)
+    if need_len < decimals + 2:
+        return None
+    mag = -value if neg else value
+    scale = 10 ** decimals
+    int_digits_max = need_len - decimals - 1
+    # Bound magnitude BEFORE Fraction(mag) * scale so huge/tiny finite floats
+    # (1e308, 1e-308, sys.float_info.max) return None in O(1) without overflow.
+    if mag >= 10 ** int_digits_max or mag < 0.5 / (100_000 * scale):
+        return None
+    frac = (Fraction(mag) * scale).limit_denominator(100_000)
+    p, q = frac.numerator, frac.denominator
+    if q < 2 or p < 1 or p >= (1 << 53):
+        return None
+    ip, fp = divmod(p, scale)
+    raw_num = f"{ip}.{fp:0{decimals}d}"
+    if len(raw_num) > need_len:
+        return None
+    s_num = ("0" * (need_len - len(raw_num))) + raw_num
+    py_num = float(s_num)
+    if (float(p) / float(scale) != py_num
+            or (float(ip) + float(fp) / float(scale)) != py_num):
+        return None
+    got = (-py_num if neg else py_num) / float(q)
+    if bits_of(got) != want_bits:
+        return None
+    if not marked:
+        return f"-({s_num}/{q})"
+    return f"-{s_num}/{q}" if neg else f"{s_num}/{q}"
+
+
+def _synthesize_int_over_decimal_div(
+    width: int, decimals: int, marked: bool, value: float, want_bits: str
+) -> str | None:
+    """General integer-numerator / decimal-denominator preimage `A / B.dddd` (r357).
+
+    Measured across 18 native VFP9 SP2 integer/decimal divisions (`100/1.0500`,
+    `001/0.0105`, `1/0.0105`, `12/3.456`, `12/123.456`, `229/25.4`, `-100/1.0500`,
+    `-(100/1.0500)`):
+      - Positive marked `A / B` (`A >= 1`, `d(B) = d >= 1`):
+        `fa <max(len(A), len(str(int(mag)))) + d + 1> <d> <double> cc`.
+      - Negative marked `-A / B`: width increases by 1 (`cc` present).
+      - Negative unmarked `-(A / B)`: width increases by 1 (no `cc`).
+
+    Given reduced rational `p / q` of `abs(value)`, every representation
+    `A / (B_int / 10^d) = p / q` has `A = r * (p / gcd(p, 10^d))` and
+    `B_int = r * q * (10^d / gcd(p, 10^d))`. Tries bounded multipliers `r`
+    (preferring unpadded `A` first, then small multipliers) and verifies both
+    VFP9 decimal-parser invariance and exact 64-bit IEEE-754 bit equality.
+    """
+    if not (1 <= decimals <= 12 and 1 <= width <= 20):
+        return None
+    if value == 0.0 or value == int(value):
+        return None
+    neg = value < 0.0
+    if not marked and not neg:
+        return None
+    need_a_len = width - decimals - 1 - (1 if neg else 0)
+    if need_a_len < 1:
+        return None
+    mag = -value if neg else value
+    scale = 10 ** decimals
+    if mag >= 10 ** need_a_len or mag < 0.5 / (100_000 * scale):
+        return None
+    # When the direct `decimals`-place decimal literal already matches `want_bits`,
+    # leave it to plain `(<literal>)` emission rather than rewriting to a fraction.
+    if mag <= 10 ** 12 / scale + 1.0:
+        direct_dec = float(f"{mag:.{decimals}f}")
+        if bits_of(-direct_dec if neg else direct_dec) == want_bits:
+            return None
+    frac = Fraction(mag).limit_denominator(100_000)
+    p, q = frac.numerator, frac.denominator
+    if p < 1 or q < 1 or p >= (1 << 53):
+        return None
+    g = math.gcd(p, scale)
+    p_base = p // g
+    m_base = scale // g
+    max_a = (10 ** need_a_len) - 1
+    if p_base > max_a:
+        return None
+    max_r = max_a // p_base
+    cands: list[int] = []
+    seen: set[int] = set()
+    for r in (1, 2, 3, 4, 5, 8, 10, 16, 20, 25, 40, 50, 100, 125, 200, 250, 500, 1000):
+        if 1 <= r <= max_r and r not in seen:
+            seen.add(r)
+            cands.append(r)
+    for r in range(1, min(max_r, 32) + 1):
+        if r not in seen:
+            seen.add(r)
+            cands.append(r)
+    best_padded: str | None = None
+    for r in cands:
+        a = r * p_base
+        b_int = r * q * m_base
+        if b_int >= (1 << 53):
+            continue
+        b_ip, b_fp = divmod(b_int, scale)
+        s_den = f"{b_ip}.{b_fp:0{decimals}d}"
+        py_den = float(s_den)
+        if py_den == 0.0:
+            continue
+        if (float(b_int) / float(scale) != py_den
+                or (float(b_ip) + float(b_fp) / float(scale)) != py_den):
+            continue
+        got = (-float(a) if neg else float(a)) / py_den
+        if bits_of(got) != want_bits:
+            continue
+        s_a = f"{a:0{need_a_len}d}"
+        if not marked:
+            expr = f"-({s_a}/{s_den})"
+        else:
+            expr = f"-{s_a}/{s_den}" if neg else f"{s_a}/{s_den}"
+        if not s_a.startswith("0"):
+            return expr
+        if best_padded is None:
+            best_padded = expr
+    return best_padded
+
+
 def synthesize_float(width: int, decimals: int, marked: bool, value: float) -> str | None:
     """General algebraic preimage for constant-folded `fa <w> <d> <double> [cc]` literals (r342, r348).
 
@@ -543,7 +688,13 @@ def synthesize_float(width: int, decimals: int, marked: bool, value: float) -> s
             hit = _synthesize_decimal_ulp(width, decimals, v, want_bits)
             if hit is not None:
                 return hit
-        return _synthesize_rational_fold(width, decimals, marked, v, want_bits)
+        rational = _synthesize_rational_fold(width, decimals, marked, v, want_bits)
+        if rational is not None:
+            return rational
+        dec_div = _synthesize_decimal_div(width, decimals, marked, v, want_bits)
+        if dec_div is not None:
+            return dec_div
+        return _synthesize_int_over_decimal_div(width, decimals, marked, v, want_bits)
 
     if not marked:
         return _synthesize_rational_fold(width, 0, False, v, want_bits)

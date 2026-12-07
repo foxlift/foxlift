@@ -85,6 +85,8 @@ def test_negative_guards_and_table_priority():
     # Negative zero, unmarked positive, too-narrow decimal rational, out-of-range widths, non-finite return None.
     assert FP.synthesize_float(11, 0, True, -0.0) is None
     assert FP.synthesize_float(1, 0, False, 1 / 3) is None
+    assert FP.synthesize_float(4, 1, False, 1 / 3) is None
+    assert FP.synthesize_float(4, 1, True, 1 / 3) == "01.0/3"
     assert FP.synthesize_float(2, 1, True, 1 / 3) is None
     assert FP.synthesize_float(0, 0, True, 1 / 3) is None
     assert FP.synthesize_float(21, 0, True, 99.0) is None
