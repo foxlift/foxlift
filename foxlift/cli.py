@@ -32,7 +32,7 @@ def _package_version():
 def _detect_format(path):
     ext = path.suffix.lower()
     buf = path.read_bytes()
-    if ext == ".fxp" or buf[:4] in MAGICS:
+    if ext in (".fxp", ".mpx", ".qpx", ".spx") or buf[:4] in MAGICS:
         return "fxp", buf
     if ext in (".scx", ".vcx", ".frx", ".lbx"):
         return "table", buf
@@ -184,8 +184,11 @@ def _lift_module(m, mod_dir, meta, codec: str | None = None) -> tuple[bool, list
     if ok:
         try:
             src_lines = lifter.lift_program(m)
-        except lifter.Unsupported:
-            pass
+        except lifter.Unsupported as e:
+            ok = False
+            why = str(e).split("\n", 1)[0]
+            reasons.append(why)
+            meta["program_refused"] = why
 
     meta["lifted_sections"] = sum(1 for s in sections_meta if s.get("lifted"))
     meta["sections"] = sections_meta
@@ -256,8 +259,9 @@ def _decompile_table(path: Path, outdir: Path) -> _Tally:
         except ValueError as e:
             # A record whose OBJCODE does not parse is REPORTED, never dropped.
             mod_dir.mkdir(parents=True, exist_ok=True)
-            (mod_dir / "meta.json").write_text(json.dumps(
-                {"record": name, "parse_error": str(e)}, indent=2))
+            (mod_dir / "meta.json").write_text(
+                json.dumps({"record": name, "parse_error": str(e)}, indent=2),
+                encoding="utf-8")
             tally.parse_failures.append("record %s: %s" % (name, e))
             continue
         tally.modules += 1
@@ -298,14 +302,35 @@ def _split_name(name: str) -> tuple[str, str]:
     return (stem.lower(), "." + ext.lower()) if dot else (_basename(name).lower(), "")
 
 
-def _sidecar_of(app, entry):
-    """The memo entries that pair with table entry: same stem, the table's memo suffix.
+def _split_rel_path(name: str) -> tuple[str, str, str]:
+    """(dir_lower, stem_lower, suffix_lower) of a directory entry's normalized path."""
+    norm = name.replace("\\", "/")
+    if "/" in norm:
+        parent, base = norm.rsplit("/", 1)
+    else:
+        parent, base = "", norm
+    stem, dot, ext = base.rpartition(".")
+    if dot:
+        return parent.lower(), stem.lower(), "." + ext.lower()
+    return parent.lower(), base.lower(), ""
 
-    By name only, as the files pair on disk: col_x differs between a table and its memo in
-    5 of 1,030 measured pairs, and no measured APP holds two entries of one name.
+
+def _sidecar_of(app, entry):
+    """The memo entries that pair with table entry: same stem and memo suffix.
+
+    Matches by normalized directory + stem first so nested tables with the same
+    basename (e.g. forms/a/frm.scx and forms/b/frm.scx) pair uniquely with their
+    own sidecars; falls back to basename-only matching when no same-directory
+    sidecar exists.
     """
-    stem, suffix = _split_name(entry.name)
+    parent, stem, suffix = _split_rel_path(entry.name)
     want = foxdbf.MEMO_EXT[suffix]
+    exact = [
+        f for f in app.entries
+        if f is not entry and _split_rel_path(f.name) == (parent, stem, want)
+    ]
+    if exact:
+        return exact
     return [f for f in app.entries if f is not entry and _split_name(f.name) == (stem, want)]
 
 
@@ -446,7 +471,7 @@ def cmd_extract(args):
 
     path = Path(args.input)
     outdir = Path(args.outdir)
-    result = extract_container(path, outdir)
+    result = extract_container(path, outdir, overwrite=bool(getattr(args, "overwrite", False)))
     _emit(result, args.json)
     sys.exit(0 if result["landed"] == result["n_entries"] and not result["misses"] else 2)
 
@@ -480,6 +505,8 @@ def main():
     )
     p_e.add_argument("input", help="input .app or .exe")
     p_e.add_argument("-o", "--outdir", required=True, help="output directory")
+    p_e.add_argument("--overwrite", action="store_true",
+                     help="replace pre-existing files in output directory")
     p_e.add_argument("--json", action="store_true", help="JSON output")
 
     args = parser.parse_args()

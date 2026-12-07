@@ -60,7 +60,11 @@ BARE_BYREF = 0xEB                                                   # bare-bank 
 ASSIGN = 0x54      # 54 <lvalue> 10 <expr>                        (everywhere)
 STORE = 0x4A       # 4a fc <expr> fd 28 <target> [07 <target>]*
 PRINTQ = 0x02      # ?  : 02 <count-lit f8 03 N> <arg> [07 <arg>]*
-PRINT_AT_MARK = 0x05  # r276-printat: AT after the one counted ? argument
+PRINT_AT_MARK = 0x05       # r276-printat / r329-printat: AT <expr> on ? / ??
+PRINT_FUNC_MARK = 0xC0     # r329-printat: FUNCTION <expr> on ? / ??
+PRINT_PIC_MARK = 0xC2      # r329-printat: PICTURE <expr> on ? / ??
+PRINT_FONT_MARK = 0x40     # r329-printat: FONT <name>[, <size>[, <style>]] on ? / ??
+PRINT_STYLE_MARK = 0x41    # r329-printat: STYLE <expr> on ? / ??
 PRINTEE = 0x03     # ?? — same shape                               (f7_qm2)
 LOCAL = 0xAE       # ae <name> [07 <name>]*  ; typed adds 51 fb <len> <type>  (f8_typ)
 LPARAMS = 0xAF     # af <name> [07 <name>]*                       (f7_cal FUNCTION F(a,b))
@@ -625,19 +629,28 @@ CREATE_BANK = _prod.Bank(
         _prod.Clause(key="closer", scope=CREATE_FIELD, marks=(0x03,),
                      after=("width", "decimals"), required=True,
                      refusal="CREATE CURSOR field tail 0x%02x"),
-        # r54-cursornull: `0a d6` is NOT NULL and `d6` alone is NULL, one slot
-        # behind the type — behind the closer when the field is sized.
+        # r54-cursornull / r329-createddl: VFP9 canonical field-clause wire
+        # order (measured on VFP9 SP2 with all clauses present):
+        #   nullable (0a d6 | d6) -> default (0e) -> check (cd) [error (10)]
+        #   -> autoinc (d8) [nextvalue (d4) [step (c7)]]
+        #   -> primary_key (cb 17) | unique (d3) -> collate (6b)
+        #   -> references (c9) [ref_tag (ca)] -> nocptrans (bd).
         _prod.Clause(key="nullable", scope=CREATE_FIELD, marks=(0x0A, 0xD6),
                      word="NOT NULL", order=20),
         _prod.Clause(key="nullable", scope=CREATE_FIELD, marks=(0xD6,),
                      word="NULL", order=20),
-        # r75b-autoinc (324 generated rows): AUTOINC is `d8` ALONE, behind the
-        # nullability slot and behind the size closer. `NEXTVALUE n` is
-        # `d4 fc<n>fd` behind it and `STEP n` is `c7 fc<n>fd` behind that, each
-        # optional. NEXTVALUE without AUTOINC and STEP without NEXTVALUE are
-        # compiler refusals, which is what `after` says. The compiler admits
-        # AUTOINC on every type letter — C and N compile as readily as I — so
-        # the table says nothing about type letters.
+        _prod.Clause(key="default", scope=CREATE_FIELD, marks=(0x0E,),
+                     operand=_prod.GROUP, word="DEFAULT %(default)s",
+                     order=25,
+                     refusal="CREATE CURSOR DEFAULT value unresolved"),
+        _prod.Clause(key="check", scope=CREATE_FIELD, marks=(0xCD,),
+                     operand=_prod.GROUP, word="CHECK %(check)s",
+                     order=27,
+                     refusal="CREATE CURSOR CHECK value unresolved"),
+        _prod.Clause(key="error", scope=CREATE_FIELD, marks=(0x10,),
+                     operand=_prod.GROUP, word="ERROR %(error)s",
+                     order=28, after=("check",),
+                     refusal="CREATE CURSOR ERROR value unresolved"),
         _prod.Clause(key="autoinc", scope=CREATE_FIELD, marks=(0xD8,),
                      word="AUTOINC", order=30),
         _prod.Clause(key="nextvalue", scope=CREATE_FIELD, marks=(0xD4,),
@@ -650,39 +663,25 @@ CREATE_BANK = _prod.Bank(
                      word="STEP %(step)s", order=32,
                      after=("nextvalue",),
                      refusal="CREATE CURSOR AUTOINC shape"),
-        # r88-tailbd (226 generated rows): NOCPTRANS is a bare `bd` behind
-        # the field, on every measured type letter (M, C, I), at every list
-        # position, under both verbs. VFP9 canonicalises both source orders
-        # to the nullability first (`M NOT NULL NOCPTRANS` and
-        # `M NOCPTRANS NOT NULL` compile to the same bytes), so the word
-        # rides behind the nullable slot. Its order against the AUTOINC
-        # chain is unmeasured — no matrix row carries both — so it sits
-        # after `step` and moves if a later matrix says otherwise.
-        _prod.Clause(key="nocptrans", scope=CREATE_FIELD, marks=(0xBD,),
-                     word="NOCPTRANS", order=33),
-        # r88-tail0e (252 generated rows): DEFAULT is `0e` plus a group
-        # holding one expression — a literal, NULL, an arithmetic fold, a
-        # memvar or a call (`SYS(2015)` compiles to the corpus's own
-        # `0e fc 43 f904df07 5d fd`) — behind any field shape, sized or
-        # not, at every list position, under both verbs. Both source
-        # orders canonicalise to the nullability first. A bare DEFAULT
-        # with no operand is a compiler refusal. Its order against the
-        # AUTOINC chain and the NOCPTRANS row is unmeasured — no matrix
-        # row carries both — so it sits after them and moves if a later
-        # matrix says otherwise.
-        _prod.Clause(key="default", scope=CREATE_FIELD, marks=(0x0E,),
-                     operand=_prod.GROUP, word="DEFAULT %(default)s",
-                     order=34,
-                     refusal="CREATE CURSOR DEFAULT value unresolved"),
-        # r317-unique: UNIQUE is a bare `d3` behind the field, under both
-        # verbs, behind the size closer or the bare type, behind the
-        # nullability slot, AUTOINC and DEFAULT (oracle round317_cells
-        # c01, c04, c08, c10-c15, c18-c20). It sits ahead of NOCPTRANS on
-        # the wire (c09), which this list, NOCPTRANS ahead of DEFAULT, cannot
-        # say, so that pair keeps its refusal. PRIMARY KEY (cb 17), CHECK
-        # (cd) and REFERENCES (c9) stay refused.
+        _prod.Clause(key="primary_key", scope=CREATE_FIELD,
+                     marks=(0xCB, 0x17), word="PRIMARY KEY", order=35),
         _prod.Clause(key="unique", scope=CREATE_FIELD, marks=(0xD3,),
                      word="UNIQUE", order=35),
+        _prod.Clause(key="collate", scope=CREATE_FIELD, marks=(0x6B,),
+                     operand=_prod.GROUP, word="COLLATE %(collate)s",
+                     order=36,
+                     refusal="CREATE CURSOR COLLATE value unresolved"),
+        _prod.Clause(key="references", scope=CREATE_FIELD, marks=(0xC9,),
+                     operand=_prod.NAMED, operand_name="ref_target",
+                     word="REFERENCES %(references)s", order=37,
+                     refusal="CREATE CURSOR REFERENCES target unresolved"),
+        _prod.Clause(key="ref_tag", scope=CREATE_FIELD, marks=(0xCA,),
+                     operand=_prod.NAMED, operand_name="ref_target",
+                     word="TAG %(ref_tag)s", order=38,
+                     after=("references",),
+                     refusal="CREATE CURSOR REFERENCES TAG unresolved"),
+        _prod.Clause(key="nocptrans", scope=CREATE_FIELD, marks=(0xBD,),
+                     word="NOCPTRANS", order=40),
     ),
 )
 
@@ -790,10 +789,14 @@ DROP_LEAD = 0x6A         # DROP TABLE 31 / DROP VIEW c4
 SQL_SET_MARK = 0xCA      # the SET mark; the same ca INDEX TAG spends
 SQL_WHERE_MARK = 0xC6    # the WHERE mark SELECT-SQL's own WHERE carries
 DROP_KINDS = {0x31: "TABLE", 0xC4: "VIEW"}
-# ALTER TABLE's keyword slot behind the table name. Constraint DROPs
-# (c2 cd CHECK, c2 cb PRIMARY KEY, …) put something other than d5
-# behind the keyword and stay refused. DROP's column slot is bare.
-ALTER_TABLE_KEYWORDS = {0xC0: "ADD", 0xBC: "ALTER", 0xC2: "DROP"}
+# r329-alterddl: ALTER TABLE's full keyword bank behind the table name.
+ALTER_TABLE_KEYWORDS = {
+    0xC0: "ADD",
+    0xBC: "ALTER",
+    0xC2: "DROP",
+    0xBF: "RENAME",
+    0xCA: "SET",
+}
 ALTER_TABLE_BARE_KEYWORDS = frozenset({"DROP"})
 
 # r50-leadsweep — the data-command bank. Each verb's clause bytes are the
@@ -1067,10 +1070,10 @@ SET_NAME_VALUE_IDS = {
 # name spelling round-trips, so the id keeps its place in the bank and only
 # its GROUPED operand stays refused (r52-setvalue, referee-verified).
 SET_NAME_ONLY_IDS = frozenset({0x5C})
-# ADDITIVE (trailing 01) on PATH/PROCEDURE/LIBRARY/CLASSLIB (r52) and on
-# ALTERNATE/PRINTER/COVERAGE (r71-additive). TEXTMERGE TO-file and TO MEMVAR
-# also spend it. A trailing 01 behind any other id stays Unsupported.
-SET_ADDITIVE_IDS = frozenset({0x01, 0x29, 0x2A, 0x2B, 0x62, 0x7E, 0x86})
+# ADDITIVE (trailing 01) on PATH/PROCEDURE/LIBRARY/CLASSLIB (r52), on
+# ALTERNATE/PRINTER/COVERAGE (r71-additive), and on INDEX (r329-setproclist).
+# TEXTMERGE TO-file and TO MEMVAR also spend it.
+SET_ADDITIVE_IDS = frozenset({0x01, 0x21, 0x29, 0x2A, 0x2B, 0x62, 0x7E, 0x86})
 SET_ADDITIVE_MARK = 0x01   # clause byte 'ADDITIVE' (CMD_SWEEP: same byte as
                            # RESTORE FROM ADDITIVE)
 # SET CLASSLIB clause marks — ORACLE-MEASURED r71-classlib. After the TO
@@ -1184,6 +1187,16 @@ SET_NOTIFY_CURSOR_MARK = 0xBD
 MENU_POPUP_IDS = {0x02: "_MSYSMENU", 0x23: "_MFILE", 0x39: "_MEDIT",
                   0x70: "_MPROG", 0x7D: "_MWINDOW", 0x8E: "_MVIEW",
                   0x90: "_MTOOLS"}
+# r329-onselforeach: system menu pad IDs behind `ec` (measured on VFP9 SP2).
+MENU_PAD_IDS = {
+    0x03: "_MSM_SYSTM",
+    0x04: "_MSM_FILE",
+    0x05: "_MSM_EDIT",
+    0x08: "_MSM_PROG",
+    0x09: "_MSM_WINDO",
+    0x0A: "_MSM_VIEW",
+    0x0B: "_MSM_TOOLS",
+}
 
 # r76-external: EXTERNAL's whole kind table, twelve keyword bytes measured in
 # one matrix — the nine the language documents, plus CLASS, LIBRARY and TABLE.
@@ -1219,6 +1232,35 @@ AT_RANGE_MARK = 0xC7  # RANGE <lo> 07 <hi> behind SIZE (r237-atfont;
 AT_VALID_MARK = 0x2A  # VALID <expr> behind the GET walk (r239-atvalid, r286-atvalidnopic).
                       # LABEL lead, READ's VALID and SET PRINTER elsewhere —
                       # position decides.
+AT_EDIT_MARK = 0x34   # EDIT <var> under lead 0x04 (r328-atgetedit).
+AT_BOX_MARK = 0x37    # 4-coord `@ r1, c1, r2, c2 BOX [<str>]` (r328-attobox).
+AT_PROMPT_MARK = 0x22 # `@ r, c PROMPT <expr> [MESSAGE] [COLOR]` (r328-attobox).
+AT_MENU_MARK = 0x1C   # `@ r, c MENU <arr>, <n>[, <m>] [TITLE] [SHADOW]` (r328-attobox).
+AT_MENU_TITLE_MARK = 0x27   # TITLE <expr> behind `@ ... MENU` (r328-attobox).
+AT_MENU_SHADOW_MARK = 0xCF  # SHADOW behind `@ ... MENU` (r328-attobox).
+AT_FILL_MARK = 0xD6   # FILL ahead of TO under lead 0x04 (r328-attobox).
+AT_DOUBLE_MARK = 0x0F # DOUBLE behind `@ ... TO` (r328-attobox).
+AT_PANEL_MARK = 0xD0  # PANEL behind `@ ... TO` (r328-attobox).
+AT_NONE_MARK = 0xCB   # NONE behind `@ ... TO` (r328-attobox).
+AT_PEN_MARK = 0x43    # PEN <n>[, <s>] behind `@ ... TO` (r328-attobox).
+AT_PATTERN_MARK = 0x44  # PATTERN <n> behind `@ ... TO` (r328-attobox).
+AT_FUNCTION_MARK = 0xC0 # FUNCTION <expr> behind SAY/GET/EDIT (r328-atsay/atgetedit).
+AT_ISOMETRIC_MARK = 0xC5 # ISOMETRIC behind SAY BITMAP (r328-atsay).
+AT_CENTER_MARK = 0xBD   # CENTER behind SAY BITMAP (r328-atsay).
+AT_VERB_MARK = 0xD2     # VERB <expr> behind SAY (r328-atsay).
+AT_FROM_MARK = 0x15     # FROM <arr> behind GET (r328-atgetedit).
+AT_POPUP_MARK = 0xC6    # POPUP <name> behind GET (r328-atgetedit).
+AT_ENABLE_MARK = 0xD6   # ENABLE behind GET/EDIT (r328-atgetedit).
+AT_DISABLE_MARK = 0xBF  # DISABLE behind GET/EDIT (r328-atgetedit).
+AT_SPINNER_MARK = 0xBE  # SPINNER <step>[, <lo>[, <hi>]] behind GET (r328-atgetedit).
+AT_SCROLL_MARK = 0xCE   # SCROLL behind EDIT (r328-atgetedit).
+AT_TAB_MARK = 0xC4      # TAB behind EDIT (r328-atgetedit).
+AT_NOMODIFY_MARK = 0xC5 # NOMODIFY/NOEDIT behind EDIT (r328-atgetedit).
+AT_WHEN_MARK = 0xD2     # WHEN <expr> behind GET/EDIT (r328-atgetedit).
+AT_MESSAGE_MARK = 0x1D  # MESSAGE <expr> behind GET/EDIT/PROMPT (r328-atgetedit).
+AT_ERROR_MARK = 0x10    # ERROR <expr> behind GET/EDIT (r328-atgetedit).
+AT_OPEN_MARK = 0xD1     # OPEN WINDOW <win> lead byte (`d1 2c`) behind GET (r328-atgetedit).
+AT_WINDOW_MARK = 0x2C   # OPEN WINDOW <win> second byte (`d1 2c`) behind GET (r328-atgetedit).
 
 SET_SYSMENU_ID = 0x59
 SET_SYSMENU_AUTOMATIC_MARK = 0xBC
@@ -1867,17 +1909,17 @@ MEASURED_LOCAL_GROUP_CLOSERS = {
                     # raw-equal to _reports.vcx::_output #10 modulo symbol index)
                     # and 'qq = WONTOP("w1")' -> 54f7000010fc43d902007731be (f28).
                     # Name read from the generated registry at point of use.
-    # r49-valsweep: the window-metric quartet, compiled side by side —
-    # 'x = WLROW("w")' -> 43 d9…w c9, and WLCOL c8, WROWS b7, WCOLS b6. WLROW
-    # and WCOLS already had gates; these two are their neighbours, and only the
-    # one-argument spelling is measured.
-    0xC8: (1, 1),   # WLCOL
-    0xB7: (1, 1),   # WROWS
+    # r49-valsweep / r328-closerarity: the window-metric quartet, compiled side
+    # by side — WLCOL (c8) and WROWS (b7) both compile at 0 and 1 arguments on
+    # VFP9 SP2 (oracle round328_cells a01-a04, a08-a10; 2 args is b4).
+    0xC8: (0, 1),   # WLCOL
+    0xB7: (0, 1),   # WROWS
     0xC0: (0, 1),   # WVISIBLE — r43-class: 'x = WVISIBLE()' -> 43 c0;
                     # 'x = WVISIBLE('trace')' -> 43 fb… c0. Two args unmeasured.
-    0x85: (0, 1),   # PROMPT — r43-prompt: 'x = PROMPT()' -> 43 85;
-                    # 'x = PROMPT(1)' -> 43 f8 1 85. Statement lead 0x85 is
-                    # ENDFOR; expression closer is PROMPT. Two args unmeasured.
+    0x85: (0, 2),   # PROMPT — r43-prompt / r328-closerarity: PROMPT(),
+                    # PROMPT(1), PROMPT(1, 2) compile (oracle round328_cells
+                    # a05-a07, a11; 3 args is b4). Statement lead 0x85 is
+                    # ENDFOR; expression closer is PROMPT.
     0x9F: (1, 2),   # RELATION — r36 mined (1,1); r63-arity widens: RELATION()
                     # too-few, RELATION(n) and RELATION(n, alias) compile,
                     # 3 args too-many. Name from the generated registry.
@@ -2391,6 +2433,7 @@ DEFINE_POPUP_CLAUSES = (
     (DEFINE_WIN_TITLE, "group", "TITLE"),
     (WIN_SCHEME_MARK[0], "scheme", "COLOR SCHEME"),
     (POPUP_SHADOW_MARK, "flag", "SHADOW"),
+    (PAD_MARK_CLAUSE, "group", "MARK"),  # r334-genmenu: MARK <expr> sits between SHADOW and MARGIN
     (POPUP_MARGIN_MARK, "flag", "MARGIN"),
     (POPUP_IN_MARK, "name", "IN"),
     (POPUP_RELATIVE_MARK, "flag", "RELATIVE"),

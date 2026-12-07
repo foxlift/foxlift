@@ -12,21 +12,52 @@ from foxlift.container import ACCEPTED_MAGICS
 MEMO_EXT = {".scx": ".sct", ".vcx": ".vct", ".frx": ".frt", ".mnx": ".mnt",
             ".dbf": ".fpt", ".lbx": ".lbt", ".pjx": ".pjt"}
 
-# Code-page mark at byte 29 of the DBF header. Only the three marks every xBase tool agrees on
-# are mapped; anything else falls back to latin-1, which preserves bytes 1:1 but not semantics.
-# The public corpus is dominated by mark 0x7a (82% of records) INFERRED from corpus decode quality (gbk decodes valid Chinese; latin1 does not) —
-# oracle CPCURRENT()/CPDBF() measurement still pending.
+# Code-page mark at byte 29 of the DBF header — oracle-verified via VFP9 SP2
+# CREATE TABLE ... CODEPAGE = <n> and CPDBF(). Unmapped marks (and VFP DOS
+# pages 620/895 without Python stdlib codecs) fall back to latin-1, which
+# preserves bytes 1:1.
 CODE_PAGE_MARKS = {
-    0x00: None,      # no code page information
-    0x01: "cp437",   # US MS-DOS
-    0x02: "cp850",   # International MS-DOS
-    0x03: "cp1252",  # Windows ANSI
-    0x7a: "gbk",     # Simplified Chinese GB2312/GBK (inferred from corpus decode quality; oracle CPCURRENT() PENDING)
-    0xc8: "cp1250",  # INFERRED from common xBase tables, not oracle-verified
+    0x00: None,            # no code page information
+    0x01: "cp437",         # 437: US MS-DOS
+    0x02: "cp850",         # 850: International MS-DOS
+    0x03: "cp1252",        # 1252: Windows ANSI
+    0x04: "mac_roman",     # 10000: Standard Macintosh
+    0x64: "cp852",         # 852: Eastern European MS-DOS
+    0x65: "cp866",         # 866: Russian MS-DOS
+    0x66: "cp865",         # 865: Nordic MS-DOS
+    0x67: "cp861",         # 861: Icelandic MS-DOS
+    0x6A: "cp737",         # 737: Greek MS-DOS
+    0x6B: "cp857",         # 857: Turkish MS-DOS
+    0x6C: "cp863",         # 863: French-Canadian MS-DOS
+    0x78: "cp950",         # 950: Traditional Chinese (Big5)
+    0x79: "cp949",         # 949: Korean
+    0x7A: "gbk",           # 936: Simplified Chinese (GBK)
+    0x7B: "cp932",         # 932: Japanese (Shift-JIS)
+    0x7C: "cp874",         # 874: Thai
+    0x96: "mac_cyrillic",  # 10007: Russian Macintosh
+    0x97: "mac_latin2",    # 10029: Eastern European Macintosh
+    0x98: "mac_greek",     # 10006: Greek Macintosh
+    0xC8: "cp1250",        # 1250: Eastern European Windows
+    0xC9: "cp1251",        # 1251: Cyrillic Windows
+    0xCA: "cp1254",        # 1254: Turkish Windows
+    0xCB: "cp1253",        # 1253: Greek Windows
+    0xCC: "cp1257",        # 1257: Baltic Windows
 }
 
 
-def decode_text(raw: bytes, mark: int | None) -> str:
+# Subset mapped when build/benchmark.json and build/benchmark2.json were frozen;
+# objcode_records keeps this set so frozen pair_id source digests stay stable.
+_FREEZE_CODE_PAGE_MARKS = {
+    0x00: None,
+    0x01: "cp437",
+    0x02: "cp850",
+    0x03: "cp1252",
+    0x7A: "gbk",
+    0xC8: "cp1250",
+}
+
+
+def decode_text(raw: bytes, mark: int | None, *, marks: dict | None = None) -> str:
     """Decode table/memo text honouring the declared code page when it is known.
 
     A declared-codec failure falls back to latin-1: bytes stay 1:1 — so verbatim
@@ -37,7 +68,8 @@ def decode_text(raw: bytes, mark: int | None) -> str:
     objcode_records raise mid-table and the freeze dropped ALL their records
     (5,802 development pairs vs the 5,893 the published phase-2 sample drew from).
     """
-    codec = CODE_PAGE_MARKS.get(mark if mark is not None else 0)
+    table_marks = CODE_PAGE_MARKS if marks is None else marks
+    codec = table_marks.get(mark if mark is not None else 0)
     if codec:
         try:
             return raw.decode(codec)
@@ -348,40 +380,64 @@ class Table:
         self.memo = (self.memo_bytes, self.memo_block_size)
         return True
 
-    def reconstruct_methods(self, rec_index: int, methods: bytes,
-                            clear_objcode: bool = True) -> list[dict]:
-        """Replace METHODS for one record; optionally zero the OBJCODE pointer.
+    def reconstruct_code_field(
+        self,
+        rec_index: int,
+        src_field: str,
+        source: bytes,
+        code_field: str | None = None,
+    ) -> list[dict]:
+        """Replace one source memo field (METHODS or TAG); optionally zero its code pointer.
 
-        Same-length METHODS overwrite the payload in place. A length change
-        appends new memo blocks and retargets the pointer; the old block stays.
-        OBJCODE is cleared by writing a zero pointer — the old OBJCODE block
-        is left in the sidecar. Returned intents name every mutated range.
+        Same-length payloads overwrite in place. A length change appends new
+        memo blocks and retargets the pointer; the old block stays. When
+        code_field is set (OBJCODE or TAG2), its pointer is zeroed while the
+        old block stays in the sidecar. Returned intents name every mutated range.
         """
         intents: list[dict] = []
         before_dbf, before_memo = self.serialize()
-        m_off, m_len = self.field_offset("METHODS")
+        m_off, m_len = self.field_offset(src_field)
         rec = self.record_bytes[rec_index]
         old_ptr = struct.unpack_from("<I", rec, m_off)[0] if m_len >= 4 else 0
-        if not self._overwrite_memo_same_length(old_ptr, methods):
-            new_ptr = self._append_memo(methods, typ=1)
+        if not self._overwrite_memo_same_length(old_ptr, source):
+            new_ptr = self._append_memo(source, typ=1)
             self._patch_record(rec_index, m_off, struct.pack("<I", new_ptr))
-        if clear_objcode:
-            o_off, o_len = self.field_offset("OBJCODE")
+        if code_field:
+            o_off, o_len = self.field_offset(code_field)
             if o_len >= 4:
                 self._patch_record(rec_index, o_off, struct.pack("<I", 0))
         after_dbf, after_memo = self.serialize()
+        ptr_intent = ("%s/%s pointer" % (src_field, code_field)
+                      if code_field else "%s pointer" % src_field)
+        memo_intent = "%s payload or next-free" % src_field
         for start, end in changed_ranges(before_dbf, after_dbf):
             intents.append({"file": "table", "start": start, "end": end,
-                            "intent": "METHODS/OBJCODE pointer"})
+                            "intent": ptr_intent})
         if before_memo is not None and after_memo is not None:
             for start, end in changed_ranges(before_memo, after_memo):
                 intents.append({"file": "memo", "start": start, "end": end,
-                                "intent": "METHODS payload or next-free"})
+                                "intent": memo_intent})
         elif before_memo != after_memo:
             intents.append({"file": "memo", "start": 0,
                             "end": len(after_memo or b""),
-                            "intent": "METHODS payload or next-free"})
+                            "intent": memo_intent})
         return intents
+
+    def reconstruct_methods(self, rec_index: int, methods: bytes,
+                            clear_objcode: bool = True) -> list[dict]:
+        """Replace METHODS for one record; optionally zero the OBJCODE pointer."""
+        return self.reconstruct_code_field(
+            rec_index, "METHODS", methods,
+            code_field="OBJCODE" if clear_objcode else None,
+        )
+
+    def reconstruct_tag(self, rec_index: int, tag: bytes,
+                        clear_tag2: bool = True) -> list[dict]:
+        """Replace TAG for one report/label DataEnvironment record; optionally zero TAG2."""
+        return self.reconstruct_code_field(
+            rec_index, "TAG", tag,
+            code_field="TAG2" if clear_tag2 else None,
+        )
 
 
 def write_table(table: Table, path: Path) -> None:
@@ -452,5 +508,7 @@ def objcode_records(path: Path):
             continue
         src, code = row.get("METHODS", b""), row.get("OBJCODE", b"")
         if src or code:
-            yield (decode_text(row.get("OBJNAME", b""), t.code_page_mark).strip(),
-                   decode_text(src, t.code_page_mark), code)
+            yield (decode_text(row.get("OBJNAME", b""), t.code_page_mark,
+                               marks=_FREEZE_CODE_PAGE_MARKS).strip(),
+                   decode_text(src, t.code_page_mark,
+                               marks=_FREEZE_CODE_PAGE_MARKS), code)

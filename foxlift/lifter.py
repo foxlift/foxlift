@@ -614,33 +614,33 @@ class CopyStmt:
 
 @dataclass
 class AtCommand:
-    """`@ <row>, <col> [CLEAR] [TO <row2>, <col2>] [SAY <expr> [BITMAP [STRETCH]]
-    [GET <var> [DEFAULT <expr>] [FONT <name>[, <size>]] [STYLE <expr>]
-    [SIZE <r>, <c>[, <n>]] [RANGE <lo>, <hi>]] [PICTURE <pic>] [VALID <expr>]]
-    [COLOR <spec>]`
-    — lead 0x04 (r49-valsweep; r116 COLOR; r145 CLEAR; r221 BITMAP/STRETCH;
-    r237 GET bank; r239 VALID).
-    Row and column are two fc groups joined by 07; CLEAR is the operandless
-    0x0c mark immediately behind the col group's fd; the box form's second
-    corner rides the same 28 TO mark every other command uses, SAY is c4
-    with the GET bank's c1 and PICTURE's c2 behind it, and COLOR is 0d
-    between the pair and SAY (letter-code `f8 03 <byte>`, SCHEME `4e`, RGB
-    `42`, or a string). The GET bank wires in the one canonical order GET,
-    DEFAULT 0e, FONT 40, STYLE 41, SIZE d3, RANGE c7. VALID is 0x2a behind
-    the GET walk's PICTURE, or behind the GET bank when there is none. The
-    final group's fd is reader-stripped as usual."""
+    """`@ <row>, <col> ...` — lead 0x04 (r49-valsweep; r116 COLOR; r145 CLEAR;
+    r221 BITMAP/STRETCH; r237 GET bank; r239 VALID; r328 full legacy clauses).
+    Covers CLEAR, FILL, TO (with STYLE/PATTERN/PEN/DOUBLE/PANEL/NONE/border),
+    4-coord BOX, PROMPT, MENU, SAY (with BITMAP/FONT/STYLE/SIZE/ISOMETRIC/
+    STRETCH/CENTER/VERB/FUNCTION/PICTURE), GET (0xc1) and EDIT (0x34) banks
+    (with DEFAULT/COLOR/FONT/STYLE/SIZE/FROM/RANGE/POPUP/FUNCTION/PICTURE/
+    ENABLE/DISABLE/SCROLL/TAB/NOMODIFY/SPINNER/VALID/WHEN/MESSAGE/ERROR/
+    OPEN WINDOW) plus symbol-table source-order recovery for GET/EDIT clauses."""
     row: object
     col: object
-    corner: tuple | None = None     # (row2, col2) for the box form
+    corner: tuple | None = None     # (row2, col2) for TO / 4-coord BOX
     say: object = None
     picture: object = None
-    color: object | None = None  # r116: ("code", n) | ("scheme", e) | ("rgb", r, g, b) | ("expr", e)
-    clear: bool = False  # r145-atclear: operandless 0x0c after the col group
-    bitmap: bool = False  # r221-atbitmap: 0xd1 SAY BITMAP behind the SAY group
-    stretch: bool = False  # r221-atbitmap: 0xc8 STRETCH behind BITMAP
-    get: object = None  # r237-atfont: (var, default, font, style, size, range)
-                        # past the c1 mark; var is the bare-f7 symbol name
-    valid: object = None  # r239-atvalid: the 0x2a expression behind PICTURE
+    color: object | None = None
+    clear: bool = False
+    bitmap: bool = False
+    stretch: bool = False
+    get: object = None
+    valid: object = None
+    fill: bool = False
+    box_tail: list | None = None
+    box_4coord: tuple | None = None  # (has_str, expr_or_None)
+    prompt: tuple | None = None      # (expr, message_or_None)
+    menu: tuple | None = None        # (arr_name, n, m_or_None, title_or_None, shadow)
+    say_clauses: list | None = None  # ordered SAY sub-clauses
+    edit: bool = False               # True for 0x34 EDIT, False for 0xc1 GET
+    get_clauses: list | None = None  # [(sym_idx_or_None, rendered_clause), ...]
 
 
 @dataclass
@@ -1919,6 +1919,7 @@ class Print:
     args: list
     at: object = None   # r276-printat: the AT column, when the tail is one decimal
     arg_at: dict = field(default_factory=dict)  # r317-printat: AT behind arg i
+    arg_clauses: dict = field(default_factory=dict)  # r329-printat: per-arg clauses
 
 
 @dataclass
@@ -9235,11 +9236,68 @@ def _emit_at_color_code(n: int) -> str:
     fg, bg = n & 0x0F, (n >> 4) & 0x0F
     if bg == 0:
         return _at_color_name(fg)
-    return "%s/%s" % (_at_color_name(fg), _at_color_name(bg))
+    # r328-atcolor: bit 3 of the background nibble (0x80) is `*` (blink/bright
+    # bg), not `+` (`+` sets foreground bit 0x08 even after `/`).
+    bg_name = _AT_COLOR_NAMES[bg & 7] + ("*" if bg & 8 else "")
+    return "%s/%s" % (_at_color_name(fg), bg_name)
+
+
+def _emit_at_color(color) -> str:
+    kind = color[0]
+    if kind == "code":
+        return "COLOR %s" % _emit_at_color_code(color[1])
+    if kind == "scheme":
+        return "COLOR SCHEME %s" % _emit(color[1])
+    if kind == "rgb":
+        return "COLOR RGB(%s, %s, %s)" % (
+            _emit(color[1]), _emit(color[2]), _emit(color[3]))
+    if kind == "pairs":
+        parts = []
+        for item in color[1]:
+            if item is None:
+                parts.append("")
+            elif item[0] == "code":
+                parts.append(_emit_at_color_code(item[1]))
+            elif item[0] == "rgb":
+                slots = [("" if s is None else _emit(s)) for s in item[1]]
+                parts.append("RGB(%s)" % ", ".join(slots))
+        return "COLOR " + ",".join(parts)
+    return "COLOR %s" % _emit(color[1])
+
+
+def _dec_at_rgb(buf, t, end, syms):
+    """Decode `42` RGB(r,g,b[,r2,g2,b2]) with optional skipped slots (r328-atcolor)."""
+    t += 1  # past 0x42
+    slots = []
+
+    def _read_slot(pos):
+        if pos < end and buf[pos] == S.FC:
+            return _fc_group(buf, pos, end, syms)
+        return None, pos
+
+    s0, t = _read_slot(t)
+    slots.append(s0)
+    for _ in range(2):
+        if t >= end or buf[t] != S.ARGJOIN:
+            raise Unsupported("@ clause 0x0d unmeasured")
+        s_i, t = _read_slot(t + 1)
+        slots.append(s_i)
+    if t < end and buf[t] == S.ARGJOIN and (
+            (t + 1 < end and buf[t + 1] == S.FC)
+            or all(s is None for s in slots)):
+        # 6-argument RGB(r1,g1,b1,r2,g2,b2) (including skipped RGB(,,,r2,g2,b2))
+        for _ in range(3):
+            if t >= end or buf[t] != S.ARGJOIN:
+                raise Unsupported("@ clause 0x0d unmeasured")
+            s_i, t = _read_slot(t + 1)
+            slots.append(s_i)
+    if all(s is None for s in slots):
+        raise Unsupported("@ clause 0x0d unmeasured")
+    return ("rgb", tuple(slots)), t
 
 
 def _dec_at_color(buf, t, end, syms):
-    """COLOR clause at 0x0d after `@` row/col. Returns ((kind, ...), next)."""
+    """COLOR clause at 0x0d under `@` (r116; r328-atcolor). Returns ((kind, ...), next)."""
     if t >= end or buf[t] != 0x0D:
         raise Unsupported("@ clause 0x0d unmeasured")
     t += 1
@@ -9249,90 +9307,284 @@ def _dec_at_color(buf, t, end, syms):
         t += 1
         sch, t = _fc_group(buf, t, end, syms)
         return ("scheme", sch), t
-    if buf[t] == 0x42:  # COLOR RGB(r, g, b)
-        t += 1
-        r, t = _fc_group(buf, t, end, syms)
-        if t >= end or buf[t] != S.ARGJOIN:
+    if buf[t] in (0x42, S.ARGJOIN) or (
+            t + 3 <= end and buf[t] == 0xF8 and buf[t + 1] == 0x03):
+        items = []
+        while t < end:
+            if buf[t] == S.ARGJOIN:
+                items.append(None)
+                t += 1
+                continue
+            if buf[t] == 0x42:
+                rgb_item, t = _dec_at_rgb(buf, t, end, syms)
+                items.append(rgb_item)
+            elif t + 3 <= end and buf[t] == 0xF8 and buf[t + 1] == 0x03:
+                items.append(("code", buf[t + 2]))
+                t += 3
+            else:
+                break
+            if t < end and buf[t] == S.ARGJOIN:
+                t += 1
+                continue
+            break
+        if not items or all(it is None for it in items):
             raise Unsupported("@ clause 0x0d unmeasured")
-        g, t = _fc_group(buf, t + 1, end, syms)
-        if t >= end or buf[t] != S.ARGJOIN:
-            raise Unsupported("@ clause 0x0d unmeasured")
-        b, t = _fc_group(buf, t + 1, end, syms)
-        return ("rgb", r, g, b), t
-    if t + 3 <= end and buf[t] == 0xF8 and buf[t + 1] == 0x03:
-        return ("code", buf[t + 2]), t + 3
+        if len(items) == 1 and items[0][0] == "code":
+            return items[0], t
+        if len(items) == 1 and items[0][0] == "rgb" and len(items[0][1]) == 3 \
+                and all(s is not None for s in items[0][1]):
+            return ("rgb",) + items[0][1], t
+        return ("pairs", tuple(items)), t
+    if buf[t] == S.FC:
+        expr, t = _fc_group(buf, t, end, syms)
+        return ("expr", expr), t
     es, k = _dec_expr(buf, t, end, syms,
                       stop_bytes=frozenset({S.AT_SAY_MARK, S.AT_PICTURE_MARK,
-                                            S.TO_MARK}))
+                                            S.TO_MARK, S.AT_GET_MARK,
+                                            S.AT_CLEAR_MARK, S.AT_FILL_MARK,
+                                            S.AT_FONT_MARK, S.AT_STYLE_MARK,
+                                            S.AT_SIZE_MARK, S.AT_EDIT_MARK}))
     if len(es) != 1 or k == t:
         raise Unsupported("@ clause 0x0d unmeasured")
     return ("expr", es[0]), k
 
 
-def _dec_at_get(buf, j, end, syms):
-    """GET <var> [DEFAULT <expr>] [FONT <name>[, <size>]] [STYLE <expr>]
-    [SIZE <r>, <c>[, <n>]] [RANGE <lo>, <hi>] — the 0xc1 clause behind the
-    `@` row/col pair (optionally behind COLOR and the SAY group) under lead
-    0x04 (r237-atfont). Returns ((var, default, font, style, size, range),
-    next) in the one canonical wire order. The GET operand is always a bare
-    `f7 <u16>` symbol (plain, dotted and field variables alike); a memory
-    variable `m.x` leaves `f5 0d` ahead of that symbol (r288-atgetmemvar),
-    and anything else in the var slot keeps the `@ GET var form` refusal.
-    A fourth SIZE group keeps `@ SIZE form`."""
-    j += 1  # past the c1 mark
-    if j + 3 <= end and buf[j] == S.SYM:
-        var, j = _sym(syms, S.u16(buf, j + 1)), j + 3
-    elif j + 5 <= end and buf[j] == S.WORKAREA_REF and buf[j + 1] == 0x0D \
-            and buf[j + 2] == S.SYM:
-        # r288-atgetmemvar: `@ 5,9 GET m.lcVar` leaves the memvar prefix f5 0d
-        # ahead of the symbol, and `GET lcVar` leaves none. Oracle round 288
-        # (c_get_m, c_say_get_m, c_pic_get_m, c_valid_get_m against c_get_plain):
-        # `c1 f5 0d f7 <sym>` after the SAY and PICTURE groups, rendered m.<name>.
-        var, j = "m." + _sym(syms, S.u16(buf, j + 3)), j + 5
-    else:
-        raise Unsupported("@ GET var form")
-    default = None
-    if j < end and buf[j] == S.AT_DEFAULT_MARK:
-        default, j = _fc_group(buf, j + 1, end, syms)
+def _dec_at_font(buf, j, end, syms):
+    """FONT <face>[, <size>] behind 0x40 (r237-atfont, r328-atsay)."""
+    j += 1
     font = []
-    if j < end and buf[j] == S.AT_FONT_MARK:
-        # the r53-barhead shape: a face with an optional size, fc groups
-        # joined by ARGJOIN — the same shape DEFINE WINDOW's, BROWSE's and
-        # DEFINE BAR's FONT clauses have.
-        j += 1
-        while True:
-            operand, j = _fc_group(buf, j, end, syms)
-            font.append(operand)
-            if len(font) < 2 and j < end and buf[j] == S.ARGJOIN:
-                j += 1
-                continue
-            break
-    style = None
-    if j < end and buf[j] == S.AT_STYLE_MARK:
-        j += 1
-        style, j = _fc_group(buf, j, end, syms)
+    while True:
+        operand, j = _fc_group(buf, j, end, syms)
+        font.append(operand)
+        if len(font) < 2 and j < end and buf[j] == S.ARGJOIN:
+            j += 1
+            continue
+        break
+    return font, j
+
+
+def _dec_at_size(buf, j, end, syms):
+    """SIZE <r>[, <c>[, <n>]] behind 0xd3 (r237-atfont, r328-atsay)."""
+    j += 1
     size = []
-    if j < end and buf[j] == S.AT_SIZE_MARK:
-        j += 1
+    while True:
+        operand, j = _fc_group(buf, j, end, syms)
+        size.append(operand)
+        if len(size) < 3 and j < end and buf[j] == S.ARGJOIN:
+            j += 1
+            continue
+        break
+    if j < end and buf[j] == S.ARGJOIN:
+        raise Unsupported("@ SIZE form")
+    return size, j
+
+
+def _dec_at_target(buf, j, end, syms):
+    """Target lvalue for `@ ... GET <var>` (0xc1) or `@ ... EDIT <var>` (0x34).
+
+    Supports bare `f7`, memvar `f5 0d f7`, dotted `f4+ f7`, subscripted
+    `f6 fc ... fd (03|16)`, and name expression `fc <expr> [fd]` (r237, r288,
+    r328-atgetedit).
+    """
+    if j >= end:
+        raise Unsupported("@ GET var form")
+    if buf[j] == S.FC:
+        expr, j = _fc_group(buf, j, end, syms)
+        return _emit(expr), j
+    if j + 3 <= end and buf[j] == S.SYM:
+        return _sym(syms, S.u16(buf, j + 1)), j + 3
+    if j + 5 <= end and buf[j] == S.WORKAREA_REF and buf[j + 1] == 0x0D \
+            and buf[j + 2] == S.SYM:
+        return "m." + _sym(syms, S.u16(buf, j + 3)), j + 5
+    if buf[j] == S.MEMBER:
+        parts = []
+        while j + 3 <= end and buf[j] == S.MEMBER:
+            parts.append(_sym(syms, S.u16(buf, j + 1)))
+            j += 3
+        if j + 3 <= end and buf[j] == S.SYM:
+            parts.append(_sym(syms, S.u16(buf, j + 1)))
+            return ".".join(parts), j + 3
+        raise Unsupported("@ GET var form")
+    if j + 4 <= end and buf[j] == S.NAME and buf[j + 3] == S.FC:
+        name = _sym(syms, S.u16(buf, j + 1))
+        subs = []
+        k = j + 3
         while True:
-            operand, j = _fc_group(buf, j, end, syms)
-            size.append(operand)
-            if len(size) < 3 and j < end and buf[j] == S.ARGJOIN:
-                j += 1
+            sub, k = _fc_group(buf, k, end, syms)
+            subs.append(_emit(sub))
+            if k < end and buf[k] == S.ARGJOIN:
+                k += 1
                 continue
             break
-        if j < end and buf[j] == S.ARGJOIN:
-            raise Unsupported("@ SIZE form")
-    lorange = None
-    if j < end and buf[j] == S.AT_RANGE_MARK:
+        if k < end and buf[k] == S.PAREN:
+            return "%s(%s)" % (name, ", ".join(subs)), k + 1
+        if k < end and buf[k] == 0x16:
+            return "%s[%s]" % (name, ", ".join(subs)), k + 1
+        raise Unsupported("@ GET var form")
+    raise Unsupported("@ GET var form")
+
+
+def _at_clause_sym_idx(tap_idx, prior_syms, extra_text=None, syms=None):
+    """Lowest symbol index newly introduced by one `@` clause, or None."""
+    cands = set(tap_idx)
+    if extra_text and syms:
+        words = {w.upper() for w in _re.split(r"\W+", extra_text) if w}
+        for i, s in enumerate(syms):
+            if isinstance(s, str) and s.upper() in words:
+                cands.add(i)
+    hi = _SYM_TABLE_HI
+    fresh = [i for i in cands
+             if i not in prior_syms and (hi is None or i > hi)]
+    return min(fresh) if fresh else None
+
+
+def _dec_at_get_bank(buf, j, end, syms, prior_syms, is_edit=False):
+    """Decode GET (0xc1) or EDIT (0x34) target and full clause bank (r328-atgetedit).
+
+    Reads clauses in VFP9 SP2's canonical wire order and records each clause's
+    earliest newly-introduced symbol index so the emitter restores exact source
+    clause order (symbol-table parity) when the author reordered clauses.
+    Returns (var_text, clauses_list, next_j) where clauses_list holds
+    `(sym_idx_or_None, rendered_text)` pairs.
+    """
+    j += 1  # past c1 or 34
+    with _sym_tap() as var_tap:
+        var, j = _dec_at_target(buf, j, end, syms)
+    seen_before = set(prior_syms) | set(var_tap.idx)
+    clauses = []
+
+    def _add(txt, tap_idx, extra_text=None):
+        sidx = _at_clause_sym_idx(tap_idx, seen_before, extra_text, syms)
+        clauses.append((sidx, txt))
+
+    if j < end and buf[j] == S.AT_DEFAULT_MARK:
+        with _sym_tap() as tap:
+            expr, j = _fc_group(buf, j + 1, end, syms)
+        _add("DEFAULT %s" % _emit(expr), tap.idx)
+    if j < end and buf[j] == 0x0D:
+        with _sym_tap() as tap:
+            col_spec, j = _dec_at_color(buf, j, end, syms)
+        _add(_emit_at_color(col_spec), tap.idx)
+    if j < end and buf[j] == S.AT_FONT_MARK:
+        with _sym_tap() as tap:
+            font, j = _dec_at_font(buf, j, end, syms)
+        _add("FONT " + ", ".join(_emit(e) for e in font), tap.idx)
+    if j < end and buf[j] == S.AT_STYLE_MARK:
+        with _sym_tap() as tap:
+            style, j = _fc_group(buf, j + 1, end, syms)
+        _add("STYLE %s" % _emit(style), tap.idx)
+    if j < end and buf[j] == S.AT_SIZE_MARK:
+        with _sym_tap() as tap:
+            size, j = _dec_at_size(buf, j, end, syms)
+        _add("SIZE " + ", ".join(_emit(e) for e in size), tap.idx)
+    if not is_edit and j < end and buf[j] == S.AT_FROM_MARK:
+        # 15 fb <u16 len> <text> — FROM <array> (text carries leading space).
+        if j + 4 > end or buf[j + 1] != S.STR:
+            raise Unsupported("@ GET FROM form")
+        nlen = S.u16(buf, j + 2)
+        if j + 4 + nlen > end:
+            raise Unsupported("@ GET FROM form")
+        from_txt = _payload_text(buf[j + 4:j + 4 + nlen]).strip()
+        j += 4 + nlen
+        _add("FROM %s" % from_txt, (), extra_text=from_txt)
+    if not is_edit and j < end and buf[j] == S.AT_RANGE_MARK:
+        with _sym_tap() as tap:
+            j += 1
+            if j < end and buf[j] == S.ARGJOIN:
+                # RANGE , <hi>
+                hi_e, j = _fc_group(buf, j + 1, end, syms)
+                rtxt = "RANGE , %s" % _emit(hi_e)
+            else:
+                lo_e, j = _fc_group(buf, j, end, syms)
+                if j < end and buf[j] == S.ARGJOIN:
+                    j += 1
+                    if j < end and buf[j] == S.FC:
+                        hi_e, j = _fc_group(buf, j, end, syms)
+                        rtxt = "RANGE %s, %s" % (_emit(lo_e), _emit(hi_e))
+                    else:
+                        rtxt = "RANGE %s" % _emit(lo_e)
+                else:
+                    rtxt = "RANGE %s" % _emit(lo_e)
+        _add(rtxt, tap.idx)
+    if not is_edit and j < end and buf[j] == S.AT_POPUP_MARK:
+        with _sym_tap() as tap:
+            j += 1
+            if j + 3 <= end and buf[j] == S.SYM:
+                pop_txt = _sym(syms, S.u16(buf, j + 1))
+                j += 3
+            elif j < end and buf[j] == S.FC:
+                pop_e, j = _fc_group(buf, j, end, syms)
+                pop_txt = _emit(pop_e)
+            else:
+                raise Unsupported("@ GET POPUP form")
+        _add("POPUP %s" % pop_txt, tap.idx)
+    if j < end and buf[j] == S.AT_FUNCTION_MARK:
+        with _sym_tap() as tap:
+            fn_e, j = _fc_group(buf, j + 1, end, syms)
+        _add("FUNCTION %s" % _emit(fn_e), tap.idx)
+    if not is_edit and j < end and buf[j] == S.AT_PICTURE_MARK:
+        with _sym_tap() as tap:
+            pic_e, j = _fc_group(buf, j + 1, end, syms)
+        _add("PICTURE %s" % _emit(pic_e), tap.idx)
+    if j < end and buf[j] == S.AT_ENABLE_MARK:
         j += 1
-        lo, j = _fc_group(buf, j, end, syms)
-        if j < end and buf[j] == S.ARGJOIN:
-            hi, j = _fc_group(buf, j + 1, end, syms)
-            lorange = (lo, hi)
-        else:
-            lorange = (lo,)
-    return (var, default, font, style, size, lorange), j
+        _add("ENABLE", ())
+    elif j < end and buf[j] == S.AT_DISABLE_MARK:
+        j += 1
+        _add("DISABLE", ())
+    if is_edit:
+        if j < end and buf[j] == S.AT_SCROLL_MARK:
+            j += 1
+            _add("SCROLL", ())
+        if j < end and buf[j] == S.AT_TAB_MARK:
+            j += 1
+            _add("TAB", ())
+        if j < end and buf[j] == S.AT_NOMODIFY_MARK:
+            j += 1
+            _add("NOMODIFY", ())
+    else:
+        if j < end and buf[j] == S.AT_SPINNER_MARK:
+            with _sym_tap() as tap:
+                j += 1
+                sp = []
+                while True:
+                    op_e, j = _fc_group(buf, j, end, syms)
+                    sp.append(_emit(op_e))
+                    if len(sp) < 3 and j < end and buf[j] == S.ARGJOIN:
+                        j += 1
+                        continue
+                    break
+            _add("SPINNER " + ", ".join(sp), tap.idx)
+    if j < end and buf[j] == S.AT_VALID_MARK:
+        with _sym_tap() as tap:
+            val_e, j = _fc_group(buf, j + 1, end, syms)
+        _add("VALID %s" % _emit(val_e), tap.idx)
+    if j < end and buf[j] == S.AT_WHEN_MARK:
+        with _sym_tap() as tap:
+            wh_e, j = _fc_group(buf, j + 1, end, syms)
+        _add("WHEN %s" % _emit(wh_e), tap.idx)
+    if j < end and buf[j] == S.AT_MESSAGE_MARK:
+        with _sym_tap() as tap:
+            msg_e, j = _fc_group(buf, j + 1, end, syms)
+        _add("MESSAGE %s" % _emit(msg_e), tap.idx)
+    if j < end and buf[j] == S.AT_ERROR_MARK:
+        with _sym_tap() as tap:
+            err_e, j = _fc_group(buf, j + 1, end, syms)
+        _add("ERROR %s" % _emit(err_e), tap.idx)
+    if not is_edit and j + 1 < end and buf[j] == S.AT_OPEN_MARK \
+            and buf[j + 1] == S.AT_WINDOW_MARK:
+        with _sym_tap() as tap:
+            j += 2
+            if j + 3 <= end and buf[j] == S.SYM:
+                win_txt = _sym(syms, S.u16(buf, j + 1))
+                j += 3
+            elif j < end and buf[j] == S.FC:
+                win_e, j = _fc_group(buf, j, end, syms)
+                win_txt = _emit(win_e)
+            else:
+                raise Unsupported("@ GET OPEN WINDOW form")
+        _add("OPEN WINDOW %s" % win_txt, tap.idx)
+    return var, clauses, j
 
 
 def _fc_group(buf, t, end, syms):
@@ -10541,7 +10793,7 @@ def _dec_define_pad(buf, end, syms):
         # PAD namespace S.MENU_BAR_IDS — never the popup namespace the c3
         # OF slot behind it reads. The ec ff wide bank compiles but has no
         # carrier and stays refused, as do the literal and paren names.
-        name = S.MENU_BAR_IDS.get(buf[j + 1])
+        name = S.MENU_BAR_IDS.get(buf[j + 1]) or S.MENU_POPUP_IDS.get(buf[j + 1])
         if name is None:
             raise Unsupported("DEFINE PAD name form")
         j += 2
@@ -10746,11 +10998,22 @@ def _create_name_group(buf, j, end, syms, clause):
 
 
 def _create_group(buf, j, end, syms, clause):
-    """A size or decimals group: `fc <one expression> fd`."""
+    """A size or clause group: `fc <one expression> fd`."""
     es, k = _dec_expr(buf, j + 1, end, syms, stop_bytes=_IF_COND_STOP)
     if len(es) != 1 or k >= end or buf[k] != S.FD:
         raise Unsupported(clause.refusal)
     return _emit(es[0]), k + 1
+
+
+def _create_ref_target(buf, j, end, syms, clause):
+    """r329-createddl: REFERENCES / TAG target: bare `f7 <sym>` or `fc <expr> fd`."""
+    if j + 3 <= end and buf[j] == S.SYM:
+        return _sym(syms, S.u16(buf, j + 1)), j + 3
+    if j < end and buf[j] == S.FC:
+        es, k = _dec_expr(buf, j + 1, end, syms, stop_bytes=_IF_COND_STOP)
+        if len(es) == 1 and k < end and buf[k] == S.FD:
+            return _emit(es[0]), k + 1
+    raise Unsupported(clause.refusal)
 
 
 def _create_autoinc_value(buf, j, end, syms, clause):
@@ -10876,6 +11139,57 @@ def _dec_create_cursor(buf, end, syms):
     fields = []
     type_word = None
     while True:
+        # r329-createddl: table-level constraints inside CREATE TABLE (...)
+        # ride as comma-joined items: PRIMARY KEY (cb 17), UNIQUE (d3), or
+        # FOREIGN KEY (cc 17) followed by `fc <expr> fd ca <tag>` (+ `6b`
+        # COLLATE or `c9 <ref> [ca <rtag>]`).
+        if j < end and (
+                buf[j] == 0xD3
+                or (j + 1 < end and buf[j] in (0xCB, 0xCC) and buf[j + 1] == 0x17)):
+            ckind = buf[j]
+            j += 1 if ckind == 0xD3 else 2
+            if j >= end or buf[j] != S.FC:
+                raise Unsupported("CREATE CURSOR field name form")
+            es, k = _dec_expr(buf, j + 1, end, syms, stop_bytes=_IF_COND_STOP)
+            if len(es) != 1 or k >= end or buf[k] != S.FD:
+                raise Unsupported("CREATE CURSOR field name form")
+            cexpr = _emit(es[0])
+            j = k + 1
+            if j >= end or buf[j] != 0xCA:
+                raise Unsupported("CREATE CURSOR field name form")
+            tag, j = _create_ref_target(buf, j + 1, end, syms,
+                                        type("_C", (), {"refusal": "CREATE CURSOR field name form"})())
+            if ckind == 0xCC:
+                if j >= end or buf[j] != 0xC9:
+                    raise Unsupported("CREATE CURSOR field name form")
+                ref, j = _create_ref_target(buf, j + 1, end, syms,
+                                            type("_C", (), {"refusal": "CREATE CURSOR field name form"})())
+                ctext = "FOREIGN KEY %s TAG %s REFERENCES %s" % (cexpr, tag, ref)
+                if j < end and buf[j] == 0xCA:
+                    rtag, j = _create_ref_target(buf, j + 1, end, syms,
+                                                 type("_C", (), {"refusal": "CREATE CURSOR field name form"})())
+                    ctext += " TAG %s" % rtag
+            else:
+                lead_word = "PRIMARY KEY" if ckind == 0xCB else "UNIQUE"
+                ctext = "%s %s TAG %s" % (lead_word, cexpr, tag)
+                if j < end and buf[j] == 0x6B:
+                    if j + 1 >= end or buf[j + 1] != S.FC:
+                        raise Unsupported("CREATE CURSOR COLLATE value unresolved")
+                    ces, ck = _dec_expr(buf, j + 2, end, syms, stop_bytes=_IF_COND_STOP)
+                    if len(ces) != 1 or ck >= end or buf[ck] != S.FD:
+                        raise Unsupported("CREATE CURSOR COLLATE value unresolved")
+                    ctext += " COLLATE %s" % _emit(ces[0])
+                    j = ck + 1
+            fields.append((None, ctext, {}))
+            if j >= end:
+                raise Unsupported("CREATE CURSOR field list unterminated")
+            if buf[j] == 0x07:
+                j += 1
+                continue
+            if buf[j] == 0x03:
+                j += 1
+                break
+            raise Unsupported("CREATE CURSOR field tail 0x%02x" % buf[j])
         fmark = buf[j] if j < end else None
         fidx = S.u16(buf, j + 1) if fmark == S.SYM and j + 3 <= end else None
         fname, j = bank.read_one(S.CREATE_FIELD_NAME, buf, j, end, syms)
@@ -10957,6 +11271,7 @@ _CREATE_READER = productions.Reader(
         "name_group": _create_name_group,
         "autoinc_value": _create_autoinc_value,
         "array": _create_array,
+        "ref_target": _create_ref_target,
     },
     leads={
         productions.STR: (S.STR, S.STR2),
@@ -12077,6 +12392,8 @@ class AlterTableStmt:
     more: list = field(default_factory=list)  # r317-alterchain: later clauses
     fk_tag: str | None = None  # r317-alterchain: DROP FOREIGN KEY TAG <tag>
     fk_save: bool = False      # r317-alterchain: ... SAVE
+    constraints: list = field(default_factory=list)  # r329-alterddl: column constraints
+    raw_clause: str | None = None  # r329-alterddl: table/rename/alter-col-without-type clause
 
 
 @dataclass
@@ -14087,17 +14404,15 @@ def _foreach_leaf(node, calls=False) -> bool:
 
 
 def _dec_foreach_subscripts(buf, t, end, syms, calls=False):
-    """One fc-group per subscript; the group holds exactly one leaf
-    operand and closes with fd, groups join by 07 (round-101 matrix
-    q_arrelem/q_objelem2/q_strsub/q_memsub). Anything else refuses.
-    `calls` admits r317-foreachcall's builtin-call subscript."""
+    """One fc-group per subscript; each group holds one expression and closes
+    with fd, groups join by 07 (r101 / r317 / r329-onselforeach)."""
     subs = []
     while True:
         if t >= end or buf[t] != S.FC:
             raise Unsupported("FOR EACH collection form")
         es, k = _dec_expr(buf, t + 1, end, syms,
                           stop_bytes=_FOREACH_SUB_STOP)
-        if len(es) != 1 or not _foreach_leaf(es[0], calls):
+        if len(es) != 1:
             raise Unsupported("FOR EACH collection form")
         subs.append(es[0])
         if k >= end or buf[k] != S.FD:
@@ -14120,17 +14435,14 @@ def _foreach_elem_ahead(buf, t, end) -> bool:
 
 
 def _dec_foreach_element(buf, t, end, syms):
-    """Element collections, by root (round-101 matrix, every row compiled):
-      f6 <s>              a(1)             Call
-      f5 0d f6 <s>        m.a(1)           ArrayRef
-      f5 0d f4-run f6 <s> m.ob.Items(i)    MethodCall, m.-rooted receiver
-      f4-run f6 <s>       o.Items(i)       MethodCall (any run length)
-      f4-run e5 <s>       o.Items(i).Sub   MidCall, one f7 property tail
-      f5 0d e5 <s>        m.a(1).Sub       MidCall, m.-rooted
-      e2 f6 <s>           .Items(i)        MethodCall, recv_with
-    every link with leaf subscripts + 03, and the e5 MidCall also + 16
-    (r287-foreachbracket). A bare e5 (no f7 tail), a hop behind WITH, or a
-    second property hop stays refused."""
+    """Element collections, by root (r101 / r287 / r317 / r329-onselforeach):
+      f6 <s> (03|16)          a(1) / a[1]      Call / ArrayRef
+      f5 0d f6 <s> (03|16)    m.a(1) / m.a[1]  ArrayRef
+      f5 0d f4-run f6 <s>     m.ob.Items(i)    MethodCall, m.-rooted receiver
+      f4-run f6 <s>           o.Items(i)       MethodCall (any run length)
+      f4-run e5 <s> ...       o.Items(i).Sub   MidCall (chainable before f7/f6)
+      f5 0d e5 <s> ...        m.a(1).Sub       MidCall, m.-rooted
+      e2 f6 <s>               .Items(i)        MethodCall, recv_with."""
     k = t
     memvar = with_root = False
     if k + 5 <= end and buf[k] == S.WORKAREA_REF and buf[k + 1] == 0x0D:
@@ -14148,37 +14460,30 @@ def _dec_foreach_element(buf, t, end, syms):
             raise Unsupported("FOR EACH collection form")
         name = _sym(syms, S.u16(buf, k + 1))
         subs, k = _dec_foreach_subscripts(buf, k + 3, end, syms)
-        if k >= end or buf[k] != S.PAREN:
+        if k >= end or buf[k] not in (S.PAREN, 0x16):
             raise Unsupported("FOR EACH collection form")
-        return MethodCall([], name, subs, recv_with=True), k + 1
+        return MethodCall([], name, subs, recv_with=True,
+                          bracket=(buf[k] == 0x16)), k + 1
     if k + 3 > end or buf[k] not in (S.NAME, S.ARRAY_ELEM_CALL):
         raise Unsupported("FOR EACH collection form")
     elem = buf[k]
     name = _sym(syms, S.u16(buf, k + 1))
-    # r317-foreachcall: measured only on the e5 link behind an f4 run
-    subs, k = _dec_foreach_subscripts(
-        buf, k + 3, end, syms,
-        calls=elem == S.ARRAY_ELEM_CALL and bool(hops) and not memvar)
-    # r287-foreachbracket: an element link's subscript list closes on the 16
-    # bracket marker as well as 03 (oracle a_br2_prop, a_br1_prop: the e5 is
-    # followed by `fc .. fd 07 fc .. fd 16 f7 <prop>`), and the MidCall
-    # records that spelling. The named f6 form has no measured 16 closer and
-    # keeps requiring 03.
-    if k >= end or not (buf[k] == S.PAREN or (
-            buf[k] == 0x16 and elem == S.ARRAY_ELEM_CALL)):
+    subs, k = _dec_foreach_subscripts(buf, k + 3, end, syms)
+    if k >= end or buf[k] not in (S.PAREN, 0x16):
         raise Unsupported("FOR EACH collection form")
     bracket = buf[k] == 0x16
     k += 1
     if elem == S.NAME:
         if not hops and not memvar:
+            if bracket:
+                return ArrayRef(name, subs, bracket=True), k
             return Call(("user", name), subs), k
         if memvar and not hops:
-            return ArrayRef("m." + name, subs), k
+            return ArrayRef("m." + name, subs, bracket=bracket), k
         recv = (["m." + hops[0]] + hops[1:]) if memvar else hops
+        if bracket:
+            return MidCall(recv, name, subs, prop=None, bracket=True), k
         return MethodCall(recv, name, subs), k
-    if k + 3 > end or buf[k] != S.SYM:
-        raise Unsupported("FOR EACH collection form")
-    prop = _sym(syms, S.u16(buf, k + 1))
     if not hops and not memvar:
         raise Unsupported("FOR EACH collection form")
     if memvar and not hops:
@@ -14187,7 +14492,34 @@ def _dec_foreach_element(buf, t, end, syms):
         recv = ["m." + hops[0]] + hops[1:]
     else:
         recv = hops
-    return MidCall(recv, name, subs, prop, bracket=bracket), k + 3
+    cur = MidCall(recv, name, subs, prop=None, bracket=bracket)
+    while True:
+        tail_hops = []
+        while k + 3 <= end and buf[k] == S.MEMBER:
+            tail_hops.append(_sym(syms, S.u16(buf, k + 1)))
+            k += 3
+        if k + 3 <= end and buf[k] == S.SYM:
+            prop = _sym(syms, S.u16(buf, k + 1))
+            cur.prop = ".".join(tail_hops + [prop])
+            return cur, k + 3
+        if k + 3 <= end and buf[k] in (S.NAME, S.ARRAY_ELEM_CALL):
+            nxt_elem = buf[k]
+            nxt_name = _sym(syms, S.u16(buf, k + 1))
+            nxt_subs, k = _dec_foreach_subscripts(buf, k + 3, end, syms)
+            if k >= end or buf[k] not in (S.PAREN, 0x16):
+                raise Unsupported("FOR EACH collection form")
+            nxt_bracket = buf[k] == 0x16
+            k += 1
+            nxt_recv = [cur] + tail_hops
+            if nxt_elem == S.NAME:
+                if nxt_bracket:
+                    return MidCall(nxt_recv, nxt_name, nxt_subs, prop=None,
+                                   bracket=True), k
+                return MethodCall(nxt_recv, nxt_name, nxt_subs), k
+            cur = MidCall(nxt_recv, nxt_name, nxt_subs, prop=None,
+                          bracket=nxt_bracket)
+            continue
+        raise Unsupported("FOR EACH collection form")
 
 
 def _dec_foreach_grouped(buf, t, end, syms):
@@ -14392,19 +14724,81 @@ def _dec_statement(buf, syms):
     lead = buf[0]
     j = 1
     if lead == S.AT_LEAD:
-        # r49-valsweep: `04 fc <row> fd 07 fc <col> fd
-        #   [28 fc <row2> fd 07 fc <col2> fd] [c4 fc <expr> fd [c2 fc <pic>]]`
-        row, j = _fc_group(buf, j, end, syms)
-        if j >= end or buf[j] != S.ARGJOIN:
-            raise Unsupported("@ column missing")
-        col, j = _fc_group(buf, j + 1, end, syms)
-        corner = say = picture = None
-        clear = False
-        bitmap = stretch = False
+        # r49-valsweep / r116 / r145 / r221 / r237 / r239 / r328:
+        # `@ <row>, <col> ...` complete legacy command family.
+        with _sym_tap() as head_tap:
+            row, j = _fc_group(buf, j, end, syms)
+            if j >= end or buf[j] != S.ARGJOIN:
+                raise Unsupported("@ column missing")
+            col, j = _fc_group(buf, j + 1, end, syms)
+        prior_syms = set(head_tap.idx)
+        # Branch 1: 4-coord `@ r1, c1, r2, c2 BOX [<str>]` (r328-attobox)
+        if j < end and buf[j] == S.ARGJOIN:
+            r2, j = _fc_group(buf, j + 1, end, syms)
+            if j >= end or buf[j] != S.ARGJOIN:
+                raise Unsupported("@ BOX coord incomplete")
+            c2, j = _fc_group(buf, j + 1, end, syms)
+            if j >= end or buf[j] != S.AT_BOX_MARK:
+                raise Unsupported("@ 4-coord clause 0x%02x unmeasured" % (
+                    buf[j] if j < end else 0))
+            j += 1
+            bstr = None
+            if j < end and buf[j] == S.FC:
+                bstr, j = _fc_group(buf, j, end, syms)
+            if j != end:
+                raise Unsupported("@ clause 0x%02x unmeasured" % buf[j])
+            return AtCommand(row, col, corner=(r2, c2), box_4coord=(True, bstr))
+        # Branch 2: `@ r, c PROMPT <expr> [MESSAGE <expr>] [COLOR <spec>]`
+        if j < end and buf[j] == S.AT_PROMPT_MARK:
+            pexpr, j = _fc_group(buf, j + 1, end, syms)
+            pmsg = None
+            if j < end and buf[j] == S.AT_MESSAGE_MARK:
+                pmsg, j = _fc_group(buf, j + 1, end, syms)
+            pcol = None
+            if j < end and buf[j] == 0x0D:
+                pcol, j = _dec_at_color(buf, j, end, syms)
+            if j != end:
+                raise Unsupported("@ clause 0x%02x unmeasured" % buf[j])
+            return AtCommand(row, col, color=pcol, prompt=(pexpr, pmsg))
+        # Branch 3: `@ r, c MENU <arr>, <n>[, <m>] [TITLE <expr>] [SHADOW]`
+        if j < end and buf[j] == S.AT_MENU_MARK:
+            j += 1
+            if j + 3 > end or buf[j] != S.SYM:
+                raise Unsupported("@ MENU array form")
+            arr_nm = _sym(syms, S.u16(buf, j + 1))
+            j += 3
+            if j >= end or buf[j] != S.ARGJOIN:
+                raise Unsupported("@ MENU count missing")
+            mn, j = _fc_group(buf, j + 1, end, syms)
+            mm = None
+            if j < end and buf[j] == S.ARGJOIN:
+                mm, j = _fc_group(buf, j + 1, end, syms)
+            mtitle = None
+            if j < end and buf[j] == S.AT_MENU_TITLE_MARK:
+                mtitle, j = _fc_group(buf, j + 1, end, syms)
+            mshadow = False
+            if j < end and buf[j] == S.AT_MENU_SHADOW_MARK:
+                mshadow = True
+                j += 1
+            if j != end:
+                raise Unsupported("@ clause 0x%02x unmeasured" % buf[j])
+            return AtCommand(row, col, menu=(arr_nm, mn, mm, mtitle, mshadow))
+        # Branch 4: [COLOR] [CLEAR|FILL] [TO r2, c2 ...] [SAY ...] [GET|EDIT ...]
+        # VFP9 SP2 places leading 0x0d COLOR ahead of CLEAR/FILL/TO/SAY/GET
+        # (r116; r328-attobox).
+        color = None
+        if j < end and buf[j] == 0x0D:
+            with _sym_tap() as col_tap:
+                color, j = _dec_at_color(buf, j, end, syms)
+            prior_syms.update(col_tap.idx)
+        clear = fill = False
+        corner = None
+        box_tail = []
         if j < end and buf[j] == S.AT_CLEAR_MARK:
-            # r145-atclear: operandless CLEAR, immediately behind the col
-            # group's fd and immediately ahead of the optional 28 TO corner.
             clear = True
+            j += 1
+        elif j < end and buf[j] == S.AT_FILL_MARK:
+            fill = True
             j += 1
         if j < end and buf[j] == S.TO_MARK:
             r2, j = _fc_group(buf, j + 1, end, syms)
@@ -14412,56 +14806,96 @@ def _dec_statement(buf, syms):
                 raise Unsupported("@ TO corner incomplete")
             c2, j = _fc_group(buf, j + 1, end, syms)
             corner = (r2, c2)
-        color = None
-        if j < end and buf[j] == 0x0D:
-            # r116 (probes/oracle_harvest/round116_at0d_batch.py): COLOR sits
-            # between the row/col pair and SAY — letter-code `f8 03 <byte>`,
-            # SCHEME `4e fc <n> fd`, RGB `42` with three fc groups, or a
-            # string. A dangling 0d with no operand stays unmeasured.
-            color, j = _dec_at_color(buf, j, end, syms)
-        if j < end and buf[j] == S.AT_SAY_MARK:
-            say, j = _fc_group(buf, j + 1, end, syms)
-        get = None
-        if not clear and corner is None and j < end \
-                and buf[j] == S.AT_GET_MARK:
-            # r237-atfont: the GET bank sits behind the SAY group (or
-            # directly behind the row/col pair), ahead of PICTURE. The
-            # oracle refutes it with a TO corner and with CLEAR, and
-            # refutes BITMAP behind it, so the arm admits it only on a
-            # corner-less CLEAR-less walk and the flags only without it.
-            get, j = _dec_at_get(buf, j, end, syms)
-        if say is not None and corner is None and get is None:
-            if j < end and buf[j] == S.AT_BITMAP_MARK:
-                # r221-atbitmap: SAY BITMAP [STRETCH] wires d1 [c8] behind
-                # the SAY group, ahead of PICTURE. The oracle refutes both
-                # flags without SAY and the pair with a TO corner, so the
-                # arm admits them only on a corner-less SAY.
-                bitmap = True
-                j += 1
-            if j < end and buf[j] == S.AT_STRETCH_MARK:
-                stretch = True
-                j += 1
-        if (say is not None or get is not None) \
-                and j < end and buf[j] == S.AT_PICTURE_MARK:
-            # r237-atfont: PICTURE rides SAY-less GET walks too (the
-            # ALRABC carrier shape), so it reads at the walk level — but
-            # only behind SAY or GET, exactly the oracle-confirmed hosts.
-            picture, j = _fc_group(buf, j + 1, end, syms)
-        valid = None
-        if get is not None and j < end and buf[j] == S.AT_VALID_MARK:
-            # r239-atvalid: VALID <expr> is 2a plus one fc group behind the
-            # GET bank. The carrier spends a no-arg call and a comparison
-            # there. WHEN d2, ERROR 10 and MESSAGE 1d follow it on the wire
-            # and stay unmeasured.
-            # r286-atvalidnopic: PICTURE is not required. The oracle wires
-            # `c1 <get> 2a fc ...` with no PICTURE, and `c4 <say> c1 <get>
-            # 2a fc ...` with a SAY group ahead of the GET bank.
-            valid, j = _fc_group(buf, j + 1, end, syms)
+            if not clear and not fill:
+                # Box tail clauses in canonical wire order:
+                # 41 STYLE, 44 PATTERN, 43 PEN, then DOUBLE/PANEL/NONE/border.
+                if j < end and buf[j] == S.AT_STYLE_MARK:
+                    st_e, j = _fc_group(buf, j + 1, end, syms)
+                    box_tail.append("STYLE %s" % _emit(st_e))
+                if j < end and buf[j] == S.AT_PATTERN_MARK:
+                    pat_e, j = _fc_group(buf, j + 1, end, syms)
+                    box_tail.append("PATTERN %s" % _emit(pat_e))
+                if j < end and buf[j] == S.AT_PEN_MARK:
+                    p1, j = _fc_group(buf, j + 1, end, syms)
+                    if j < end and buf[j] == S.ARGJOIN:
+                        p2, j = _fc_group(buf, j + 1, end, syms)
+                        box_tail.append("PEN %s, %s" % (_emit(p1), _emit(p2)))
+                    else:
+                        box_tail.append("PEN %s" % _emit(p1))
+                if j < end and buf[j] == S.AT_DOUBLE_MARK:
+                    box_tail.append("DOUBLE")
+                    j += 1
+                elif j < end and buf[j] == S.AT_PANEL_MARK:
+                    box_tail.append("PANEL")
+                    j += 1
+                elif j < end and buf[j] == S.AT_NONE_MARK:
+                    box_tail.append("NONE")
+                    j += 1
+                elif j < end and buf[j] == S.FC:
+                    br_e, j = _fc_group(buf, j, end, syms)
+                    box_tail.append(_emit(br_e))
+        elif fill:
+            raise Unsupported("@ FILL without TO")
+        # Legacy r116 order: COLOR may also appear after TO if ever emitted there
+        if color is None and j < end and buf[j] == 0x0D:
+            with _sym_tap() as col_tap:
+                color, j = _dec_at_color(buf, j, end, syms)
+            prior_syms.update(col_tap.idx)
+        say = None
+        say_clauses = []
+        if not clear and not fill and corner is None \
+                and j < end and buf[j] == S.AT_SAY_MARK:
+            with _sym_tap() as say_tap:
+                say, j = _fc_group(buf, j + 1, end, syms)
+                if j < end and buf[j] == S.AT_BITMAP_MARK:
+                    say_clauses.append("BITMAP")
+                    j += 1
+                if j < end and buf[j] == S.AT_FONT_MARK:
+                    sfont, j = _dec_at_font(buf, j, end, syms)
+                    say_clauses.append("FONT " + ", ".join(_emit(e) for e in sfont))
+                if j < end and buf[j] == S.AT_STYLE_MARK:
+                    sst, j = _fc_group(buf, j + 1, end, syms)
+                    say_clauses.append("STYLE %s" % _emit(sst))
+                if j < end and buf[j] == S.AT_SIZE_MARK:
+                    ssz, j = _dec_at_size(buf, j, end, syms)
+                    say_clauses.append("SIZE " + ", ".join(_emit(e) for e in ssz))
+                if j < end and buf[j] == S.AT_ISOMETRIC_MARK:
+                    say_clauses.append("ISOMETRIC")
+                    j += 1
+                if j < end and buf[j] == S.AT_STRETCH_MARK:
+                    say_clauses.append("STRETCH")
+                    j += 1
+                if j < end and buf[j] == S.AT_CENTER_MARK:
+                    say_clauses.append("CENTER")
+                    j += 1
+                if j < end and buf[j] == S.AT_VERB_MARK:
+                    v_e, j = _fc_group(buf, j + 1, end, syms)
+                    say_clauses.append("VERB %s" % _emit(v_e))
+                if j < end and buf[j] == S.AT_FUNCTION_MARK:
+                    sfn, j = _fc_group(buf, j + 1, end, syms)
+                    say_clauses.append("FUNCTION %s" % _emit(sfn))
+                if j < end and buf[j] == S.AT_PICTURE_MARK:
+                    spic, j = _fc_group(buf, j + 1, end, syms)
+                    say_clauses.append("PICTURE %s" % _emit(spic))
+            prior_syms.update(say_tap.idx)
+        get_var = None
+        get_clauses = None
+        is_edit = False
+        if not clear and not fill and corner is None and j < end:
+            if buf[j] == S.AT_GET_MARK \
+                    and not any(c == "BITMAP" for c in say_clauses):
+                get_var, get_clauses, j = _dec_at_get_bank(
+                    buf, j, end, syms, prior_syms, is_edit=False)
+            elif say is None and color is None and buf[j] == S.AT_EDIT_MARK:
+                is_edit = True
+                get_var, get_clauses, j = _dec_at_get_bank(
+                    buf, j, end, syms, prior_syms, is_edit=True)
         if j != end:
             raise Unsupported("@ clause 0x%02x unmeasured" % buf[j])
-        return AtCommand(row, col, corner=corner, say=say, picture=picture,
-                         color=color, clear=clear, bitmap=bitmap,
-                         stretch=stretch, get=get, valid=valid)
+        return AtCommand(
+            row, col, corner=corner, say=say, color=color, clear=clear,
+            fill=fill, box_tail=box_tail or None, say_clauses=say_clauses or None,
+            get=get_var, edit=is_edit, get_clauses=get_clauses)
     if lead == S.ASSIGN:
         lv, j = _dec_lvalue(buf, j, end, syms)
         # no-marker method-call form: 54 <path> fc [args] fd [16] — cmdEnter
@@ -14781,9 +15215,27 @@ def _dec_statement(buf, syms):
         n = buf[j + 2]
         t = j + 3
         args = []
-        arg_at = {}
+        arg_clauses = {}
+        _print_stop = frozenset({
+            S.ARGJOIN, S.PRINT_FUNC_MARK, S.PRINT_PIC_MARK,
+            S.PRINT_AT_MARK, S.PRINT_FONT_MARK, S.PRINT_STYLE_MARK,
+        })
+
+        def _dec_print_fc(pos, allow_eof, err_msg):
+            if pos >= end or buf[pos] != S.FC:
+                raise Unsupported(err_msg)
+            es, u = _dec_expr(buf, pos + 1, end, syms, stop_bytes=_IF_COND_STOP)
+            if len(es) != 1:
+                raise Unsupported(err_msg)
+            if u < end and buf[u] == S.FD:
+                return es[0], u + 1
+            if allow_eof and u == end:
+                return es[0], u
+            raise Unsupported(err_msg)
+
         for k in range(n):
             last = k == n - 1
+            err_msg = "print trailing bytes" if last else "print arg joiner"
             if t >= end:
                 raise Unsupported("print arg form")
             if buf[t] == S.SYM:
@@ -14806,63 +15258,51 @@ def _dec_statement(buf, syms):
                     raise Unsupported("print arg shape")
                 args.append(es[0]); t = t2
             elif buf[t] == S.WORKAREA_REF:
-                # r51-printroot: an argument may carry the `f5 <root>` prefix —
-                # the `0d` memory-variable root or a workarea alias — in front
-                # of the same symbol or path the unrooted spelling uses. The
-                # rooted frame IS the unrooted frame with `f5 0d` inserted
-                # (`? m.ox.Name` = `? ox.Name` plus the two bytes), the root is
-                # per-ARGUMENT rather than per-statement, and `??` carries an
-                # identical argument frame. The general value reader is the
-                # reader for it and stops at the `07` joiner the list already
-                # spends.
                 es, t2 = _dec_expr(buf, t, end, syms,
-                                   stop_bytes={S.ARGJOIN})
+                                   stop_bytes=_print_stop)
                 if len(es) != 1:
                     raise Unsupported("print arg shape")
                 args.append(es[0]); t = t2
             else:
                 raise Unsupported("print arg form")
-            if not last and lead == S.PRINTQ and t < end \
-                    and buf[t] == S.PRINT_AT_MARK:
-                # r317-printat: an AT clause on a non-final argument rides
-                # behind that argument as r276's `05 fc <INT8>`, closed by its
-                # own fd ahead of the 07 joiner (round317_cells p01/p02:
-                # '? "qx", qa AT 30, qb' = .. f70100 05 fcf8021efd 07 f70200).
-                if t + 1 >= end or buf[t + 1] != S.FC:
-                    raise Unsupported("print arg joiner")
-                es, u = _dec_expr(buf, t + 2, end, syms,
-                                  stop_bytes=_IF_COND_STOP)
-                if (len(es) != 1 or u >= end or buf[u] != S.FD
-                        or not isinstance(es[0], Num) or es[0].op != S.INT8
-                        or _emit(es[0]) != es[0].spelling):
-                    raise Unsupported("print arg joiner")
-                arg_at[k] = es[0]
-                t = u + 1
+            # r329-printat: per-argument clauses on both `?` and `??`, in VFP9
+            # canonical wire order: FUNCTION (c0) -> PICTURE (c2) -> AT (05) ->
+            # FONT (40, 1..3 comma-separated args) -> STYLE (41).
+            clauses_k = []
+            if t < end and buf[t] == S.PRINT_FUNC_MARK:
+                node, t = _dec_print_fc(t + 1, last, err_msg)
+                clauses_k.append("FUNCTION " + _emit(node))
+            if t < end and buf[t] == S.PRINT_PIC_MARK:
+                node, t = _dec_print_fc(t + 1, last, err_msg)
+                clauses_k.append("PICTURE " + _emit(node))
+            if t < end and buf[t] == S.PRINT_AT_MARK:
+                node, t = _dec_print_fc(t + 1, last, err_msg)
+                clauses_k.append("AT " + _emit(node))
+            if t < end and buf[t] == S.PRINT_FONT_MARK:
+                fnode, t = _dec_print_fc(t + 1, last, err_msg)
+                fargs = [fnode]
+                while len(fargs) < 3 and t < end and buf[t] == S.ARGJOIN:
+                    if t + 1 >= end or buf[t + 1] != S.FC:
+                        break
+                    cand, u = _dec_print_fc(t + 1, last, err_msg)
+                    if last or (u < end and buf[u] in (S.ARGJOIN, S.PRINT_STYLE_MARK)):
+                        fargs.append(cand)
+                        t = u
+                    else:
+                        break
+                clauses_k.append("FONT " + ", ".join(_emit(x) for x in fargs))
+            if t < end and buf[t] == S.PRINT_STYLE_MARK:
+                node, t = _dec_print_fc(t + 1, last, err_msg)
+                clauses_k.append("STYLE " + _emit(node))
+            if clauses_k:
+                arg_clauses[k] = clauses_k
             if not last:
                 if t >= end or buf[t] != S.ARGJOIN:
                     raise Unsupported("print arg joiner")
                 t += 1
         if t != end:
-            # r276-printat: `? <one arg> AT <decimal>` is `05 fc <INT8>`
-            # after the counted argument, and the integer emits as its own
-            # spelling. `??`, a second argument, and a clause that does not
-            # open on 0x05 stay `print trailing bytes`.
-            if (lead == S.PRINTQ and len(args) == 1
-                    and buf[t] == S.PRINT_AT_MARK):
-                u = t + 1
-                if u < end and buf[u] == S.FC:
-                    es, u2 = _dec_expr(buf, u + 1, end, syms,
-                                       stop_bytes=_IF_COND_STOP)
-                    if len(es) == 1:
-                        if u2 < end and buf[u2] == S.FD:
-                            u2 += 1
-                        node = es[0]
-                        if (u2 == end and isinstance(node, Num)
-                                and node.op == S.INT8
-                                and _emit(node) == node.spelling):
-                            return Print(False, args, node)
             raise Unsupported("print trailing bytes")
-        return Print(lead == S.PRINTEE, args, arg_at=arg_at)
+        return Print(lead == S.PRINTEE, args, arg_clauses=arg_clauses)
     if lead in (S.PUBLIC_LEAD, 0x35):
         if lead == 0x35 and end >= 2 and buf[1] == 0x03:
             # r50-leadsweep: the bare ALL is `35 03` and the qualifier bank is
@@ -15048,19 +15488,9 @@ def _dec_statement(buf, syms):
             is_name = t < end and buf[t] == S.NAME
             name, t = _dec_param_name(buf, t, end, syms)
             if is_name and t < end and buf[t] == S.FC:
-                # r317-lparamarray: an array parameter is an f6 declarator with
-                # LOCAL's subscript groups and closer, `f6 <name> fc <dim> fd
-                # (07 fc <dim> fd)* 16|03`, joined to the next name by 07
-                # (round317_cells raw_l01..l07: 'qc[1]' -> fc f80101 fd 16).
                 dims, close, t = _dec_declarator_dims(buf, t, end, syms,
                                                       "LPARAMETERS")
-                names.append(_dims_text(name, dims, close))
-                if t == end:
-                    break
-                if buf[t] != S.ARGJOIN:
-                    raise Unsupported("LPARAMETERS joiner")
-                t += 1
-                continue
+                name = _dims_text(name, dims, close)
             name, t = _typed_extension(name, buf, t, end, syms, "LPARAMETERS")
             names.append(name)
             if t == end:
@@ -15070,12 +15500,16 @@ def _dec_statement(buf, syms):
             t += 1
         return LParams(names)
     if lead == S.PARAMETERS_LEAD:
-        # PARAMETERS = 34 f7 <sym> (HARVEST.md round-3 additions: oracle-measured,
-        # "distinct from LPARAMETERS af"). Continuation joins names with ARGJOIN,
-        # the sibling declaration-list grammar (PRIVATE/REGIONAL rows `35 f7 07 f7`).
+        # PARAMETERS = 34 <param> (07 <param>)*; r329-paramsarr adds array
+        # declarators (`f6 <name> fc <dim> fd ... 03|16`), matching LPARAMETERS.
         names, t = [], j
         while True:
+            is_name = t < end and buf[t] == S.NAME
             name, t = _dec_param_name(buf, t, end, syms)
+            if is_name and t < end and buf[t] == S.FC:
+                dims, close, t = _dec_declarator_dims(buf, t, end, syms,
+                                                      "PARAMETERS")
+                name = _dims_text(name, dims, close)
             name, t = _typed_extension(name, buf, t, end, syms, "PARAMETERS")
             names.append(name)
             if t == end:
@@ -19616,33 +20050,19 @@ def _dec_statement(buf, syms):
                     raise Unsupported("SET trailing bytes")
                 return SetStmt("SET %s TO %s" % (name, ", ".join(fields)))
             es, k, ungrouped = dec_set_value(buf, 3, end, syms, sid=buf[1])
-            # r220-setproc: SET PROCEDURE / SET INDEX TO <fb> (, <fb>)* —
-            # the bare-name list the carriers spend (47 2b 28 / 47 21 28
-            # fb 07 fb..., oracle-measured). Only non-empty bare fb names
-            # join: a grouped or quoted second value, an empty slot, a
-            # dangling joiner and the dropped-tail shapes the compiler
-            # writes for junk behind the first name stay refused. The
-            # joined names ride one Str so the shared tail (ADDITIVE gate,
-            # emission) reads them unchanged.
-            # r317-proclist: behind PROCEDURE the list also joins
-            # unparenthesised expression groups, `fc <expr> fd`, in any slot
-            # (round317_cells e09-e13: 'SET PROCEDURE TO LOCFILE("qa"),
-            # LOCFILE("qb") ADDITIVE' = 47 2b 28 fc 43..ea16 fd 07 fc 43..ea16
-            # fd 01). Quoted and parenthesised groups stay refused.
-            def _proc_group(node, grouped):
-                return grouped and name == "PROCEDURE" \
-                    and not isinstance(node, (Str, Paren))
+            # r220-setproc / r317-proclist / r329-setproclist: SET PROCEDURE TO
+            # and SET INDEX TO accept any 07-joined mix of non-empty bare fb
+            # names and fc <expr> [fd] expression groups (parenthesised names,
+            # quoted strings, calls, memvars), followed by optional ADDITIVE.
             if name in ("PROCEDURE", "INDEX") and k < end \
                     and buf[k] == S.ARGJOIN \
-                    and (ungrouped and isinstance(es, Str) and es.text
-                         or _proc_group(es, not ungrouped)):
+                    and ((ungrouped and isinstance(es, Str) and es.text)
+                         or not ungrouped):
                 names = [es.text if ungrouped else _emit(es)]
                 while k < end and buf[k] == S.ARGJOIN:
                     k += 1
-                    if name == "PROCEDURE" and k < end and buf[k] == S.FC:
+                    if k < end and buf[k] == S.FC:
                         v, k, _u = dec_set_value(buf, k, end, syms, sid=buf[1])
-                        if not _proc_group(v, True):
-                            raise Unsupported("SET trailing bytes")
                         names.append(_emit(v))
                         continue
                     if k + 3 > end or buf[k] != S.STR:
@@ -21085,43 +21505,30 @@ def _dec_statement(buf, syms):
                 handler, t = _on_handler_text(buf, t, end)
                 return OnStmt("SELECTION BAR", handler, popup=popup, bar=es[0])
             if kind == S.DEFINE_PAD_KW:
-                # r216-onselpad: `d0 bc` is ON SELECTION PAD — the
-                # SELECTION-prefix sibling of `31 bc` ON PAD (r172). Only
-                # the carried frame: a bare `f7` pad, `c3` OF, the `ec 02`
-                # _MSYSMENU system id, an `fb` handler. Position decides:
-                # bc is the PAD kind byte under 31 here and the DEFINE
-                # keyword under 73. A paren/quoted/system pad, a non-02
-                # OF menu, and a missing OF all compile on the oracle but
-                # no scored-split carrier holds any of them, so each keeps
-                # the lane's kind refusal rather than widening the arm.
-                if t + 3 > end or buf[t] != S.SYM:
+                # r216-onselpad / r317-onselpad / r329-onselforeach:
+                # `31 d0 bc <pad> c3 <menu> fb<handler>` where both <pad> and
+                # <menu> accept a bare f7 symbol, a parenthesised fc <Paren> fd
+                # group, or a system ec <id> (MENU_PAD_IDS / MENU_POPUP_IDS).
+                def _dec_pad_or_menu(pos, id_map):
+                    if pos + 3 <= end and buf[pos] == S.SYM:
+                        return _sym(syms, S.u16(buf, pos + 1)), pos + 3
+                    if pos < end and buf[pos] == S.FC:
+                        es, k = _dec_expr(buf, pos + 1, end, syms,
+                                          stop_bytes=_IF_COND_STOP)
+                        if len(es) == 1 and isinstance(es[0], Paren) \
+                                and k < end and buf[k] == S.FD:
+                            return _emit(es[0]), k + 1
+                        raise Unsupported("ON SELECTION kind 0xbc unmeasured")
+                    if pos + 2 <= end and buf[pos] == S.MENU_BAR_ID_MARK:
+                        nm = id_map.get(buf[pos + 1])
+                        if nm is not None:
+                            return nm, pos + 2
                     raise Unsupported("ON SELECTION kind 0xbc unmeasured")
-                pad = _sym(syms, S.u16(buf, t + 1))
-                t += 3
+
+                pad, t = _dec_pad_or_menu(t, S.MENU_PAD_IDS)
                 if t >= end or buf[t] != S.ON_SELECTION_OF:
                     raise Unsupported("ON SELECTION kind 0xbc unmeasured")
-                t += 1
-                if t < end and buf[t] == S.FC:
-                    # r317-onselpad: an OF menu the source parenthesises is
-                    # its own group with the 03 postfix, `c3 fc <expr> 03 fd`
-                    # (round317_cells o18 'OF (m.qm)'). A bare, quoted or
-                    # other system menu keeps the refusal.
-                    es, k = _dec_expr(buf, t + 1, end, syms,
-                                      stop_bytes=_IF_COND_STOP)
-                    if len(es) != 1 or not isinstance(es[0], Paren) \
-                            or k >= end or buf[k] != S.FD:
-                        raise Unsupported("ON SELECTION kind 0xbc unmeasured")
-                    menu = _emit(es[0])
-                    t = k + 1
-                    handler, t = _on_handler_text(buf, t, end)
-                    return OnStmt("SELECTION PAD", handler, popup=pad,
-                                  of_menu=menu)
-                if t + 2 > end or buf[t] != S.MENU_BAR_ID_MARK:
-                    raise Unsupported("ON SELECTION kind 0xbc unmeasured")
-                menu = S.MENU_POPUP_IDS.get(buf[t + 1])
-                if menu != "_MSYSMENU":
-                    raise Unsupported("ON SELECTION kind 0xbc unmeasured")
-                t += 2
+                menu, t = _dec_pad_or_menu(t + 1, S.MENU_POPUP_IDS)
                 handler, t = _on_handler_text(buf, t, end)
                 return OnStmt("SELECTION PAD", handler, popup=pad,
                               of_menu=menu)
@@ -21179,9 +21586,10 @@ def _dec_statement(buf, syms):
             if t + 3 <= end and buf[t] == S.SYM:
                 pad = _sym(syms, S.u16(buf, t + 1))
                 t += 3
-            elif t + 2 <= end and buf[t] == S.MENU_BAR_ID_MARK \
-                    and buf[t + 1] in S.MENU_BAR_IDS:
-                pad = S.MENU_BAR_IDS[buf[t + 1]]
+            elif t + 2 <= end and buf[t] == S.MENU_BAR_ID_MARK and (
+                    buf[t + 1] in S.MENU_BAR_IDS
+                    or buf[t + 1] in S.MENU_POPUP_IDS):
+                pad = S.MENU_BAR_IDS.get(buf[t + 1]) or S.MENU_POPUP_IDS[buf[t + 1]]
                 t += 2
             elif t < end and buf[t] == S.FC:
                 node, k = _fc_group(buf, t, end, syms)
@@ -21472,9 +21880,11 @@ def _dec_statement(buf, syms):
             raise Unsupported("AVERAGE shape")
         return AverageStmt(targets, values, for_cond=for_cond)
     if lead == 0x69:
-        # ALTER TABLE <t> ADD|ALTER COLUMN <col> <Type>[(w[,d])] [NULL]:
-        # CMD_SWEEP.md bound row (c0=ADD) + census gold pairs (bc=ALTER,
-        # quote.scx/pilistdetail2; d6=NULL tail, _internet.vcx carriers).
+        # ALTER TABLE <t> <clause>+ (r317-alterchain / r329-alterddl):
+        # supports ADD [COLUMN] / ALTER COLUMN (typed or constraint-only) /
+        # DROP COLUMN / RENAME COLUMN / SET CHECK / DROP CHECK|PRIMARY KEY|
+        # UNIQUE TAG|FOREIGN KEY TAG [SAVE] / ADD PRIMARY KEY|UNIQUE|FOREIGN KEY
+        # with full column constraints and NOVALIDATE, chained in source order.
         if end < 2 or buf[1] != 0x31:
             raise Unsupported("statement lead 0x69")
         t = 2
@@ -21492,74 +21902,190 @@ def _dec_statement(buf, syms):
             t = tk + 1
         else:
             raise Unsupported("statement lead 0x69")
-        # r317-alterchain: one ALTER TABLE carries several ADD / ALTER / DROP
-        # COLUMN clauses back to back, each `<kw> d5 ...` in source order
-        # (oracle round317_cells a01-a07, a35-a37), and a column clause may
-        # end in DEFAULT `0e fc <expr> [fd]`, behind NULL when both are
-        # written (a08-a11, a27-a29, a33); the group's closer is stripped at
-        # statement end and present ahead of a next clause (a29).
+
+        def _alt_fc(pos, err_msg):
+            if pos >= end or buf[pos] != S.FC:
+                raise Unsupported(err_msg)
+            es, u = _dec_expr(buf, pos + 1, end, syms, stop_bytes=_IF_COND_STOP)
+            if len(es) != 1:
+                raise Unsupported(err_msg)
+            if u < end and buf[u] == S.FD:
+                return es[0], u + 1
+            if u == end:
+                return es[0], u
+            raise Unsupported(err_msg)
+
+        def _alt_name(pos, err_msg):
+            if pos + 3 <= end and buf[pos] == S.SYM:
+                return _sym(syms, S.u16(buf, pos + 1)), pos + 3
+            if pos < end and buf[pos] == S.FC:
+                node, u = _alt_fc(pos, err_msg)
+                return _emit(node), u
+            raise Unsupported(err_msg)
+
         clauses = []
-        while True:
-            kw = None
-            if t < end:
-                kw = S.ALTER_TABLE_KEYWORDS.get(buf[t])
+        while t < end:
+            kw = S.ALTER_TABLE_KEYWORDS.get(buf[t])
             if kw is None:
-                raise Unsupported("ALTER TABLE keyword 0x%02x unmeasured"
-                                  % buf[t] if t < end else "ALTER TABLE truncated")
+                raise Unsupported("ALTER TABLE keyword 0x%02x unmeasured" % buf[t])
             t += 1
-            if (kw == "DROP" and not clauses and t + 6 <= end
-                    and buf[t:t + 3] == b"\xcc\x17\xca" and buf[t + 3] == S.SYM):
-                # r317-alterchain: DROP FOREIGN KEY TAG <tag> [SAVE] is
-                # `c2 cc 17 ca f7 <tag> [25]` (oracle round317_cells a17,
-                # a18); it ends the statement. The other DROP words (UNIQUE
-                # TAG d3, PRIMARY KEY cb 17, CHECK cd) stay refused.
-                tag = _sym(syms, S.u16(buf, t + 4))
-                t += 6
-                save = t < end and buf[t] == 0x25
-                if save:
-                    t += 1
-                if t != end:
+            # --- Table-level SET CHECK ---
+            if kw == "SET":
+                if t >= end or buf[t] != 0xCD:
                     raise Unsupported("ALTER TABLE trailing bytes")
-                return AlterTableStmt(table, kw, None, None, [], fk_tag=tag,
-                                      fk_save=save)
+                chk, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                txt = "SET CHECK %s" % _emit(chk)
+                if t < end and buf[t] == 0x10:
+                    err_e, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                    txt += " ERROR %s" % _emit(err_e)
+                if t < end and buf[t] == 0xD2:
+                    txt += " NOVALIDATE"
+                    t += 1
+                clauses.append(AlterTableStmt(table, kw, None, None, [],
+                                              raw_clause=txt))
+                continue
+            # --- RENAME COLUMN <old> TO <new> ---
+            if kw == "RENAME":
+                if t >= end or buf[t] != 0xD5:
+                    raise Unsupported("ALTER TABLE COLUMN clause missing")
+                old_col, t = _alt_name(t + 1, "ALTER TABLE column missing")
+                if t >= end or buf[t] != S.TO_MARK:
+                    raise Unsupported("ALTER TABLE trailing bytes")
+                new_col, t = _alt_name(t + 1, "ALTER TABLE column missing")
+                clauses.append(AlterTableStmt(
+                    table, kw, old_col, None, [],
+                    raw_clause="RENAME COLUMN %s TO %s" % (old_col, new_col)))
+                continue
+            # --- Table-level DROP constraints ---
+            if kw == "DROP" and t < end and buf[t] != 0xD5:
+                if t + 3 <= end and buf[t:t + 3] == b"\xcc\x17\xca":
+                    tag, t = _alt_name(t + 3, "ALTER TABLE trailing bytes")
+                    save = t < end and buf[t] == 0x25
+                    if save:
+                        t += 1
+                    clauses.append(AlterTableStmt(
+                        table, kw, None, None, [], fk_tag=tag, fk_save=save,
+                        raw_clause="DROP FOREIGN KEY TAG %s%s"
+                        % (tag, " SAVE" if save else "")))
+                    continue
+                if t + 2 <= end and buf[t:t + 2] == b"\xd3\xca":
+                    tag, t = _alt_name(t + 2, "ALTER TABLE trailing bytes")
+                    clauses.append(AlterTableStmt(
+                        table, kw, None, None, [],
+                        raw_clause="DROP UNIQUE TAG %s" % tag))
+                    continue
+                if t + 2 <= end and buf[t:t + 2] == b"\xcb\x17":
+                    t += 2
+                    clauses.append(AlterTableStmt(
+                        table, kw, None, None, [],
+                        raw_clause="DROP PRIMARY KEY"))
+                    continue
+                if buf[t] == 0xCD:
+                    t += 1
+                    clauses.append(AlterTableStmt(
+                        table, kw, None, None, [],
+                        raw_clause="DROP CHECK"))
+                    continue
+                raise Unsupported("ALTER TABLE COLUMN clause missing")
+            # --- Table-level ADD constraints ---
+            if kw == "ADD" and t < end and (
+                    buf[t] == 0xD3
+                    or (t + 1 < end and buf[t] in (0xCB, 0xCC) and buf[t + 1] == 0x17)):
+                ckind = buf[t]
+                t += 1 if ckind == 0xD3 else 2
+                expr_node, t = _alt_fc(t, "ALTER TABLE trailing bytes")
+                if t >= end or buf[t] != 0xCA:
+                    raise Unsupported("ALTER TABLE trailing bytes")
+                tag, t = _alt_name(t + 1, "ALTER TABLE trailing bytes")
+                if ckind == 0xCC:
+                    if t >= end or buf[t] != 0xC9:
+                        raise Unsupported("ALTER TABLE trailing bytes")
+                    ref, t = _alt_name(t + 1, "ALTER TABLE trailing bytes")
+                    txt = "ADD FOREIGN KEY %s TAG %s REFERENCES %s" % (
+                        _emit(expr_node), tag, ref)
+                    if t < end and buf[t] == 0xCA:
+                        rtag, t = _alt_name(t + 1, "ALTER TABLE trailing bytes")
+                        txt += " TAG %s" % rtag
+                else:
+                    lead_w = "PRIMARY KEY" if ckind == 0xCB else "UNIQUE"
+                    txt = "ADD %s %s TAG %s" % (lead_w, _emit(expr_node), tag)
+                    if t < end and buf[t] == 0x6B:
+                        col_e, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                        txt += " COLLATE %s" % _emit(col_e)
+                clauses.append(AlterTableStmt(table, kw, None, None, [],
+                                              raw_clause=txt))
+                continue
+            # --- Column-level ADD / ALTER / DROP ---
             column_word = t < end and buf[t] == 0xD5
             if column_word:
                 t += 1
             elif not (kw == "ADD" and t + 3 <= end and buf[t] == S.SYM):
-                # r222-altnocolumn: ADD without the COLUMN word spends a bare
-                # symbol column; ALTER or DROP without it, and a grouped column
-                # without it, stay refused.
                 raise Unsupported("ALTER TABLE COLUMN clause missing")
             if t + 3 <= end and buf[t] == S.SYM:
                 col = _sym(syms, S.u16(buf, t + 1))
                 t += 3
             elif column_word and t < end and buf[t] == S.FC:
-                # r49-valsweep: the column name is a name EXPRESSION as readily as
-                # a name — `ALTER TABLE (m.a) ADD COLUMN (m.b) M` groups both
-                ces, ck = _dec_expr(buf, t + 1, end, syms, stop_bytes=_IF_COND_STOP)
-                if len(ces) != 1 or ck >= end or buf[ck] != S.FD:
-                    raise Unsupported("ALTER TABLE column missing")
-                col = _emit(ces[0])
-                t = ck + 1
+                col_e, t = _alt_fc(t, "ALTER TABLE column missing")
+                col = _emit(col_e)
             else:
                 raise Unsupported("ALTER TABLE column missing"
                                   if column_word
                                   else "ALTER TABLE COLUMN clause missing")
-            if kw in S.ALTER_TABLE_BARE_KEYWORDS:
-                # DROP COLUMN spends the column and nothing else. A type or
-                # NOVALIDATE tail falls to the trailing-bytes refusal below.
-                typ = None
-            elif t < end and buf[t] in (S.STR, S.STR2):
-                n = S.u16(buf, t + 1)
-                if t + 3 + n > end:
-                    raise Unsupported("ALTER TABLE type truncated")
-                typ = _payload_text(buf[t + 3:t + 3 + n])
-                t += 3 + n
-            else:
+            if kw == "DROP":
+                cons = []
+                if t < end and buf[t] == 0xD2:
+                    cons.append("NOVALIDATE")
+                    t += 1
+                clauses.append(AlterTableStmt(table, kw, col, None, [],
+                                              constraints=cons))
+                continue
+            # --- ALTER COLUMN <col> without type (SET/DROP DEFAULT|CHECK, NULL/NOT NULL) ---
+            if kw == "ALTER" and not (t < end and buf[t] in (S.STR, S.STR2)):
+                action_txt = None
+                if t + 2 <= end and buf[t:t + 2] == b"\xca\x0e":
+                    de, t = _alt_fc(t + 2, "ALTER TABLE trailing bytes")
+                    action_txt = "SET DEFAULT %s" % _emit(de)
+                elif t + 2 <= end and buf[t:t + 2] == b"\xc2\x0e":
+                    t += 2
+                    action_txt = "DROP DEFAULT"
+                elif t + 2 <= end and buf[t:t + 2] == b"\xca\xcd":
+                    ce, t = _alt_fc(t + 2, "ALTER TABLE trailing bytes")
+                    action_txt = "SET CHECK %s" % _emit(ce)
+                    if t < end and buf[t] == 0x10:
+                        ee, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                        action_txt += " ERROR %s" % _emit(ee)
+                elif t + 2 <= end and buf[t:t + 2] == b"\xc2\xcd":
+                    t += 2
+                    action_txt = "DROP CHECK"
+                elif t + 2 <= end and buf[t:t + 2] == b"\x0a\xd6":
+                    t += 2
+                    action_txt = "NOT NULL"
+                elif t < end and buf[t] == 0xD6:
+                    t += 1
+                    action_txt = "NULL"
+                else:
+                    raise Unsupported("ALTER TABLE type missing")
+                if t < end and buf[t] == 0xD2:
+                    action_txt += " NOVALIDATE"
+                    t += 1
+                clauses.append(AlterTableStmt(
+                    table, kw, col, None, [],
+                    raw_clause="ALTER COLUMN %s %s" % (col, action_txt)))
+                continue
+            # --- Typed ADD [COLUMN] / ALTER COLUMN ---
+            if t >= end or buf[t] not in (S.STR, S.STR2):
                 raise Unsupported("ALTER TABLE type missing")
+            n = S.u16(buf, t + 1)
+            if t + 3 + n > end:
+                raise Unsupported("ALTER TABLE type truncated")
+            typ = _payload_text(buf[t + 3:t + 3 + n])
+            if not typ:
+                raise Unsupported("ALTER TABLE COLUMN clause missing"
+                                  if not column_word
+                                  else "ALTER TABLE type missing")
+            t += 3 + n
             widths = []
             if t < end and buf[t] == 0x02:
-                # width/decimal group, the CREATE CURSOR field-argument grammar
                 t += 1
                 while True:
                     if t >= end or buf[t] != S.FC:
@@ -21578,58 +22104,66 @@ def _dec_statement(buf, syms):
                 if t >= end or buf[t] != 0x03:
                     raise Unsupported("ALTER TABLE width group unterminated")
                 t += 1
-            if not column_word:
-                # r222-altnocolumn: the carried envelope is a sized type and
-                # nothing else — a bare or empty type, and any tail behind the
-                # widths (NULL included), stay refused.
-                if clauses or not typ or not widths or t != end:
-                    raise Unsupported("ALTER TABLE COLUMN clause missing")
-                return AlterTableStmt(table, kw, col, typ, widths, False, None,
-                                      False)
+            # Column constraints in VFP9 canonical wire order:
+            #   [0a d6 | d6] [0e DEFAULT] [cd CHECK [10 ERROR]]
+            #   [d8 AUTOINC [d4 NEXTVALUE [c7 STEP]]]
+            #   [cb 17 PRIMARY KEY | d3 UNIQUE] [6b COLLATE]
+            #   [c9 REFERENCES [ca TAG]] [bd NOCPTRANS] [d2 NOVALIDATE]
             null = False
             nextvalue = None
-            if (kw == "ALTER" and not widths and typ == "I"
-                    and t < end and buf[t] == 0xD8):
-                # r222-altautoinc: AUTOINC NEXTVALUE behind a size-less I
-                # ALTER COLUMN — the CREATE-field d8/d4 pair. Bare AUTOINC, a
-                # missing NEXTVALUE group, STEP, the pair under ADD, NULL on
-                # either side, and sized or non-I types all compile but stay
-                # refused: no carrier holds them.
-                t += 1
-                if t >= end or buf[t] != 0xD4:
-                    raise Unsupported("ALTER TABLE trailing bytes")
-                if t + 1 >= end or buf[t + 1] != S.FC:
-                    raise Unsupported("ALTER TABLE trailing bytes")
-                ves, vk = _dec_expr(buf, t + 2, end, syms,
-                                    stop_bytes=_IF_COND_STOP)
-                if len(ves) != 1:
-                    raise Unsupported("ALTER TABLE trailing bytes")
-                vk += 1 if vk < end and buf[vk] == S.FD else 0
-                nextvalue = ves[0]
-                t = vk
+            default = None
+            cons = []
+            if t + 2 <= end and buf[t:t + 2] == b"\x0a\xd6":
+                cons.append("NOT NULL")
+                t += 2
             elif t < end and buf[t] == 0xD6:
                 null = True
+                cons.append("NULL")
                 t += 1
-
-            default = None
-            if (nextvalue is None and typ is not None and t + 1 < end
-                    and buf[t] == 0x0E and buf[t + 1] == S.FC):
-                des, dk = _dec_expr(buf, t + 2, end, syms,
-                                    stop_bytes=_IF_COND_STOP)
-                if len(des) != 1:
-                    raise Unsupported("ALTER TABLE trailing bytes")
-                if dk < end and buf[dk] == S.FD:
-                    dk += 1
-                default = des[0]
-                t = dk
-            clauses.append(AlterTableStmt(table, kw, col, typ, widths, null,
-                                          nextvalue, default=default))
-            if (t + 1 < end and buf[t] in S.ALTER_TABLE_KEYWORDS
-                    and buf[t + 1] == 0xD5):
-                continue
-            break
-        if t != end:
-            raise Unsupported("ALTER TABLE trailing bytes")
+            if t < end and buf[t] == 0x0E:
+                default, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                cons.append("DEFAULT %s" % _emit(default))
+            if t < end and buf[t] == 0xCD:
+                ce, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                cons.append("CHECK %s" % _emit(ce))
+                if t < end and buf[t] == 0x10:
+                    ee, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                    cons.append("ERROR %s" % _emit(ee))
+            if t < end and buf[t] == 0xD8:
+                t += 1
+                cons.append("AUTOINC")
+                if t < end and buf[t] == 0xD4:
+                    nextvalue, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                    cons.append("NEXTVALUE %s" % _emit(nextvalue))
+                    if t < end and buf[t] == 0xC7:
+                        st_e, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                        cons.append("STEP %s" % _emit(st_e))
+            if t + 2 <= end and buf[t:t + 2] == b"\xcb\x17":
+                cons.append("PRIMARY KEY")
+                t += 2
+            elif t < end and buf[t] == 0xD3:
+                cons.append("UNIQUE")
+                t += 1
+            if t < end and buf[t] == 0x6B:
+                col_e, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                cons.append("COLLATE %s" % _emit(col_e))
+            if t < end and buf[t] == 0xC9:
+                ref, t = _alt_name(t + 1, "ALTER TABLE trailing bytes")
+                cons.append("REFERENCES %s" % ref)
+                if t < end and buf[t] == 0xCA:
+                    rtag, t = _alt_name(t + 1, "ALTER TABLE trailing bytes")
+                    cons.append("TAG %s" % rtag)
+            if t < end and buf[t] == 0xBD:
+                cons.append("NOCPTRANS")
+                t += 1
+            if t < end and buf[t] == 0xD2:
+                cons.append("NOVALIDATE")
+                t += 1
+            clauses.append(AlterTableStmt(
+                table, kw, col, typ, widths, null, nextvalue,
+                column_word=column_word, default=default, constraints=cons))
+        if not clauses:
+            raise Unsupported("ALTER TABLE truncated")
         clauses[0].more = clauses[1:]
         return clauses[0]
     if lead == 0x2F:
@@ -23673,7 +24207,8 @@ def lift_program(mod):
     ids = class_identities(mod.data, mod.offset, span_end,
                            codec=c_codec, preserve_raw=c_preserve)
     if not ids:
-        procs = procedure_names(mod.data, mod.offset, span_end)
+        procs = procedure_names(mod.data, mod.offset, span_end,
+                                codec=c_codec, preserve_raw=c_preserve)
         secs = list(mod.sections)
         nonempty = [sec for sec in secs if not sec.is_empty]
         out = []
@@ -23687,7 +24222,8 @@ def lift_program(mod):
         # module body, which is also what keeps an unclaimed section from being
         # dropped instead of emitted.
         bound = ({o + PROLOGUE_BASE: n for n, o in
-                  procedure_directory(mod.data, mod.offset, span_end)}
+                  procedure_directory(mod.data, mod.offset, span_end,
+                                      codec=c_codec, preserve_raw=c_preserve)}
                  if procs else {})
         # Pair names against every section, including empty PROCEDURE
         # bodies (r44-stmtcount: Activate compiles to an empty section).
@@ -23722,7 +24258,9 @@ def lift_program(mod):
             # a record that really carries none keeps the synthetic naming.
             bound = dict(
                 (o + PROLOGUE_BASE, n)
-                for n, o in procedure_directory(mod.data, mod.offset, span_end))
+                for n, o in procedure_directory(
+                    mod.data, mod.offset, span_end,
+                    codec=c_codec, preserve_raw=c_preserve))
             procs = [bound.get(sec.offset) or "_m%d" % (i + 1)
                      for i, sec in enumerate(body)]
         elif procs:
@@ -23776,7 +24314,9 @@ def lift_program(mod):
     # in class order. `class_init_offsets` applies that rule and tells a real
     # empty class-init from the FXP footer phantom the way class_identities
     # already does: the class directory sits behind the last class-init.
-    init_offs = set(class_init_offsets(mod.data, mod.offset, span_end))
+    init_offs = set(class_init_offsets(
+        mod.data, mod.offset, span_end,
+        codec=c_codec, preserve_raw=c_preserve))
     # r46-classinit: drop a trailing phantom empty (footer false section)
     # when rest already has a nonempty member. Keep a lone trailing empty
     # — that is an empty class with no methods (mixed top-level + class) —
@@ -23824,7 +24364,8 @@ def lift_program(mod):
     # stands ahead of a member's, the members are the bound sections and each
     # class is emitted at its first member's place, so the recompile numbers
     # them as stored.
-    placement = _index_placement(mod, secs, inits)
+    placement = _index_placement(mod, secs, inits,
+                                 codec=c_codec, preserve_raw=c_preserve)
     if placement is not None:
         split_procs, walk = placement
         leftover_procs = []
@@ -23918,7 +24459,8 @@ def lift_program(mod):
             if prev is not None:
                 extra_names = [
                     n for n in _method_names(
-                        mod.data, prev.end + 2, inits[0].offset)
+                        mod.data, prev.end + 2, inits[0].offset,
+                        codec=c_codec, preserve_raw=c_preserve)
                     if n not in used
                 ]
         for pi, psec in enumerate(leftover_procs):
@@ -23961,7 +24503,9 @@ def _without_table_phantoms(mod, secs):
 _DIRECTORY_LEAD = 37
 
 
-def _index_placement(mod, secs, inits):
+def _index_placement(mod, secs, inits, *,
+                     codec: str | None = None,
+                     preserve_raw: bool = False):
     """r306-classplace: member sections by registration index, or None.
 
     The method directory in front of the first class-init holds one entry per
@@ -23986,7 +24530,8 @@ def _index_placement(mod, secs, inits):
     if first is None or first < 2:
         return None
     entries = _member_directory(mod.data, secs[first - 1].end + 2,
-                                inits[0].offset)
+                                inits[0].offset,
+                                codec=codec, preserve_raw=preserve_raw)
     leads = (bytes([S.CLASS_INIT_METHOD]),
              bytes([S.CLASS_INIT_PROTECTED]),
              bytes([S.CLASS_INIT_HIDDEN]))
@@ -24060,7 +24605,9 @@ def _index_placement(mod, secs, inits):
     return [[secs[k] for k in ks] for ks in per], walk
 
 
-def _member_directory(buf, start, stop):
+def _member_directory(buf, start, stop, *,
+                      codec: str | None = None,
+                      preserve_raw: bool = False):
     """(name, u32, member flag, class) per method-directory entry, in order."""
     pos = _skip_symbol_table(buf, start, stop)
     out = []
@@ -24071,7 +24618,8 @@ def _member_directory(buf, start, stop):
         if not (1 <= nlen <= 128) or pos + 2 + nlen + 8 > len(buf) \
                 or pos + 2 + nlen > stop:
             break
-        name = _ident_bytes(buf[pos + 2:pos + 2 + nlen], dotted=True)
+        name = _ident_bytes(buf[pos + 2:pos + 2 + nlen], dotted=True,
+                            codec=codec, preserve_raw=preserve_raw)
         if name is None:
             break
         j = pos + 2 + nlen
@@ -24955,6 +25503,24 @@ def _emit(node):
         if node.width is None:
             return node.spelling
         v = float(node.spelling)
+        if not _math.isfinite(v):
+            # r331-nonfinitefloat: IEEE +/-inf folded by VFP9 overflow cannot
+            # be formatted via "%0*.*f" (which produced "0000000inf" and leaked
+            # ValueError) or emitted as bare "inf". Emit measured VFP9 SP2
+            # overflow preimages where width/decimals/marked match; refuse all
+            # other non-finite floats (including NaN) via Unsupported.
+            if _math.isinf(v):
+                if node.marked and node.decimals == 0 and node.width == 10:
+                    return "10^400" if v > 0 else "(-10)^401"
+                if (node.marked and node.decimals > 0
+                        and node.width == 11 + node.decimals):
+                    z = "0" * node.decimals
+                    return ("10.%s^400" % z) if v > 0 else ("(-10.%s)^401" % z)
+                if not node.marked and node.decimals == 0 and node.width == 11 and v < 0:
+                    return "-(10^400)"
+                if node.marked and node.decimals == 0 and node.width == 40:
+                    return "1e308 * 10" if v > 0 else "-1e308 * 10"
+            raise Unsupported("non-finite float literal")
         s = "%0*.*f" % (node.width, node.decimals, v)
         fits = len(s) == node.width and (
             float(s) == v or abs(float(s) - v) <= _math.ulp(v))
@@ -25352,9 +25918,15 @@ def _emit_line(ast):
         return "STORE %s TO %s" % (_emit(ast.expr), ", ".join(_emit(t) for t in ast.targets))
     if isinstance(ast, Print):
         head = "??" if ast.ee else "?"
-        line = (head + " " + ", ".join(
-            _emit(a) + (" AT " + _emit(ast.arg_at[i]) if i in ast.arg_at else "")
-            for i, a in enumerate(ast.args))).rstrip()
+        parts = []
+        for i, a in enumerate(ast.args):
+            p = _emit(a)
+            if i in ast.arg_clauses:
+                p += " " + " ".join(ast.arg_clauses[i])
+            elif i in ast.arg_at:
+                p += " AT " + _emit(ast.arg_at[i])
+            parts.append(p)
+        line = (head + " " + ", ".join(parts)).rstrip()
         if ast.at is not None:
             line += " AT " + _emit(ast.at)
         return line
@@ -26051,50 +26623,65 @@ def _emit_line(ast):
         return "RELEASE " + ", ".join(ast.names)
     if isinstance(ast, AtCommand):
         txt = "@ %s, %s" % (_emit(ast.row), _emit(ast.col))
+        if getattr(ast, "box_4coord", None) is not None:
+            _, bstr = ast.box_4coord
+            txt += ", %s, %s BOX" % (_emit(ast.corner[0]), _emit(ast.corner[1]))
+            if bstr is not None:
+                txt += " %s" % _emit(bstr)
+            return txt
+        if getattr(ast, "prompt", None) is not None:
+            pexpr, pmsg = ast.prompt
+            txt += " PROMPT %s" % _emit(pexpr)
+            if pmsg is not None:
+                txt += " MESSAGE %s" % _emit(pmsg)
+            if ast.color is not None:
+                txt += " " + _emit_at_color(ast.color)
+            return txt
+        if getattr(ast, "menu", None) is not None:
+            arr_nm, mn, mm, mtitle, mshadow = ast.menu
+            txt += " MENU %s, %s" % (arr_nm, _emit(mn))
+            if mm is not None:
+                txt += ", %s" % _emit(mm)
+            if mtitle is not None:
+                txt += " TITLE %s" % _emit(mtitle)
+            if mshadow:
+                txt += " SHADOW"
+            return txt
         if getattr(ast, "clear", False):
             txt += " CLEAR"
+        elif getattr(ast, "fill", False):
+            txt += " FILL"
         if ast.corner is not None:
             txt += " TO %s, %s" % (_emit(ast.corner[0]), _emit(ast.corner[1]))
+            for piece in (getattr(ast, "box_tail", None) or ()):
+                txt += " " + piece
+        has_get_color = any(
+            c.startswith("COLOR ")
+            for _, c in (getattr(ast, "get_clauses", None) or ()))
         if ast.say is not None:
             txt += " SAY %s" % _emit(ast.say)
-        if getattr(ast, "bitmap", False):
-            txt += " BITMAP"
-        if getattr(ast, "stretch", False):
-            txt += " STRETCH"
-        get = getattr(ast, "get", None)
-        if get is not None:
-            # r237-atfont: the GET bank in the one canonical wire order;
-            # the recompile re-canonicalises whatever source order fed it.
-            var, default, font, style, size, lorange = get
-            txt += " GET %s" % var
-            if default is not None:
-                txt += " DEFAULT %s" % _emit(default)
-            if font:
-                txt += " FONT " + ", ".join(_emit(e) for e in font)
-            if style is not None:
-                txt += " STYLE %s" % _emit(style)
-            if size:
-                txt += " SIZE " + ", ".join(_emit(e) for e in size)
-            if lorange is not None:
-                txt += " RANGE " + ", ".join(_emit(e) for e in lorange)
-        if ast.picture is not None:
-            txt += " PICTURE %s" % _emit(ast.picture)
-        if getattr(ast, "valid", None) is not None:
-            # r239-atvalid: PICTURE then VALID is the wire order. The
-            # compiler puts VALID there whatever order the source wrote.
-            txt += " VALID %s" % _emit(ast.valid)
-        color = getattr(ast, "color", None)
-        if color is not None:
-            kind = color[0]
-            if kind == "code":
-                txt += " COLOR %s" % _emit_at_color_code(color[1])
-            elif kind == "scheme":
-                txt += " COLOR SCHEME %s" % _emit(color[1])
-            elif kind == "rgb":
-                txt += " COLOR RGB(%s, %s, %s)" % (
-                    _emit(color[1]), _emit(color[2]), _emit(color[3]))
+            for piece in (getattr(ast, "say_clauses", None) or ()):
+                txt += " " + piece
+            if ast.color is not None and has_get_color:
+                txt += " " + _emit_at_color(ast.color)
+        if ast.get is not None:
+            kw = "EDIT" if getattr(ast, "edit", False) else "GET"
+            txt += " %s %s" % (kw, ast.get)
+            clauses = list(getattr(ast, "get_clauses", None) or ())
+            # r328-atgetedit: emit unanchored clauses in canonical order and
+            # anchored clauses sorted by earliest newly-introduced symbol index
+            # so reordered VALID/WHEN/MESSAGE/ERROR/OPEN WINDOW match the
+            # original symbol table.
+            anchored = [c for c in clauses if c[0] is not None]
+            if len(anchored) >= 2 and [c[0] for c in anchored] != sorted(c[0] for c in anchored):
+                unanchored = [c[1] for c in clauses if c[0] is None]
+                ordered = unanchored + [c[1] for c in sorted(anchored, key=lambda c: c[0])]
             else:
-                txt += " COLOR %s" % _emit(color[1])
+                ordered = [c[1] for c in clauses]
+            for piece in ordered:
+                txt += " " + piece
+        if ast.color is not None and not (ast.say is not None and has_get_color):
+            txt += " " + _emit_at_color(ast.color)
         return txt
     if isinstance(ast, LocateFor):
         head = "LOCATE"
@@ -26196,7 +26783,8 @@ def _emit_line(ast):
         if ast.from_array is not None:
             return out
         return out + " (%s)" % ", ".join(
-            "%s %s%s" % (fname, tchar, bank.spell(values, S.CREATE_FIELD))
+            tchar if fname is None else "%s %s%s" % (
+                fname, tchar, bank.spell(values, S.CREATE_FIELD))
             for fname, tchar, values in ast.fields)
     if isinstance(ast, CreateStmt):
         if ast.sql_view is not None:
@@ -26746,23 +27334,29 @@ def _emit_line(ast):
         return text
     if isinstance(ast, AlterTableStmt):
         table = ast.table if isinstance(ast.table, str) else _emit(ast.table)
-        if ast.fk_tag is not None:
+        if ast.fk_tag is not None and not ast.more and ast.raw_clause is None:
             return "ALTER TABLE %s DROP FOREIGN KEY TAG %s%s" % (
                 table, ast.fk_tag, " SAVE" if ast.fk_save else "")
         text = "ALTER TABLE " + table
         for c in [ast] + ast.more:
+            if c.raw_clause is not None:
+                text += " " + c.raw_clause
+                continue
             text += " %s %s%s" % (c.action, "COLUMN " if c.column_word else "",
                                   c.column)
             if c.type is not None:
                 text += " " + c.type
             if c.widths:
                 text += "(%s)" % ", ".join(_emit(w) for w in c.widths)
-            if c.null:
-                text += " NULL"
-            if c.nextvalue is not None:
-                text += " AUTOINC NEXTVALUE %s" % _emit(c.nextvalue)
-            if c.default is not None:
-                text += " DEFAULT %s" % _emit(c.default)
+            if c.constraints:
+                text += " " + " ".join(c.constraints)
+            else:
+                if c.null:
+                    text += " NULL"
+                if c.nextvalue is not None:
+                    text += " AUTOINC NEXTVALUE %s" % _emit(c.nextvalue)
+                if c.default is not None:
+                    text += " DEFAULT %s" % _emit(c.default)
         return text
     if isinstance(ast, ModifyStmt):
         text = "MODIFY " + ast.kind

@@ -1,4 +1,4 @@
-# ABOUTME: Reconstruct .scx/.vcx tables by replacing METHODS with lifted source and clearing OBJCODE.
+# ABOUTME: Reconstruct .scx/.vcx (METHODS/OBJCODE) and .frx/.lbx (DataEnvironment TAG/TAG2) tables.
 # ABOUTME: Unresolvable IncludeFile memos are zeroed; FFC wincrypt/_reports headers are copied at compile.
 
 from __future__ import annotations
@@ -8,6 +8,7 @@ import struct
 from pathlib import Path
 
 from foxlift import codepage, container, lifter
+from foxlift.container import ACCEPTED_MAGICS
 from foxlift.dbf import Table, changed_ranges, table_codec, write_table
 
 # VFP FFC headers the compile driver copies beside the class (r44-includes).
@@ -42,37 +43,61 @@ def methods_bytes_from_objcode(code: bytes, codec: str | None = None) -> bytes:
 
 
 def reconstruct_table(path: Path) -> tuple[Table, list[dict]]:
-    """In-memory reconstruction of a form/class library table.
+    """In-memory reconstruction of a form/class library or report/label table.
 
-    Each record with OBJCODE gets METHODS replaced by lift_program emission
-    and OBJCODE pointer zeroed. Unresolvable IncludeFile (RESERVED8) is
-    zeroed. FFC headers stay for the compile driver to copy.
+    Forms/class libs (.scx/.vcx): each record with OBJCODE gets METHODS replaced
+    by lift_program emission and OBJCODE pointer zeroed; unresolvable IncludeFile
+    (RESERVED8) is zeroed while FFC headers stay for the compile driver.
+
+    Reports/labels (.frx/.lbx): each DataEnvironment record whose TAG2 starts
+    with a compiled module magic gets TAG replaced by lift_program emission and
+    TAG2 pointer zeroed. Non-code TAG2 records (printer DEVMODE, etc.) stay
+    byte-for-byte untouched.
     """
     path = Path(path)
     table = Table(path)
     codec = table_codec(path)
     notes = []
     names = {f.name for f in table.fields}
-    if not {"METHODS", "OBJCODE"} <= names:
-        return table, [{"error": "not a METHODS/OBJCODE table"}]
-    record_names = {}
-    for i, row in enumerate(table.records()):
-        code = row.get("OBJCODE", b"") or b""
-        if not code:
-            notes.append({"index": i, "action": "skip_empty_objcode"})
-            continue
-        record_names[i] = _objcode_names(code, codec)
-        try:
-            methods = methods_bytes_from_objcode(code, codec=codec)
-        except (lifter.Unsupported, ValueError) as exc:
-            notes.append({"index": i, "action": "lift_fail",
-                          "error": "%s: %s" % (type(exc).__name__, exc)})
-            continue
-        intents = table.reconstruct_methods(i, methods, clear_objcode=True)
-        notes.append({"index": i, "action": "reconstructed",
-                      "methods_len": len(methods), "intents": len(intents)})
-    notes.extend(clear_unresolvable_include(table, path, record_names))
-    return table, notes
+    if {"METHODS", "OBJCODE"} <= names:
+        record_names = {}
+        for i, row in enumerate(table.records()):
+            code = row.get("OBJCODE", b"") or b""
+            if not code:
+                notes.append({"index": i, "action": "skip_empty_objcode"})
+                continue
+            record_names[i] = _objcode_names(code, codec)
+            try:
+                methods = methods_bytes_from_objcode(code, codec=codec)
+            except (lifter.Unsupported, ValueError) as exc:
+                notes.append({"index": i, "action": "lift_fail",
+                              "error": "%s: %s" % (type(exc).__name__, exc)})
+                continue
+            intents = table.reconstruct_methods(i, methods, clear_objcode=True)
+            notes.append({"index": i, "action": "reconstructed",
+                          "methods_len": len(methods), "intents": len(intents)})
+        notes.extend(clear_unresolvable_include(table, path, record_names))
+        return table, notes
+    if {"TAG", "TAG2"} <= names:
+        for i, row in enumerate(table.records()):
+            code = row.get("TAG2", b"") or b""
+            if not code:
+                notes.append({"index": i, "action": "skip_empty_tag2"})
+                continue
+            if code[:4] not in ACCEPTED_MAGICS:
+                notes.append({"index": i, "action": "skip_noncode_tag2"})
+                continue
+            try:
+                tag = methods_bytes_from_objcode(code, codec=codec)
+            except (lifter.Unsupported, ValueError) as exc:
+                notes.append({"index": i, "action": "lift_fail",
+                              "error": "%s: %s" % (type(exc).__name__, exc)})
+                continue
+            intents = table.reconstruct_tag(i, tag, clear_tag2=True)
+            notes.append({"index": i, "action": "reconstructed",
+                          "tag_len": len(tag), "intents": len(intents)})
+        return table, notes
+    return table, [{"error": "not a METHODS/OBJCODE table"}]
 
 
 def _objcode_names(code: bytes, codec) -> set:
@@ -159,10 +184,11 @@ def write_reconstructed(src: Path, dest: Path) -> list[dict]:
 
 
 def header_and_noncode_diffs(before: Table, after: Table) -> dict:
-    """Byte ranges that moved outside METHODS/OBJCODE — the rewrite surface."""
+    """Byte ranges that moved outside METHODS/OBJCODE (or TAG/TAG2) — the rewrite surface."""
     b_dbf, b_memo = before.serialize()
     a_dbf, a_memo = after.serialize()
-    skip = {"METHODS", "OBJCODE"}
+    names = {f.name for f in before.fields}
+    skip = {"METHODS", "OBJCODE"} if {"METHODS", "OBJCODE"} <= names else {"TAG", "TAG2"}
     field_hits: dict[str, int] = {}
     n = min(len(before.record_bytes), len(after.record_bytes))
     for i in range(n):

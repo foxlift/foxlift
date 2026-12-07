@@ -3,6 +3,13 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 0.9.9 — 2026-12-07
+
+- Extract nested project directories and keep colliding member names distinct. Existing output files are protected by default. Reports and labels recover their DataEnvironment source, and project assembly includes labels and nested members.
+- Recover generated menus, zero-argument window functions and more legacy `@` clauses. Handle additional table constraints, array parameters, grouped procedure and index lists, and multi-argument output formatting.
+- Decode more DBF code pages and preserve multibyte procedure, class and method names. Report partial recovery when program assembly or table reconstruction fails.
+- Recover measured floating-point overflow expressions and report unsupported non-finite literals without crashing.
+
 ## 0.9.8 — 2026-12-06
 
 - Preserve exact source bytes across mixed code-page and raw high-byte literals in form/class methods and CLI output, keeping multi-byte DBCS characters distinct from undecodable single bytes and preserving DBCS quote context.

@@ -8,21 +8,23 @@ from pathlib import Path
 
 from foxlift.dbf import Table, refuse_corpus_dest, write_table
 
-# TYPE codes from docs/FORMAT.md plus D-family native APPEND (M menu, D table).
+# TYPE codes from docs/FORMAT.md plus D-family native APPEND (M menu, D table, B label).
 SUFFIX_TYPE = {
     ".prg": "P",
     ".mpr": "P",
+    ".qpr": "Q",
     ".scx": "K",
     ".vcx": "V",
     ".mnx": "M",
     ".frx": "R",
+    ".lbx": "B",
     ".h": "T",
     ".dbf": "D",
     ".bmp": "x",
 }
 SKIP_SUFFIX = {
-    ".pjx", ".pjt", ".app", ".exe", ".fxp", ".mpx", ".err",
-    ".sct", ".vct", ".frt", ".mnt", ".fpt", ".cdx",
+    ".pjx", ".pjt", ".app", ".exe", ".fxp", ".mpx", ".qpx", ".spx", ".err",
+    ".sct", ".vct", ".frt", ".lbt", ".mnt", ".fpt", ".cdx",
 }
 
 
@@ -48,22 +50,31 @@ def _row_key(row: dict) -> str:
 
 
 def members_from_tree(tree: Path) -> list[dict]:
-    """Project members in the extracted tree. Memo sidecars and binaries skipped."""
+    """Project members in the extracted tree (recursively). Memo sidecars and binaries skipped."""
     tree = Path(tree)
     rows = []
-    for p in sorted(tree.iterdir()):
+    for p in sorted(tree.rglob("*")):
         if not p.is_file():
             continue
         ext = p.suffix.lower()
         if ext in SKIP_SUFFIX or ext not in SUFFIX_TYPE:
             continue
+        rel = p.relative_to(tree).as_posix()
         rows.append({
-            "filename": p.name,
+            "filename": rel.replace("/", "\\"),
             "type": SUFFIX_TYPE[ext],
             "key": p.stem.upper()[:32],
             "path": p,
         })
     return rows
+
+
+def _norm_rel(name: str) -> str:
+    return name.replace("\\", "/").lstrip("./").lower()
+
+
+def _norm_base(name: str) -> str:
+    return name.replace("\\", "/").split("/")[-1].lower()
 
 
 def write_generated_pjx(
@@ -81,21 +92,24 @@ def write_generated_pjx(
     refuse_corpus_dest(dest)
     t = Table(template)
     p_idx = next(i for i, r in enumerate(t.records()) if _row_type(r) == "P")
-    present = {Path(_row_name(r)).name.lower() for r in t.records()}
-    startup_key = Path(startup_prg).stem.upper()
+    present_rel = {_norm_rel(_row_name(r)) for r in t.records()}
+    present_base = {_norm_base(_row_name(r)) for r in t.records()}
+    startup_key = Path(startup_prg.replace("\\", "/")).stem.upper()
     for mem in members_from_tree(tree):
-        if mem["filename"].lower() in present:
+        rel_l = _norm_rel(mem["filename"])
+        base_l = _norm_base(mem["filename"])
+        if rel_l in present_rel or base_l in present_base:
             continue
-        if mem["type"] == "P" and mem["filename"].lower().endswith(".prg"):
+        if mem["type"] == "P" and base_l.endswith(".prg"):
             continue
         obj = b""
-        if mem["filename"].lower().endswith(".mpr"):
+        if base_l.endswith(".mpr"):
             sib = mem["path"].with_suffix(".mpx")
             if sib.is_file():
                 obj = sib.read_bytes()
         t.append_clone(
             p_idx,
-            NAME=(mem["filename"] + "\x00").encode("ascii"),
+            NAME=(mem["filename"] + "\x00").encode("latin1"),
             TYPE=mem["type"],
             KEY=mem["key"],
             MAINPROG=False,

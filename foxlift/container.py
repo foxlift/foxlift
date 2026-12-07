@@ -190,10 +190,10 @@ def _base_and_lib(raw: bytes, *, codec: str | None = None,
     if len(raw) > 254:
         return None
     if b":" not in raw:
-        base = _ident_bytes(raw)
+        base = _ident_bytes(raw, codec=codec, preserve_raw=preserve_raw)
         return (base, "") if base is not None else None
     base_b, lib_b = raw.split(b":", 1)
-    base = _ident_bytes(base_b)
+    base = _ident_bytes(base_b, codec=codec, preserve_raw=preserve_raw)
     if base is None or not (1 <= len(lib_b) <= 252):
         return None
     if any(b < 0x20 or b == 0x7F for b in lib_b):
@@ -210,24 +210,45 @@ def _u16le(buf: bytes, i: int) -> int:
 _METHOD_INDEX_LEADS = (0xA2, 0xA3, 0x9E)
 
 
-def _ident_bytes(raw: bytes, *, dotted: bool = False) -> str | None:
-    """Stored identifier as a latin-1 carrier. ASCII letter/_ or a DBCS lead
-    may start a name; digits follow. ``dotted`` allows ``object.event``
-    (ADD OBJECT methods in the method directory)."""
+_DBCS_CODECS = frozenset({
+    "gbk", "cp936", "big5", "cp950", "cp932", "shift_jis", "cp949", "euc_kr",
+})
+
+
+def _ident_bytes(raw: bytes, *, dotted: bool = False,
+                 codec: str | None = None,
+                 preserve_raw: bool = False) -> str | None:
+    """Stored identifier decoded through ``codec`` (or latin-1 when None).
+    ASCII letter/_ or a high/DBCS lead may start a name; digits follow.
+    ``dotted`` allows ``object.event`` (ADD OBJECT methods in the method
+    directory). DBCS trail bytes in 0x40..0x7E (e.g. GBK 0x81 0x40) are
+    accepted only as the second byte of a valid DBCS character pair."""
     if not raw:
         return None
-    first = raw[0]
-    if not (65 <= first <= 90 or 97 <= first <= 122 or first == 95
-            or first >= 0x80):
-        return None
-    for b in raw[1:]:
-        if (65 <= b <= 90 or 97 <= b <= 122 or 48 <= b <= 57 or b == 95
-                or b >= 0x80):
+    dbcs_codec = codec if (codec and codec.lower() in _DBCS_CODECS) else "gbk"
+    i = 0
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b >= 0x80:
+            if (b >= 0x81 and i + 1 < n and 0x40 <= raw[i + 1] <= 0x7E):
+                try:
+                    raw[i:i + 2].decode(dbcs_codec)
+                except UnicodeDecodeError:
+                    return None
+                i += 2
+                continue
+            i += 1
             continue
-        if dotted and b == 46:
-            continue
-        return None
-    return raw.decode("latin1")
+        if i == 0:
+            if not (65 <= b <= 90 or 97 <= b <= 122 or b == 95):
+                return None
+        else:
+            if not (65 <= b <= 90 or 97 <= b <= 122 or 48 <= b <= 57
+                    or b == 95 or (dotted and b == 46)):
+                return None
+        i += 1
+    return _codepage.decode_source_bytes(raw, codec, preserve_raw=preserve_raw)
 
 
 def _skip_symbol_table(buf: bytes, pos: int, end: int) -> int:
@@ -246,14 +267,17 @@ def _skip_symbol_table(buf: bytes, pos: int, end: int) -> int:
     return cur
 
 
-def _method_names(buf: bytes, start: int, stop: int) -> list[str]:
+def _method_names(buf: bytes, start: int, stop: int, *,
+                  codec: str | None = None,
+                  preserve_raw: bool = False) -> list[str]:
     pos = _skip_symbol_table(buf, start, stop)
     names: list[str] = []
     while pos + 3 <= stop:
         nlen = _u16le(buf, pos)
         if not (1 <= nlen <= 128) or pos + 2 + nlen > stop:
             break
-        ident = _ident_bytes(buf[pos + 2:pos + 2 + nlen], dotted=True)
+        ident = _ident_bytes(buf[pos + 2:pos + 2 + nlen], dotted=True,
+                             codec=codec, preserve_raw=preserve_raw)
         if ident is None:
             break
         names.append(ident)
@@ -298,7 +322,8 @@ def _class_records(buf: bytes, off: int, end: int, *,
             nlen = _u16le(buf, pos)
             if not (1 <= nlen <= 128) or pos + 2 + nlen + 2 > end:
                 break
-            name = _ident_bytes(buf[pos + 2:pos + 2 + nlen])
+            name = _ident_bytes(buf[pos + 2:pos + 2 + nlen],
+                                codec=codec, preserve_raw=preserve_raw)
             if name is None:
                 break
             j = pos + 2 + nlen
@@ -338,11 +363,14 @@ def _class_records(buf: bytes, off: int, end: int, *,
 
 
 def class_init_offsets(buf: bytes, off: int = 0,
-                       end: int | None = None) -> list[int]:
+                       end: int | None = None, *,
+                       codec: str | None = None,
+                       preserve_raw: bool = False) -> list[int]:
     """Offsets of the class-init sections, one per class, in class order."""
     if end is None:
         end = len(buf)
-    _mod, _recs, inits = _class_records(buf, off, end)
+    _mod, _recs, inits = _class_records(
+        buf, off, end, codec=codec, preserve_raw=preserve_raw)
     return [s.offset for s in inits]
 
 
@@ -370,7 +398,8 @@ def class_identities(buf: bytes, off: int = 0,
                 break
             prev = s
         if prev is not None:
-            names = _method_names(buf, prev.end + 2, first_init.offset)
+            names = _method_names(buf, prev.end + 2, first_init.offset,
+                                  codec=codec, preserve_raw=preserve_raw)
             for rec, sec in zip(recs, inits):
                 rec.methods = []
                 rec.method_vis = []
@@ -391,7 +420,9 @@ def class_identities(buf: bytes, off: int = 0,
 
 
 def procedure_names(buf: bytes, off: int = 0,
-                    end: int | None = None) -> list[str]:
+                    end: int | None = None, *,
+                    codec: str | None = None,
+                    preserve_raw: bool = False) -> list[str]:
     """Procedure names after the last 55-table of a non-class module.
 
     r43 G3: generated menus compile an unnamed main section plus
@@ -403,7 +434,7 @@ def procedure_names(buf: bytes, off: int = 0,
     """
     if end is None:
         end = len(buf)
-    if class_identities(buf, off, end):
+    if class_identities(buf, off, end, codec=codec, preserve_raw=preserve_raw):
         return []
     try:
         mod = parse(buf, off)
@@ -417,7 +448,8 @@ def procedure_names(buf: bytes, off: int = 0,
         nlen = _u16le(buf, pos)
         if not (1 <= nlen <= 128) or pos + 2 + nlen + 8 > end:
             break
-        ident = _ident_bytes(buf[pos + 2:pos + 2 + nlen], dotted=True)
+        ident = _ident_bytes(buf[pos + 2:pos + 2 + nlen], dotted=True,
+                             codec=codec, preserve_raw=preserve_raw)
         if ident is None:
             break
         trailer = buf[pos + 2 + nlen:pos + 2 + nlen + 8]
@@ -429,7 +461,9 @@ def procedure_names(buf: bytes, off: int = 0,
 
 
 def procedure_directory(buf: bytes, off: int = 0,
-                        end: int | None = None) -> list[tuple[str, int]]:
+                        end: int | None = None, *,
+                        codec: str | None = None,
+                        preserve_raw: bool = False) -> list[tuple[str, int]]:
     """(name, section offset - PROLOGUE_BASE) — the module's own name binding.
 
     The directory is the r43-G3 ``<u16 nlen> <name> <u32 offset> <u16 0>
@@ -449,7 +483,7 @@ def procedure_directory(buf: bytes, off: int = 0,
     """
     if end is None:
         end = len(buf)
-    if class_identities(buf, off, end):
+    if class_identities(buf, off, end, codec=codec, preserve_raw=preserve_raw):
         return []
     try:
         mod = parse(buf, off)
@@ -469,7 +503,8 @@ def procedure_directory(buf: bytes, off: int = 0,
             nlen = _u16le(buf, pos)
             if not (1 <= nlen <= 128) or pos + 2 + nlen + 8 > end:
                 break
-            ident = _ident_bytes(buf[pos + 2:pos + 2 + nlen], dotted=True)
+            ident = _ident_bytes(buf[pos + 2:pos + 2 + nlen], dotted=True,
+                                 codec=codec, preserve_raw=preserve_raw)
             if ident is None:
                 break
             trailer = buf[pos + 2 + nlen:pos + 2 + nlen + 8]
