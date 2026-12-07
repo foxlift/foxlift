@@ -324,9 +324,15 @@ PAD_AFTER_MARK = 0x2D     # AFTER <pad> = 2d f7<sym> or 2d ec<id> (r191-padafter
                           # SET_RELATION_ID / LOCATE_LEAD / FALSE share the byte elsewhere
 PAD_MARK_CLAUSE = 0xC7    # MARK <expr> (r43-pad); STEP_MARK in FOR, position
                           # decides
-PAD_NEGOTIATE_MARK = 0x54 # NEGOTIATE LEFT = 54 58 (r43-pad); assignment lead
-                          # 0x54 elsewhere
+PAD_NEGOTIATE_MARK = 0x54 # NEGOTIATE <pos1>[, <pos2>] = 54 <p1> [07 <p2>];
+                          # assignment lead 0x54 elsewhere
 PAD_NEGOTIATE_LEFT = 0x58
+PAD_NEGOTIATE_POSITIONS = {
+    0xCB: "NONE",
+    0x58: "LEFT",
+    0x55: "MIDDLE",
+    0x59: "RIGHT",
+}
 DEFINE_FROM_MARK = 0x15   # FROM-list intro (m1/g1)
 DEFINE_BAR_OF = 0xC3      # BAR OF popup (c3 f7<sym>); byte collides with
                           # C3_ORDER (SQL namespace) — position decides
@@ -351,6 +357,8 @@ DEFINE_WIN_FONT = 0x40    # FONT <name> [07 <size>] (f19 one operand, d04 two)
 DEFINE_WIN_TITLE = 0x27   # TITLE <expr> (f19/d05); BROWSE_TITLE_MARK's byte
 DEFINE_WIN_IN = 0x16      # IN WINDOW <expr> (f19/d06); GO_IN_CLAUSE's byte, and
                           # the same IN-WINDOW mark leads 0x74/0x80 carry
+DEFINE_WIN_ICON = 0xC4    # ICON FILE <file> = c4 12 (fb <bare> | fc <expr> [fd])
+DEFINE_WIN_FILE = 0x12    # FILE sub-word behind DEFINE_WIN_ICON (same as EXTERNAL FILE)
 # Attribute words: every id below is a SINGLE-FLAG oracle isolation from that
 # batch (f01-f16 'DEFINE WINDOW w1 <word>' -> '732cf70000 <byte>'); GROW/CLOSE
 # re-confirm round-24 m2/m3 independently. The wire order is CANONICAL and not
@@ -1184,9 +1192,24 @@ SET_NOTIFY_CURSOR_MARK = 0xBD
 # it does not know (_MFORMAT, _MHELP on this VFP9) stays an ordinary symbol
 # operand, which is the control that keeps this table honest. Same `ec` marker
 # the DEFINE BAR system-menu BAR ids use, in a different slot and namespace.
-MENU_POPUP_IDS = {0x02: "_MSYSMENU", 0x23: "_MFILE", 0x39: "_MEDIT",
-                  0x70: "_MPROG", 0x7D: "_MWINDOW", 0x8E: "_MVIEW",
-                  0x90: "_MTOOLS"}
+MENU_POPUP_IDS = {
+    0x02: "_MSYSMENU",
+    0x0D: "_MSYSTEM",
+    0x23: "_MFILE",
+    0x39: "_MEDIT",
+    0x52: "_MDATA",
+    0x64: "_MRECORD",
+    0x70: "_MPROG",
+    0x7D: "_MWINDOW",
+    0x8E: "_MVIEW",
+    0x90: "_MTOOLS",
+    0xA1: "_MREPORT",
+    0xA2: "_MLABEL",
+    0xA3: "_MBROWSE",
+    0xB5: "_MSCREEN",
+    0xC5: "_MWIZARDS",
+    0xD1: "_MTABLE",
+}
 # r329-onselforeach: system menu pad IDs behind `ec` (measured on VFP9 SP2).
 MENU_PAD_IDS = {
     0x03: "_MSM_SYSTM",
@@ -2454,6 +2477,8 @@ BAR_KEY_MARK = 0x17          # KEY fb<key-text> [07 fc<label>fd] (round-37 D6, e
 DEFINE_MENU_CLAUSES = (
     (DEFINE_BAR_KW, "flag", "BAR"),
     (DEFINE_WIN_AT, "atline", "AT LINE"),
+    (DEFINE_WIN_FONT, "font", "FONT"),
+    (BAR_STYLE_MARK, "group", "STYLE"),
     (BAR_MESSAGE_MARK, "group", "MESSAGE"),
     (WIN_SCHEME_MARK[0], "scheme", "COLOR SCHEME"),
     (PAD_MARK_CLAUSE, "group", "MARK"),

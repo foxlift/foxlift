@@ -3,6 +3,11 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 0.9.14 — 2026-12-07
+
+- Recover menu fonts and styles, window icon files and font character sets, named pad menus, and one- or two-position pad negotiation. Recover bare pad handlers and additional system popup names.
+- Recover legacy `@ ... GET` and `@ ... EDIT` targets that use memory variables, work areas, object members or array subscripts. Retain the class and optional object name in `@ ... CLASS` commands.
+
 ## 0.9.13 — 2026-12-07
 
 - Tighten `foxlift verify` for native rebuilds. An extra procedure, a renamed method, or a shifted empty section now prevents a full match. Earlier versions could pass when all original non-empty sections appeared somewhere in the rebuilt member.

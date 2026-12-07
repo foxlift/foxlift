@@ -641,6 +641,7 @@ class AtCommand:
     say_clauses: list | None = None  # ordered SAY sub-clauses
     edit: bool = False               # True for 0x34 EDIT, False for 0xc1 GET
     get_clauses: list | None = None  # [(sym_idx_or_None, rendered_clause), ...]
+    cls_spec: tuple | None = None    # (class_text, name_node_or_None) for @ CLASS
 
 
 @dataclass
@@ -1997,7 +1998,8 @@ class DefineStmt:
     mark: object = None             # PAD: MARK <expr> (r43-pad)
     before_name: str = ""           # PAD: BEFORE <pad>
     after_name: str = ""            # PAD: AFTER <pad> (r191-padafter)
-    negotiate: str = ""             # PAD: NEGOTIATE LEFT
+    negotiate: str = ""             # PAD: NEGOTIATE <pos1>[, <pos2>]
+    icon_file: str | None = None    # WINDOW: ICON FILE <file>
 
 
 @dataclass
@@ -9422,29 +9424,34 @@ def _dec_at_size(buf, j, end, syms):
 def _dec_at_target(buf, j, end, syms):
     """Target lvalue for `@ ... GET <var>` (0xc1) or `@ ... EDIT <var>` (0x34).
 
-    Supports bare `f7`, memvar `f5 0d f7`, dotted `f4+ f7`, subscripted
-    `f6 fc ... fd (03|16)`, and name expression `fc <expr> [fd]` (r237, r288,
-    r328-atgetedit).
+    Supports name expressions `fc <expr> [fd]`, and unified prefix + hop +
+    terminal forms (r237, r288, r328-atgetedit, r349-attarget):
+        [e2] [f5 (01..0a|0d) | e1 <sysobj>] [f4 <hop>]* (f7 <sym> | f6 <arr> <subs> (03|16))
     """
     if j >= end:
         raise Unsupported("@ GET var form")
     if buf[j] == S.FC:
         expr, j = _fc_group(buf, j, end, syms)
         return _emit(expr), j
+    prefix = ""
+    parts = []
+    if buf[j] == S.WITHREF:
+        prefix = "."
+        j += 1
+    if j + 2 <= end and buf[j] == S.WORKAREA_REF \
+            and buf[j + 1] in _WITH_LETTER_ROOTS:
+        prefix += chr(ord("a") + buf[j + 1] - 1) + "."
+        j += 2
+    elif not prefix and j + 2 <= end and buf[j] == 0xE1 \
+            and buf[j + 1] in S.SYSTEM_OBJECT_REFS:
+        parts.append(S.SYSTEM_OBJECT_REFS[buf[j + 1]])
+        j += 2
+    while j + 3 <= end and buf[j] == S.MEMBER:
+        parts.append(_sym(syms, S.u16(buf, j + 1)))
+        j += 3
     if j + 3 <= end and buf[j] == S.SYM:
-        return _sym(syms, S.u16(buf, j + 1)), j + 3
-    if j + 5 <= end and buf[j] == S.WORKAREA_REF and buf[j + 1] == 0x0D \
-            and buf[j + 2] == S.SYM:
-        return "m." + _sym(syms, S.u16(buf, j + 3)), j + 5
-    if buf[j] == S.MEMBER:
-        parts = []
-        while j + 3 <= end and buf[j] == S.MEMBER:
-            parts.append(_sym(syms, S.u16(buf, j + 1)))
-            j += 3
-        if j + 3 <= end and buf[j] == S.SYM:
-            parts.append(_sym(syms, S.u16(buf, j + 1)))
-            return ".".join(parts), j + 3
-        raise Unsupported("@ GET var form")
+        parts.append(_sym(syms, S.u16(buf, j + 1)))
+        return prefix + ".".join(parts), j + 3
     if j + 4 <= end and buf[j] == S.NAME and buf[j + 3] == S.FC:
         name = _sym(syms, S.u16(buf, j + 1))
         subs = []
@@ -9457,10 +9464,13 @@ def _dec_at_target(buf, j, end, syms):
                 continue
             break
         if k < end and buf[k] == S.PAREN:
-            return "%s(%s)" % (name, ", ".join(subs)), k + 1
-        if k < end and buf[k] == 0x16:
-            return "%s[%s]" % (name, ", ".join(subs)), k + 1
-        raise Unsupported("@ GET var form")
+            tail = "%s(%s)" % (name, ", ".join(subs))
+        elif k < end and buf[k] == 0x16:
+            tail = "%s[%s]" % (name, ", ".join(subs))
+        else:
+            raise Unsupported("@ GET var form")
+        parts.append(tail)
+        return prefix + ".".join(parts), k + 1
     raise Unsupported("@ GET var form")
 
 
@@ -10069,6 +10079,7 @@ def _dec_define_window(buf, end, syms):
     title = None
     obj_name = None
     in_window = None
+    icon_file = None
     flags = []
     seen = set()
 
@@ -10159,9 +10170,29 @@ def _dec_define_window(buf, end, syms):
             seen.add("FONT")
             e, j = _fc_group(buf, j + 1, end, syms)
             font = [e]
-            if j < end and buf[j] == S.ARGJOIN:      # optional point size (d04)
-                e, j = _fc_group(buf, j + 1, end, syms)
-                font.append(e)
+            for _ in range(2):                       # optional size and charset
+                if j < end and buf[j] == S.ARGJOIN:
+                    e, j = _fc_group(buf, j + 1, end, syms)
+                    font.append(e)
+                else:
+                    break
+        elif buf[j] == S.DEFINE_WIN_ICON:
+            if "ICON" in seen:
+                raise Unsupported("duplicate DEFINE WINDOW clause")
+            if j + 2 >= end or buf[j + 1] != S.DEFINE_WIN_FILE:
+                raise Unsupported("DEFINE WINDOW ICON form")
+            seen.add("ICON")
+            k = j + 2
+            if buf[k] == S.STR:
+                text, j = _dec_str_arg(buf, k, end)
+                if not text or any(ch.isspace() or ch in "\"'[]" for ch in text):
+                    raise Unsupported("DEFINE WINDOW ICON form")
+                icon_file = text
+            elif buf[k] == S.FC:
+                node, j = _fc_group(buf, k, end, syms)
+                icon_file = _emit(node)
+            else:
+                raise Unsupported("DEFINE WINDOW ICON form")
         elif buf[j] == S.DEFINE_WIN_TITLE:
             if "TITLE" in seen:
                 raise Unsupported("duplicate DEFINE WINDOW clause")
@@ -10192,7 +10223,8 @@ def _dec_define_window(buf, end, syms):
     return DefineStmt("WINDOW", name=name, frm=frm, flags=flags, scheme=scheme,
                       color_pairs=color_pairs,
                       at=at, size=size, font=font, title=title,
-                      obj_name=obj_name, in_window=in_window)
+                      obj_name=obj_name, in_window=in_window,
+                      icon_file=icon_file)
 
 
 def _dec_popup_name(buf, j, end, syms):
@@ -10393,6 +10425,19 @@ def _dec_define_menu(buf, end, syms):
         j += 1
         if kind == "flag":
             flags.append(word)
+        elif kind == "font":
+            if j >= end or buf[j] != S.FC:
+                raise Unsupported("DEFINE MENU FONT form")
+            font_args = []
+            e, j = _fc_group(buf, j, end, syms)
+            font_args.append(e)
+            for _ in range(2):                       # optional size and charset
+                if j < end and buf[j] == S.ARGJOIN:
+                    e, j = _fc_group(buf, j + 1, end, syms)
+                    font_args.append(e)
+                else:
+                    break
+            flags.append("%s %s" % (word, ", ".join(_emit(x) for x in font_args)))
         elif kind == "group":
             operand, j = _fc_group(buf, j, end, syms)
             flags.append("%s %s" % (word, _emit(operand)))
@@ -10855,6 +10900,9 @@ def _dec_define_pad(buf, end, syms):
             raise Unsupported(
                 "DEFINE PAD menu id 0x%02x unmeasured" % buf[j + 1])
         j += 2
+    elif j + 3 <= end and buf[j] == S.SYM:
+        of_menu = _sym(syms, S.u16(buf, j + 1))
+        j += 3
     elif j < end and buf[j] == S.FC:
         node, j = _fc_group(buf, j, end, syms)
         if not isinstance(node, Paren):
@@ -10986,10 +11034,18 @@ def _dec_define_pad(buf, end, syms):
             if "NEGOTIATE" in seen:
                 raise Unsupported("duplicate DEFINE PAD clause")
             seen.add("NEGOTIATE")
-            if j + 1 >= end or buf[j + 1] != S.PAD_NEGOTIATE_LEFT:
+            if j + 1 >= end or buf[j + 1] not in S.PAD_NEGOTIATE_POSITIONS:
                 raise Unsupported("DEFINE PAD NEGOTIATE form")
-            negotiate = "LEFT"
+            pos1 = S.PAD_NEGOTIATE_POSITIONS[buf[j + 1]]
             j += 2
+            if j < end and buf[j] == S.ARGJOIN:
+                if j + 1 >= end or buf[j + 1] not in S.PAD_NEGOTIATE_POSITIONS:
+                    raise Unsupported("DEFINE PAD NEGOTIATE form")
+                pos2 = S.PAD_NEGOTIATE_POSITIONS[buf[j + 1]]
+                j += 2
+                negotiate = "%s, %s" % (pos1, pos2)
+            else:
+                negotiate = pos1
         else:
             raise Unsupported("DEFINE PAD clause 0x%02x unmeasured" % buf[j])
     return DefineStmt("PAD", name=name, of_popup=of_menu, prompt=prompt,
@@ -14887,6 +14943,22 @@ def _dec_statement(buf, syms):
             if j != end:
                 raise Unsupported("@ clause 0x%02x unmeasured" % buf[j])
             return AtCommand(row, col, menu=(arr_nm, mn, mm, mtitle, mshadow))
+        # Branch 3b: `@ r, c CLASS <class> [NAME <name>]` (r349-atclass)
+        if j < end and buf[j] == 0x4F:
+            j += 1
+            if j < end and buf[j] == S.FC:
+                cls_e, j = _fc_group(buf, j, end, syms)
+                cls_txt = _emit(cls_e)
+            elif j + 3 <= end and buf[j] == S.STR:
+                cls_txt, j = _dec_str_arg(buf, j, end)
+            else:
+                raise Unsupported("@ CLASS operand missing")
+            cls_name = None
+            if j < end and buf[j] == 0x4A:
+                cls_name, j = _dec_do_form_name(buf, j + 1, end, syms)
+            if j != end:
+                raise Unsupported("@ clause 0x%02x unmeasured" % buf[j])
+            return AtCommand(row, col, cls_spec=(cls_txt, cls_name))
         # Branch 4: [COLOR] [CLEAR|FILL] [TO r2, c2 ...] [SAY ...] [GET|EDIT ...]
         # VFP9 SP2 places leading 0x0d COLOR ahead of CLEAR/FILL/TO/SAY/GET
         # (r116; r328-attobox).
@@ -17968,14 +18040,48 @@ def _dec_statement(buf, syms):
                 raise Unsupported("ON 0x7b form unmeasured")
             return OnBareStmt("BAR", bar=bar,
                               popup=_sym(syms, S.u16(buf, t + 2)))
-        # r98-on7b: `ON PAD <pad> OF _MSYSMENU` (`7b bc f7<pad> c3 ec 02
-        # fb 00 00`, oracle-measured; other OF operands stay unmeasured).
-        if end == 11 and buf[1] == S.ON_BARE_PAD and buf[2] == S.SYM \
-                and buf[5] == S.ON_SELECTION_OF \
-                and buf[6] == S.MENU_BAR_ID_MARK and buf[7] == 0x02 \
-                and buf[8] == S.STR and buf[9] == 0x00 and buf[10] == 0x00:
-            return OnBareStmt("PAD", popup=_sym(syms, S.u16(buf, 3)),
-                              of_menu="_MSYSMENU")
+        # r98-on7b + r348-menus: bare `ON [SELECTION] PAD <pad> OF <menu>`
+        # (`7b [d0] bc <pad> c3 <menu> fb 00 00`, oracle-measured).
+        if (buf[1] == S.ON_BARE_PAD
+                or (buf[1] == S.ON_SELECTION_PREFIX
+                    and end > 2 and buf[2] == S.ON_BARE_PAD)):
+            is_sel = (buf[1] == S.ON_SELECTION_PREFIX)
+            t = 3 if is_sel else 2
+            if t + 3 <= end and buf[t] == S.SYM:
+                pad_name, t = _sym(syms, S.u16(buf, t + 1)), t + 3
+            elif t + 2 <= end and buf[t] == S.MENU_BAR_ID_MARK:
+                pad_name = (S.MENU_PAD_IDS.get(buf[t + 1])
+                            or S.MENU_BAR_IDS.get(buf[t + 1]))
+                if pad_name is None:
+                    raise Unsupported("ON 0x7b form unmeasured")
+                t += 2
+            else:
+                raise Unsupported("ON 0x7b form unmeasured")
+            if t >= end or buf[t] != S.ON_SELECTION_OF:
+                raise Unsupported("ON 0x7b form unmeasured")
+            t += 1
+            if t + 3 <= end and buf[t] == S.SYM:
+                of_menu, t = _sym(syms, S.u16(buf, t + 1)), t + 3
+            elif t + 2 <= end and buf[t] == S.MENU_BAR_ID_MARK:
+                of_menu = S.PUSH_POP_MENU_IDS.get(buf[t + 1])
+                if of_menu is None:
+                    raise Unsupported("ON 0x7b form unmeasured")
+                t += 2
+            elif t < end and buf[t] == S.FC:
+                try:
+                    node, t = _fc_group(buf, t, end, syms)
+                except Unsupported:
+                    raise Unsupported("ON 0x7b form unmeasured")
+                if not isinstance(node, Paren):
+                    raise Unsupported("ON 0x7b form unmeasured")
+                of_menu = _emit(node)
+            else:
+                raise Unsupported("ON 0x7b form unmeasured")
+            if t + 3 != end or buf[t] != S.STR \
+                    or buf[t + 1] != 0x00 or buf[t + 2] != 0x00:
+                raise Unsupported("ON 0x7b form unmeasured")
+            return OnBareStmt("SELECTION PAD" if is_sel else "PAD",
+                              popup=pad_name, of_menu=of_menu)
         if end == 2 and buf[1] == S.ON_PAGE_SELECTOR:
             return OnBareStmt("PAGE")
         raise Unsupported("ON 0x7b form unmeasured")
@@ -26179,6 +26285,8 @@ def _emit_line(ast):
                 txt += " " + " ".join(ast.flags)
             if ast.obj_name is not None:
                 txt += " NAME " + _emit(ast.obj_name)
+            if ast.icon_file is not None:
+                txt += " ICON FILE " + ast.icon_file
             return txt
         if ast.kind == "POPUP":
             # clause words before FROM follow VFP's DEFINE POPUP grammar; the
@@ -26842,6 +26950,12 @@ def _emit_line(ast):
             if mshadow:
                 txt += " SHADOW"
             return txt
+        if getattr(ast, "cls_spec", None) is not None:
+            cls_txt, cls_name = ast.cls_spec
+            txt += " CLASS %s" % cls_txt
+            if cls_name is not None:
+                txt += " NAME %s" % _emit(cls_name)
+            return txt
         if getattr(ast, "clear", False):
             txt += " CLEAR"
         elif getattr(ast, "fill", False):
@@ -27239,6 +27353,8 @@ def _emit_line(ast):
             return "ON BAR %s OF %s" % (_emit(ast.bar), ast.popup)
         if ast.keyword == "PAD":
             return "ON PAD %s OF %s" % (ast.popup, ast.of_menu)
+        if ast.keyword == "SELECTION PAD":
+            return "ON SELECTION PAD %s OF %s" % (ast.popup, ast.of_menu)
         return "ON " + ast.keyword
     if isinstance(ast, AppendFromStmt):
         # r47-appendfrom: an ungrouped fb/d9 operand is the bare filename
