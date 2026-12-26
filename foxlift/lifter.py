@@ -4328,11 +4328,17 @@ def _bound_as_stored(node, buf, i, at, end, syms, stop_bytes):
     strings = None if _EXPR_STR_AT is None else set(_EXPR_STR_AT)
     try:
         other, stop = operands.read(buf, i, end, syms, stop_bytes)
-        ours = _emit(node).translate(_SAME_TEXT)
-        theirs = _emit(other).translate(_SAME_TEXT)
-        if _MARKS_NAMES.search(_emit(node)):
+        if stop != at:
+            return node
+        try:
+            ours = _emit(node)
+        except Unsupported:                 # an element the main reader found no call for
+            return other
+        marks = "@" if _MARKS_NAMES.search(ours) else ""
+        ours, theirs = (text.translate(_SAME_TEXT) for text in (ours, _emit(other)))
+        if marks:
             ours, theirs = ours.replace("@", ""), theirs.replace("@", "")
-        if stop == at and ours != theirs:
+        if ours != theirs:
             return other
     except (Unsupported, _GroupDone, _ChainOpen, IndexError, _struct.error, RecursionError):
         pass
@@ -6979,6 +6985,16 @@ def _dec_do_form_name(buf, t, end, syms):
     """
     if t + 3 <= end and buf[t] == S.SYM:
         return Sym(_sym(syms, S.u16(buf, t + 1))), t + 3
+    jr = t + (t < end and buf[t] == S.WITHREF)
+    dot, hops = "." * (jr - t), []
+    while jr + 3 <= end and buf[jr] == S.MEMBER:
+        hops.append(_sym(syms, S.u16(buf, jr + 1)))
+        jr += 3
+    if jr < end and buf[jr] == S.ARRAY_ELEM_CALL:        # `[.][a.]forms(1).current`
+        node, t = _dec_lvalue(buf, jr, end, syms)
+        if not isinstance(node, IndexedElemRef):
+            raise Unsupported("DO FORM NAME path unwrapped")
+        return _dc_replace(node, base=dot + ".".join(hops + [node.base])), t
     if t + 5 <= end and buf[t] == S.WORKAREA_REF and buf[t + 1] == 0x0D \
             and buf[t + 2] == S.SYM:
         # r320-doformname: `DO FORM qr NAME m.qy` wires `4a f5 0d f7 <sym>`
@@ -7020,6 +7036,12 @@ def _dec_do_form_name(buf, t, end, syms):
             raise Unsupported("DO FORM NAME path unwrapped")
         return node, t
     if t < end and buf[t] == S.WITHREF:
+        jr = t + 1
+        while jr + 3 <= end and buf[jr] == S.MEMBER:
+            jr += 3
+        if jr < end and buf[jr] == S.NAME:           # `.forms(1, 2)` carries its subscripts
+            node, t = _dec_do_form_name(buf, t + 1, end, syms)
+            return ArrayRef("." + node.name, node.subs, bracket=node.bracket), t
         try:
             node, t = _dec_lvalue(buf, t, end, syms)
         except Unsupported:

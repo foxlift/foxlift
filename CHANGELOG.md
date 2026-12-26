@@ -3,6 +3,14 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 1.1.2 — 2026-12-26
+
+- Recover `CLEAR RESOURCES` with a file name.
+- Recover `DO FORM ... NAME` with an array element or its property, including inside `WITH`, as in `NAME .forms(1, 2)` or `NAME THIS.forms(1).current`.
+- Recover the `WINDOW` and `IN` clauses of `CREATE FORM`, `CREATE CLASS`, `CREATE LABEL`, `CREATE MENU`, `CREATE QUERY` and `CREATE PROJECT`, such as `IN SCREEN`, and `NOENVIRONMENT` in `CREATE FORM`.
+- Recover a property of an array element whose subscript is a member of the `WITH` object, as in `VARTYPE(THISFORM.items(.selected).key)`.
+- Write `IN SCREEN` in `CREATE REPORT`, `MODIFY REPORT` and `MODIFY LABEL`. Earlier versions wrote `IN WINDOW SCREEN`, which compiles to the same code.
+
 ## 1.1.1 — 2026-12-26
 
 - Fix unquoted names that end in byte `FD`, which is `ý` in Czech, `э` in Russian and the second half of many Chinese characters. `USE` and `SELECT ... INTO` lost the last character without a warning, and about 50 other commands were refused.

@@ -678,8 +678,8 @@ _LISTING = [(b"\x18", "LIKE", "name"), (b"\x28", "TO", "output"),
 _NOWAIT = [(b"\x3a", "NOWAIT", None)]
 _SAVE = [(b"\x25", "SAVE", None)]
 _DESIGNER = _NOWAIT + _SAVE
-_DESIGN_WINDOWS = [(b"\xc5", "NOENVIRONMENT", None), (b"\x2c", "WINDOW", "ident"),
-                   (b"\x16", "IN WINDOW", "ident")] + _DESIGNER
+_DESIGNER_IN = [(b"\x2c", "WINDOW", "ident"), (b"\x16", "IN", "window_parent")] + _DESIGNER
+_DESIGN_WINDOWS = [(b"\xc5", "NOENVIRONMENT", None)] + _DESIGNER_IN
 
 _LIKE_OBJECTS = {0x1B, 0x2E}      # MEMORY and OBJECTS take LIKE
 _LIST_OBJECTS = {0x1B: "MEMORY", 0x2E: "OBJECTS", 0xCB: "STATUS", 0x12: "FILES",
@@ -759,11 +759,11 @@ COMMANDS = {
         (b"\x15", "FROM", "name"), (b"\x14", "FORM", None), (b"\xd5", "COLUMN", None),
         (b"\x11", "FIELDS", "fields"), (b"\x02", "ALIAS", None),
         (b"\xc6", "NOOVERWRITE", None), (b"\xd4", "WIDTH", "expr"),
-        (b"\x2c", "WINDOW", "ident"), (b"\x16", "IN WINDOW", "ident")] + _DESIGNER),
-    b"\x13\x32": ("CREATE LABEL", "?name", _DESIGNER),
-    b"\x13\x1c": ("CREATE MENU", "?name", _DESIGNER),
-    b"\x13\x4c": ("CREATE QUERY", "?name", _DESIGNER),
-    b"\x13\xc5": ("CREATE PROJECT", "?name", _DESIGNER + [
+    ] + _DESIGNER_IN),
+    b"\x13\x32": ("CREATE LABEL", "?name", _DESIGNER_IN),
+    b"\x13\x1c": ("CREATE MENU", "?name", _DESIGNER_IN),
+    b"\x13\x4c": ("CREATE QUERY", "?name", _DESIGNER_IN),
+    b"\x13\xc5": ("CREATE PROJECT", "?name", _DESIGNER_IN + [
         (b"\xce", "NOSHOW", None), (b"\x5d", "NOPROJECTHOOK", None)]),
     b"\x13\xd1": ("CREATE CONNECTION", "?name", [
         (b"\xc8", "DATASOURCE", "name"), (b"\xcb", "USERID", "name"),
@@ -963,9 +963,12 @@ COMMANDS.update({
     b"\x47\x2b\x28": ("SET PROCEDURE TO", "files_or_empty", [(b"\x01", "ADDITIVE", None)]),
     b"\x47\x3a\xc3\x06": ("SET MARK OF BAR", "bar", [(b"\x28", "TO", "expr")]),
     b"\x35": ("PRIVATE", "idents", []),
-    b"\x13\x26": ("CREATE FORM", "?name", _DESIGNER),
+    b"\x13\x26": ("CREATE FORM", "?name", _DESIGNER_IN + [
+        (b"\x0e", "DEFAULT", None), (b"\xc5", "NOENVIRONMENT", None),
+        (b"\x51", "AS", "ident"), (b"\x15", "FROM", "name")]),
+    b"\x0e\xcc": ("CLEAR RESOURCES", "name", []),
     b"\x13\x4f": ("CREATE CLASS", "?ident", [
-        (b"\xc3", "OF", "name"), (b"\x51", "AS", "ident"), (b"\x15", "FROM", "name")] + _DESIGNER),
+        (b"\xc3", "OF", "name"), (b"\x51", "AS", "ident"), (b"\x15", "FROM", "name")] + _DESIGNER_IN),
     b"\x13\x0d\xca": ("CREATE COLOR SET", "?ident", []),
     b"\x13\x15": ("CREATE FROM", "name", []),
     b"\x14\xc4": ("DELETE VIEW", "?name", []),
