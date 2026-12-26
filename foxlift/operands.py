@@ -30,7 +30,7 @@ _SKIPS = frozenset({S.SC_AND, S.SC_OR, S.SKIP_PARAM_ON_FALSE, S.SKIP_PARAM_ON_TR
 _ARITY_BANK = {"bare_builtin": "bare", "builtin": "ea", "x1a_builtin": "x1a"}
 _FOLDED = 0xCC
 _ARRAY_ELEMENT = 0xDC                    # an element of a member array, passed as an array
-_ARRAY_OPERAND = b"\xea\x19"             # ahead of an array argument a function fills
+_ARRAY_OPERANDS = (b"\xea\x19", bytes([S.BARE_BYREF]))      # ahead of an array argument
 _BYREF = 0x18
 
 
@@ -70,9 +70,9 @@ def _path(buf, i, end, syms, stack):
     if op == S.WITHREF:
         text, i = ".", i + 1
     elif op == S.WORKAREA_REF:
-        if i + 1 >= end or buf[i + 1] != 0x0D:
+        if i + 1 >= end or not 1 <= buf[i + 1] <= 10 and buf[i + 1] != 0x0D:
             raise Unsupported("work area reference in a call chain")
-        text, i = "m.", i + 2
+        text, i = "m." if buf[i + 1] == 0x0D else chr(64 + buf[i + 1]) + ".", i + 2
     elif op == 0xE1:
         root = S.SYSTEM_OBJECT_REFS.get(buf[i + 1]) if i + 1 < end else None
         if root is None:
@@ -82,6 +82,10 @@ def _path(buf, i, end, syms, stack):
         if i + 3 > end:
             raise Unsupported("call chain truncated")
         op = buf[i]
+        if op == S.SYSVAR_READ and text.endswith(")."):
+            return text + _literal(buf, i, end, syms)[0].name, i + 2   # a property named _TALLY
+        if op == _BYREF and buf[i + 1] == S.NAME and "@" not in text:
+            text, i, op = "@" + text, i + 1, S.NAME
         if op not in (S.SYM, S.MEMBER, S.NAME, S.ARRAY_ELEM_CALL, S.ARRAY_MEMBER,
                       _ARRAY_ELEMENT):
             raise Unsupported("call chain byte 0x%02x" % op)
@@ -206,10 +210,10 @@ def read(buf, i, end, syms, stop_bytes=frozenset()):
             right, left = pop(), pop()
             stack.append(L.ShortCircuit("AND" if op == S.AND_APPLY else "OR", left, right))
             i += 1
-        elif buf[i:i + 2] == _ARRAY_OPERAND:
-            if i + 2 >= end or buf[i + 2] != S.SYM:
+        elif buf[i:end].startswith(_ARRAY_OPERANDS):
+            i += 2 if op == S.ESCAPE else 1
+            if i >= end or buf[i] != S.SYM:
                 raise Unsupported("array operand mark without an array")
-            i += 2
         elif op in (S.ESCAPE, S.X1A_ESCAPE):
             if i + 2 > end:
                 raise Unsupported("builtin closer truncated")

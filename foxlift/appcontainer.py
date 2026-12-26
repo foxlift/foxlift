@@ -20,10 +20,14 @@ import struct
 
 from dataclasses import dataclass, field
 
-from foxlift import fox2x
+from foxlift import container, fox2x
 
 
 class ContainerError(ValueError):
+    pass
+
+
+class EncryptedError(ContainerError):
     pass
 
 
@@ -335,7 +339,9 @@ def load(path_or_buf, path="<bytes>") -> AppContainer:
         return _load_fox2x(buf, 0, len(buf), path)
     if span := _fox2x_exe_application(buf):
         return _load_fox2x(buf, *span, path)
-    base = container_base(buf)
+    base = 0 if container.is_encrypted(buf) else container_base(buf)
+    if container.is_encrypted(buf, base):
+        raise EncryptedError(f"{path}: encrypted application. FoxLift does not decrypt it.")
 
     hdr = buf[base:base + 21]
     # ver byte 0x02 required; bytes 5..8 are opaque words (measured variance:

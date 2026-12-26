@@ -32,7 +32,7 @@ def payload_kind(payload: bytes, name: str = "") -> str:
         ext = "." + name.rsplit(".", 1)[-1].lower()
     if not payload:
         return "empty"
-    if payload.startswith(b"\xfe\xf2\xee"):
+    if container.is_encrypted(payload):
         return "encrypted"
     if payload[:4] in container.ACCEPTED_MAGICS or fox2x.is_module(payload):
         return "standalone_module_magic"
@@ -270,7 +270,7 @@ def extract_container(path: Path, dest: Path, *, overwrite: bool = False, name_c
                     src = codepage.prg_bytes(lifter.lift_program(m))
                     _write(out_path, src)
                 elif kind == "encrypted":
-                    miss = "encrypted fe f2 ee payload refused"
+                    miss = "encrypted %s payload refused" % payload[:3].hex(" ")
                 else:
                     _write(out_path, payload)
             except (lifter.Unsupported, ValueError, OSError) as exc:

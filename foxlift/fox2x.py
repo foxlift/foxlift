@@ -295,25 +295,27 @@ _CLAUSES = {lead: frozenset(bytes.fromhex(known)) for lead, known in {
     0x21: "", 0x23: "16 29 36", 0x24: "", 0x25: "", 0x26: "01 13 20 28 3c cc d0 d7 e0", 0x28: "08 cb",
     0x2A: "14 21 22 28 39", 0x2B: "07 11 12 13 1b 1f 21 28 2b 39 d8", 0x2C: "", 0x2D: "13 24 2b", 0x2E: "",
     0x2F: "05 07 12 16 1b 25 26 27 2c 33 3a 40 41 c9 ca cb cc d0 d2 d3 d7 d9 df e0 e3",
-    0x31: "03 06 10 17 32 c9 ca d0 d3 da dd", 0x32: "", 0x33: "", 0x34: "07", 0x35: "03 07 18 c9",
+    0x31: "03 06 10 17 32 c9 ca d0 d3 d5 da dd", 0x32: "", 0x33: "", 0x34: "07", 0x35: "03 07 18 c9",
     0x37: "03 07 16", 0x38: "", 0x39: "07 0d 1c 28 2a 2e 3e c9 cb cd d7 db dd de df", 0x3A: "03", 0x3B: "",
     0x3C: "03 06 07 18 1c 2c c9 ca cc d0 d3", 0x3D: "28", 0x3E: "01 03 07 13 2b de",
     0x3F: "12 13 14 1e 1f 21 22 23 24 28 2b 39 ce d1 db dd", 0x40: "01 15 1a 1b 26", 0x42: "28 c9", 0x43: "",
     0x44: "03 18 1a 1b 26 28 2c c9", 0x45: "", 0x46: "", 0x48: "16", 0x49: "07 20 28", 0x4A: "03 07 16 28",
-    0x4B: "03 07 13 24 28 2b", 0x4C: "", 0x4D: "", 0x4E: "11 20 28", 0x4F: "", 0x50: "07 15 20 d0 de", 0x51: "02 07 16 c9 ca cb ce cf d0",
+    0x4B: "03 07 13 24 28 2b", 0x4C: "", 0x4D: "", 0x4E: "11 13 20 28", 0x4F: "", 0x50: "07 15 20 d0 de", 0x51: "02 07 16 c9 ca cb ce cf d0",
     0x52: "0c 28 2c 3a db", 0x53: "", 0x54: "03 07 10 16", 0x56: "28 d4 e1", 0x58: "", 0x5A: "03 16", 0x5B: "",
     0x5C: "0c", 0x5D: "28", 0x5E: "07 08 11 1b 28 cf", 0x5F: "11 15 1b cf", 0x60: "07",
     0x68: "02 03 04 07 15 31 ca", 0x72: "02 03 04 07 15 c9 cf d2",
     0x73: "05 06 07 0d 0f 11 12 13 15 16 17 18 1c 1d 22 27 28 2c 40 41 42 c9 ca cb cc cd ce cf d0 "
           "d1 d3 d4 d5 d6 d7 d8 d9 da db dc dd de e0 e1 e2 e3",
     0x74: "06 1c 26 29 2c c9 d3 db dc", 0x75: "03 07 1c 2c d3", 0x76: "", 0x77: "", 0x79: "",
-    0x7A: "07 28 2c 38 ca", 0x7B: "06 10 17 32 c9 ca d0 d3 da dd", 0x7D: "02 03 07 13 28 ca cb cc cf",
+    0x7A: "07 28 2c 38 ca", 0x7B: "06 10 17 32 c9 ca d0 d3 d5 da dd", 0x7D: "02 03 07 13 28 ca cb cc cf",
     0x7E: "03 13 1e 24 2b", 0x7F: "", 0x80: "03 07 0d 19 1c 1f 22 25 29 2c 2e c9 cc ce cf d0 d1 d3 e3",
     0x81: "1a", 0x82: "0e 28 e1", 0x83: "", 0x84: "10 28 d4", 0x85: "", 0x86: "", 0x87: "03 07 16 1c 2c d3",
     0x8A: "0c 17 1c", 0x8B: "03 17 1c", 0x8C: "07 15 28 2c cb cc e3", 0x8D: "", 0x8E: "", 0x8F: "07 15 ca cb d2",
     0x90: "04 07 cb",
 }.items()}
 
+_BLOCK_OPENERS = (b"\x0c", b"\x12", b"\x18", b"\x1b", b"\x25", b"\x7e")   # CASE FOR DO ELSE IF SCAN
+_JUMP_SLOT = 4
 _AT, _SET, _SELECT, _SQL, _GATHER, _USE = 0x04, 0x47, 0x46, 0x6F, 0x5F, 0x51
 # ON ... without an action. Compilers up to 1993 also use it for ON PAD | BAR ... ACTIVATE
 # POPUP, where later ones and VFP9 write the lead of an ON with an action.
@@ -731,11 +733,18 @@ def _renumber(st: container.Statement, names: list[bytes], menu_numbers: bool = 
         st.known = False
         st.refusal = "FoxPro 2.x: system bar in a program that does not show its menu numbering"
         return
-    if not st.known:
+    head, slot = st.stream[:-_JUMP_SLOT], st.stream[-_JUMP_SLOT:]
+    unclosed = not st.known and head[:1] in _BLOCK_OPENERS and head[-1:] == b"\xfe"
+    if not st.known and not unclosed:
         st.refusal = "FoxPro 2.x: statement without a terminator"
         return
     try:
-        st.stream = to_vfp9(_whole_stream(st), names)
+        if unclosed:
+            # a block the compiler reported as never closed: its jump holds leftover memory
+            st.stream = to_vfp9(head[:-1], names) + b"\xfe" + slot
+            st.known = True
+        else:
+            st.stream = to_vfp9(_whole_stream(st), names)
     except Unmeasured as why:
         st.known = False
         st.refusal = "FoxPro 2.x: %s has no measured VFP9 form" % why

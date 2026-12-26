@@ -37,6 +37,13 @@ def _detect_format(path):
     if ext == ".dll":
         return "dll", buf
     if ext in (".fxp", ".mpx", ".qpx", ".spx") or buf[:4] in MAGICS:
+        if container.is_encrypted(buf):
+            raise ValueError(f"{path}: encrypted program. FoxLift does not decrypt it.")
+        if buf[:4] not in MAGICS and buf[4:8] == b"\x25\0\0\0":
+            try:
+                buf = restore_compiled(buf)     # a program saved as an application stores it
+            except ValueError:
+                pass
         return "fxp", buf
     if ext in (".scx", ".vcx", ".frx", ".lbx"):
         return "table", buf
@@ -341,6 +348,8 @@ def _app_directory(path: Path, buf: bytes):
         return None
     try:
         app = appcontainer.load(buf, path=str(path))
+    except appcontainer.EncryptedError:
+        raise
     except (ValueError, struct.error):
         return None
     return app if app.accepted else None
@@ -408,7 +417,7 @@ def _decompile_entry(app, buf, entry, outdir: Path) -> dict:
     entry_dir = outdir / _entry_dirname(entry.order, entry.name)
     row.update(dir=entry_dir.name, modules=0, lifted=0)
     if kind == "encrypted":
-        row["miss"] = ["encrypted fe f2 ee payload refused"]
+        row["miss"] = ["encrypted %s payload refused" % payload[:3].hex(" ")]
     elif kind in _COMPILED_KINDS:
         try:
             blob = payload if kind == "standalone_module_magic" else restore_compiled(payload)

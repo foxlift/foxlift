@@ -2815,10 +2815,10 @@ MENU_BAR_IDS_WIDE = {
 class SystemMenus:
     """The system-menu names one compiler puts behind an `ec` mark, by slot."""
 
-    def __init__(self, renumber, wide):
+    def __init__(self, renumber, wide, dropped=()):
         def bank(table):
             return {renumber(i): name for i, name in table.items() if renumber(i) is not None}
-        self.bars = bank(MENU_BAR_IDS)
+        self.bars = {**bank(MENU_BAR_IDS), **dict(dropped)}
         self.popups = bank(MENU_POPUP_IDS)
         self.pads = bank(MENU_PAD_IDS)
         self.menus = bank(PUSH_POP_MENU_IDS)
@@ -2839,8 +2839,7 @@ def _number_in_1f(number):
 
 def _number_in_older_20(number):
     """The same for a `fe f2 ff 20` module with the older numbers: menu programs beside
-    their source also show ids between the runs and above _MTOOLS. Its ids for bars VFP9
-    dropped (_MTL_SPELL, _HELPWEB...) have no VFP9 number and stay unread."""
+    their source also show ids between the runs and above _MTOOLS."""
     if number in (0x10, 0x12, 0x13, 0x1B, 0x1E, 0x1F, 0x92, 0x93, 0x95, 0x96, 0x97, 0xCF, 0xD0):
         return number
     if number in (0x99, 0x9B, 0x9D) or 0xC6 <= number <= 0xCE:
@@ -2852,9 +2851,23 @@ def _number_in_older_20(number):
     return _number_in_1f(number)
 
 
+# Bars VFP9 dropped, read off menu programs with their source beside them. VFP9 compiles these
+# names as variables.
+_DROPPED_BARS = {
+    0x90: "_MTL_SPELL", 0xCE: "_MWZ_SETUP", 0xE2: "_HELPWEBVFPFREESTUFF",
+    0xE3: "_HELPWEBVFPHOMEPAGE", 0xE4: "_HELPWEBVFPFAQ", 0xE5: "_HELPWEBVFPONLINESUPPORT",
+    0xE6: "_HELPWEBFILLER1", 0xE8: "_HELPWEBVFPSENDFEEDBACK", 0xE9: "_HELPWEBDIRECTORY",
+    0xEA: "_HELPWEBSEARCH", 0xEB: "_HELPWEBTUTORIAL", 0xEC: "_HELPWEBMSFTHOMEPAGE",
+    0xF8: "_HELPWEBFILLER2", 0xF9: "_HELPWEBMSDNONLINE", 0xFA: "_HELPWEBVSPRODNEWS",
+    0xFE: "_MTI_RUNACTIVEDOC",
+}
+
 SYSTEM_MENUS_VFP9 = SystemMenus(lambda number: number, wide=True)
 SYSTEM_MENUS_1F = SystemMenus(_number_in_1f, wide=False)
-SYSTEM_MENUS_OLDER_20 = SystemMenus(_number_in_older_20, wide=False)
+SYSTEM_MENUS_OLDER_20 = SystemMenus(_number_in_older_20, wide=False, dropped=_DROPPED_BARS)
+if len(SYSTEM_MENUS_OLDER_20.bars) != len(_DROPPED_BARS) + sum(
+        _number_in_older_20(number) is not None for number in MENU_BAR_IDS):
+    raise AssertionError("a dropped bar's number belongs to a bar VFP9 kept")
 # DEFINE BAR's number slot holds a bar. These ids are whole menus in VFP9 (_MFILE, _MEDIT,
 # _MPROG, _MWINDOW, _MWIZARDS) and the first bar of the same menu in the older numbers, so
 # one of them there shows which numbers a `20` module uses.

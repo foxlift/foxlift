@@ -44,7 +44,52 @@ MAGIC = MAGIC_VFP9
 # varies (0xFC standalone, other values incl. 0x00 inside form/class methods), so sections are
 # located by validation, never by matching the marker.
 SECTION_START = 0xFC              # observed marker in standalone programs; do not match on it
+# The build-time encryption of VFP9, VFP's older compilers and FoxPro 2.x. FoxLift does not undo it.
+ENCRYPTED_MAGICS = (b"\xfe\xf2\xee", b"\xfe\xf2\xfe", b"\xfe\xf2\xfc")
+
+
+def is_encrypted(buf: bytes, off: int = 0) -> bool:
+    return buf[off:off + 3] in ENCRYPTED_MAGICS
+
+
 END_EXPR = 0xFD
+_OPEN_EXPR = 0xFC
+_COORDINATE = 0xE7          # e7 <16.16 fixed>, between clauses only
+_STRINGS = (0xFB, 0xD9)     # <u16 n> and n bytes
+_TOKEN_WIDTHS = {**dict.fromkeys((0xDC, 0xE0, 0xE5, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF6, 0xF7, 0xF8), 3),
+                 **dict.fromkeys((0x1A, 0xE1, 0xEA, 0xEC, 0xED, 0xF5), 2),
+                 0xE6: 9, 0xE8: 4, 0xE9: 6, 0xEE: 9, 0xF9: 4, 0xFA: 11}
+
+
+def _ends_inside_operand(stream: bytes) -> bool:
+    """Whether the last byte, an fd, belongs to a bare string or a jump and closes no expression.
+
+    A name or a command stored outside an fc..fd group can end on that byte: it is a letter
+    in several code pages and the second half of many double-byte characters."""
+    end = len(stream)
+    if stream[-4:-3] != b"\xf9":
+        for mark in _STRINGS:
+            at = stream.find(mark)
+            while at != -1 and at + 3 + int.from_bytes(stream[at + 1:at + 3], "little") != end:
+                at = stream.find(mark, at + 1)
+            if at != -1:
+                break
+        else:
+            return False
+    pos, grouped = 1, False
+    while pos < end:
+        lead = stream[pos]
+        if lead in _STRINGS:
+            size = 3 + int.from_bytes(stream[pos + 1:pos + 3], "little")
+        elif lead == _COORDINATE and not grouped:
+            size = 5
+        else:
+            size = _TOKEN_WIDTHS.get(lead, 1)
+        if pos + size == end:
+            return size > 1 and not grouped
+        grouped = lead == _OPEN_EXPR or grouped and lead != END_EXPR
+        pos += size
+    return False
 END_STMT = 0xFE
 ESCAPE = 0xEA                     # escape prefix introducing VFP's second function range
 PROLOGUE_U16 = 3
@@ -784,7 +829,7 @@ def _try_read_section(buf: bytes, fc: int, wide: bool,
                                    jump_rel=int.from_bytes(body[-3:-1], "little")))
         elif body.endswith(bytes([END_STMT])):
             stream = body[:-1]
-            if stream.endswith(bytes([END_EXPR])):
+            if stream.endswith(bytes([END_EXPR])) and not _ends_inside_operand(stream):
                 stream = stream[:-1]
             stmts.append(Statement(offset=pos, declared=slen, stream=stream))
         else:

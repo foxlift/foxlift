@@ -3,6 +3,23 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 1.1.1 — 2026-12-26
+
+- Fix unquoted names that end in byte `FD`, which is `ý` in Czech, `э` in Russian and the second half of many Chinese characters. `USE` and `SELECT ... INTO` lost the last character without a warning, and about 50 other commands were refused.
+- Fix arguments that moved into another call without a warning when an object call was nested in a function call. `MAX(a, o(f(i)).m(1))` came back as `MAX(a, 1, o(f(i)).m())`.
+- Keep the `@` of an argument that names a work-area field, as in `ff(@J.total)`. It was dropped without a warning.
+- Keep the quotes of names that hold a blank, as in `INSERT INTO 'my table'`, and the parentheses of a number used as a name.
+- Print `OF` directly behind the tag in `SET ORDER TO ... OF ... IN ...`. Visual FoxPro 9 rejected the earlier order when the tag was a variable.
+- Read work-area letters behind `IN`, as in `USE items IN J` or `GO TOP IN B`, in every command. `SKIP IN B` and `SEEK ... IN B` came back with a number instead of the letter.
+- Read programs saved without the header of an `.fxp` file, the way an application stores them.
+- Say that a file is encrypted instead of reporting that it holds no modules.
+- Recover `ACOPY()` with an array property of an indexed object, `ON EXIT`, `ON APLABOUT`, `ON MACHELP`, `ON KEY = <n>` without a command, `SET SKIP TO` with work areas, `SET REPORTBEHAVIOR` without a value, and `@ ... TO` with a third number.
+- Recover names given as `(expression)`, as an object property or in quotes in many more commands, including `SAVE MEMO`, `ACCEPT`, `INSERT INTO ... FROM NAME`, `REPORT FORM` and `RESTORE SCREEN`.
+- Recover `SELECT`, `ORDER BY` and `GROUP BY` that end with a property of an array element, and `FOR EACH` with a property as its loop variable.
+- Refuse a stored name that no source line can hold, and a `GO` whose record is cut off, instead of printing a line that means something else.
+- Recover menu bars that Visual FoxPro 9 dropped, such as `_HELPWEBVFPFAQ`, and `SCATTER MEMVAR ... TO`, which older compilers accepted. Visual FoxPro 9 does not compile that line.
+- Recover `TOTAL ... FOR`, `ON READERROR` and unclosed blocks in FoxPro 2.x programs.
+
 ## 1.1.0 — 2026-12-26
 
 - Read FoxPro 2.x programs, screens, menus and queries (`.fxp`, `.spx`, `.mpx`, `.qpx`), and inspect, extract and decompile FoxPro 2.x `.app` and `.exe` files. The recovered source uses Visual FoxPro 9 syntax.

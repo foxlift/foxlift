@@ -312,6 +312,29 @@ def test_application_members_come_out_by_name(tmp_path):
     assert not (tmp_path / "bad").exists()
 
 
+def test_a_block_the_compiler_reported_as_unclosed_keeps_its_line():
+    """Its jump was never written: four bytes of old memory follow the statement's end mark."""
+    names = ["STOCK", "QTY"]
+    section = container.parse(_image((names, [
+        b"\x7e\xfe" + b"\xfe\x00\xfe9",
+        b"\x25\xfc" + _sym(1) + b"\xf8\x01\x00\x0f\xfd\xfe" + b"\x00\x06\xf7\x18",
+        b"\x54" + _sym(0) + b"\x10\xfc" + _sym(1) + b"\xfd\xfe",
+        b"\x7f\xfe",
+    ]))).sections[0]
+    assert lifter.lift_section(section) == ["SCAN", "IF QTY != 0", "STOCK = QTY", "ENDSCAN"]
+
+
+def test_total_for_and_on_readerror_of_2x():
+    names = ["CODE", "QTY"]
+    section = container.parse(_image((names, [
+        b"\x4e\x20\xfc" + _sym(0) + b"\xfd\x28" + _text("sums") + b"\x13\xfc" + _sym(1) + b"\xfd\xfe",
+        b"\x31\xd5" + _text('? "range"') + b"\xfe",
+        b"\x7b\xd5\xfb\x00\x00\xfe",
+    ]))).sections[0]
+    assert lifter.lift_section(section) == [
+        "TOTAL ON CODE TO sums FOR QTY", 'ON READERROR ? "range"', "ON READERROR"]
+
+
 def test_operand_byte_fd_is_not_the_terminator():
     """A string ending on fd reads as the terminator pair fd fe; the length says it is text."""
     mod = container.parse(_image((["X"], [b"\x20\xfb\x02\x00a\xfd\xfe"])))

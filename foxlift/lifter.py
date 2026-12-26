@@ -3,6 +3,7 @@
 
 import bisect as _bisect
 import contextlib as _contextlib
+import functools as _functools
 import struct as _struct
 import math as _math
 import re as _re
@@ -3761,7 +3762,16 @@ def _sym(syms, idx):
     for tap in _SYM_TAPS:
         tap.append(idx)
     _SYM_SEEN.append(idx)
+    if not _writable_name(syms[idx]):
+        raise Unsupported("a name no source line can hold: %r" % syms[idx])
     return syms[idx]
+
+
+@_functools.lru_cache(maxsize=65536)
+def _writable_name(name):
+    """VFP9 takes quoted text where it wants a name, and stores a blank or a sign in it."""
+    return not isinstance(name, str) or all(
+        c.isalnum() or c == "_" or c > "\x7f" for c in name)
 
 
 def _fmt_float(v):
@@ -4280,15 +4290,58 @@ def _dec_expr(buf, i, end, syms, stop_at_one=False, stop_bytes=frozenset(),
               member_callee_tail=False, packet=_PACKET_NONE):
     if _OPERAND_STACK_PASS and not stop_at_one:
         return _dec_expr_operands(buf, i, end, syms, stop_bytes)
+    whole = not _ARENA and not stop_at_one and not member_callee_tail
     stack = []
     _ARENA.append(stack)
     try:
-        return _dec_expr_run(buf, i, end, syms, stack,
-                             stop_at_one=stop_at_one, stop_bytes=stop_bytes,
-                             member_callee_tail=member_callee_tail,
-                             packet=packet)
+        nodes, at = _dec_expr_run(buf, i, end, syms, stack,
+                                  stop_at_one=stop_at_one, stop_bytes=stop_bytes,
+                                  member_callee_tail=member_callee_tail,
+                                  packet=packet)
     finally:
         _ARENA.pop()
+    if whole and len(nodes) == 1 and _nests_a_link(buf, i, at):
+        return [_bound_as_stored(nodes[0], buf, i, at, end, syms, stop_bytes)], at
+    return nodes, at
+
+
+def _nests_a_link(buf, i, end):
+    """Two argument lists and a chain link, or a marked work-area name: the only
+    expressions where the main reader can misplace an argument or lose its `@`."""
+    window = bytes(buf[i:end])
+    return b"\x18\xf5" in window or window.count(S.CALL_OPEN) > 1 and (
+        S.ARRAY_ELEM_CALL in window or b"\x18\xf6" in window)           # `@o.m()`
+
+
+_SAME_TEXT = str.maketrans("[]", "()", " ")
+# Functions that store the by-reference mark for a plain name.
+_MARKS_NAMES = _re.compile(r"\b(LOOKUP|OBJNUM|ISBLANK)\(")
+
+
+def _bound_as_stored(node, buf, i, at, end, syms, stop_bytes):
+    """The node, or the operand-stack reading where that one gives an argument to
+    another call. Over 6,984,942 call expressions of the four corpora the two differed
+    in five texts, and VFP9 compiled the operand-stack one back to the stored bytes.
+    """
+    from foxlift import operands
+    seen = list(_SYM_SEEN)
+    strings = None if _EXPR_STR_AT is None else set(_EXPR_STR_AT)
+    try:
+        other, stop = operands.read(buf, i, end, syms, stop_bytes)
+        ours = _emit(node).translate(_SAME_TEXT)
+        theirs = _emit(other).translate(_SAME_TEXT)
+        if _MARKS_NAMES.search(_emit(node)):
+            ours, theirs = ours.replace("@", ""), theirs.replace("@", "")
+        if stop == at and ours != theirs:
+            return other
+    except (Unsupported, _GroupDone, _ChainOpen, IndexError, _struct.error, RecursionError):
+        pass
+    finally:
+        _SYM_SEEN[:] = seen
+        if strings is not None:
+            _EXPR_STR_AT.clear()
+            _EXPR_STR_AT.update(strings)
+    return node
 
 
 def _dec_expr_run(buf, i, end, syms, stack, stop_at_one=False,
@@ -5740,24 +5793,35 @@ _DISPLAY_LIST_WORDS = {0x1B: "MEMORY", 0x2E: "OBJECTS", 0xCB: "STATUS"}
 _R50_TRANSACTION = {0x9B: "BEGIN TRANSACTION", 0x9D: "END TRANSACTION"}
 
 
-def _r50_operand(buf, t, end, syms, what):
+def _emit_name_group(node):
+    """The text of a group in a name slot. The compiler folds the parentheses of a
+    number away, and a number without them would be read as the name itself."""
+    text = _emit(node)
+    return "(%s)" % text if isinstance(node, Num) and text[0] != "(" else text
+
+
+def _r50_operand(buf, t, end, syms, what, symbol_slot=False):
     """One name / file operand in the sweep's commands.
 
     r50-leadsweep: the same one-bit spelling REPORT FORM's and EXTERNAL's own
     name operands carry — an UNQUOTED name rides bare `fb <str>` and a quoted
     one a grouped `fc d9 <str> fd`, whose trailing fd is reader-stripped when
     it ends the statement. A variable target rides its own symbol tokens.
-    Returns (text, next_index).
+    Returns (text, next_index). In a symbol slot a bare name is a symbol, so text there
+    was quoted; so was text that holds a blank or stands under `d9`.
     """
     if t < end and buf[t] in (S.STR, S.STR2):
-        return _dec_str_arg(buf, t, end)
+        text, k = _dec_str_arg(buf, t, end)
+        if symbol_slot or buf[t] == S.STR2 or any(c.isspace() for c in text):
+            text = _emit(Str(text, dq=buf[t] == S.STR2))
+        return text, k
     if t < end and buf[t] == S.FC:
         es, k = _dec_expr(buf, t + 1, end, syms, stop_bytes=_IF_COND_STOP)
         if len(es) != 1:
             raise Unsupported("%s operand unresolved" % what)
         if k < end and buf[k] == S.FD:
             k += 1
-        return _emit(es[0]), k
+        return _emit_name_group(es[0]), k
     if t + 5 <= end and buf[t] == S.WORKAREA_REF and buf[t + 1] == 0x0D \
             and buf[t + 2] == S.SYM:
         return "m." + _sym(syms, S.u16(buf, t + 3)), t + 5
@@ -5789,7 +5853,7 @@ def _dec_index_name(buf, t, end, syms, what):
             raise Unsupported("%s operand unresolved" % what)
         if k < end and buf[k] == S.FD:
             k += 1              # closer reader-stripped when statement-final
-        return _emit(es[0]), k
+        return _emit_name_group(es[0]), k
     raise Unsupported("%s operand unresolved" % what)
 
 
@@ -6368,7 +6432,7 @@ def _dec_param_name(buf, t, end, syms):
             raise Unsupported("parameter name expression unresolved")
         if k < end and buf[k] == S.FD:
             k += 1
-        return _emit(es[0]), k
+        return _emit_name_group(es[0]), k
     raise Unsupported("parameter name form")
 
 
@@ -6865,6 +6929,8 @@ def _do_name_expression(text, blanks):
         raise Unsupported("DO name expression without a spelling")
     if "%" in text[len(head):len(head) + 1]:
         head = _re.match(r"[^'\"(\[]*", text).group()
+    if head.startswith("NOT "):
+        raise Unsupported("DO name expression without a spelling")
     return "".join(head.split()) + text[len(head):]
 
 
@@ -8707,9 +8773,10 @@ def _dec_group_run(buf, i, end, syms, stack, opens_first_packet=False):
                 # WINDOW ran out rather than on a closer of its own. A SQL
                 # clause group whose closer is reader-stripped at statement end
                 # cannot tell the two apart on its own, and a packet that
-                # closed this way is a truncation, not a stripped closer.
+                # closed this way is a truncation, not a stripped closer. A property of
+                # an element (`oo(1).pp`) has no closer of its own to lose.
                 global _GROUP_EOW_CLOSE
-                _GROUP_EOW_CLOSE = True
+                _GROUP_EOW_CLOSE = not isinstance(stack[0], IndexedElemRef)
                 return stack[0], j
             if _fold_implicit_element(stack):
                 _GROUP_EOW_CLOSE = True
@@ -9895,7 +9962,7 @@ def _dec_set_color_tail(buf, t, end, syms):
         es, k, _u = dec_set_value(buf, t, end, syms, sid=None)
         if k != end:
             raise Unsupported("SET trailing bytes")
-        return _emit(es)
+        return _emit_name_group(es)
     if t + 3 <= end and buf[t] in (S.STR, S.STR2):
         n = S.u16(buf, t + 1)
         if t + 3 + n > end:
@@ -10181,7 +10248,7 @@ def _dec_window_name_item(buf, t, end, syms, err_msg):
     if t < end and buf[t] == S.FC:
         node, nt = _fc_group(buf, t, end, syms)
         closed_fc = nt > t + 1 and buf[nt - 1] == S.FD
-        return node, nt, closed_fc
+        return Paren(node) if isinstance(node, Num) else node, nt, closed_fc
     raise Unsupported(err_msg)
 
 
@@ -10410,10 +10477,9 @@ def _dec_report_name(buf, t, end, syms):
         n = S.u16(buf, t + 1)
         if t + 3 + n > end:
             return None, t
-        raw = _payload_text(buf[t + 3:t + 3 + n])
-        if buf[t] == S.STR2:
-            raw = '"%s"' % raw
-        return raw, t + 3 + n
+        # a bare name is a symbol here, so text was quoted
+        return (_emit(Str(_payload_text(buf[t + 3:t + 3 + n]), dq=buf[t] == S.STR2)),
+                t + 3 + n)
     if t < end and buf[t] == S.FC:
         node, t = _fc_group(buf, t, end, syms)
         return node, t
@@ -10545,7 +10611,7 @@ def _dec_report_clause(buf, t, end, syms):
     if b == S.REPORT_NAME_KW:
         t += 1
         try:
-            name, t = _r50_operand(buf, t, end, syms, "REPORT FORM NAME")
+            name, t = _r50_operand(buf, t, end, syms, "REPORT FORM NAME", symbol_slot=True)
         except Unsupported:
             raise Unsupported("REPORT FORM NAME unresolved")
         return ("name", name), t
@@ -10649,7 +10715,7 @@ def _dec_window_name(buf, j, end, syms, verb="DEFINE"):
         return _sym(syms, S.u16(buf, j + 1)), j + 3
     if j < end and buf[j] == S.FC:
         node, j = _fc_group(buf, j, end, syms)
-        return _emit(node), j
+        return _emit_name_group(node), j
     raise Unsupported("%s WINDOW name form" % verb)
 
 
@@ -11706,7 +11772,10 @@ def _create_str(buf, j, end, syms, clause):
     """A name or a type letter carried as a literal: `fb|d9 <u16> <bytes>`."""
     if j + 3 > end:
         raise Unsupported(clause.refusal)
-    return _dec_str_arg(buf, j, end)
+    text, j = _dec_str_arg(buf, j, end)
+    if not text:
+        raise Unsupported("empty name or type in a field list")
+    return text, j
 
 
 def _create_sym(buf, j, end, syms, clause):
@@ -12457,14 +12526,23 @@ def _dec_insert_into(buf, end, syms):
         raise Unsupported("INSERT INTO target missing")
     j = 2
     if j < end and buf[j] in (S.STR, S.STR2):
+        quoted = buf[j] == S.STR2
         target, j = _dec_str_arg(buf, j, end)
+        if any(c.isspace() for c in target):
+            target = _emit(Str(target, dq=quoted))
     else:
         target, j = _fc_group(buf, j, end, syms)
     if j < end and buf[j] == S.DEFINE_FROM_MARK:          # FROM MEMVAR/NAME tail
         if j + 2 <= end and buf[j + 1] == S.INSERT_FROM_NAME:
             # r47-insertforms: 4a selects NAME, and the object name follows as
             # an fb/d9 literal — a different frame from the c2 MEMVAR form.
-            nm, k = _dec_str_arg(buf, j + 2, end)
+            if j + 2 < end and buf[j + 2] == S.FC:
+                node, k = _fc_group(buf, j + 2, end, syms)
+                nm = _emit(node)
+                if not isinstance(node, Paren):
+                    raise Unsupported("INSERT INTO FROM NAME without its parentheses")
+            else:
+                nm, k = _dec_str_arg(buf, j + 2, end)
             if k != end:
                 raise Unsupported("INSERT INTO trailing bytes")
             return InsertInto(target, from_name=nm)
@@ -12661,6 +12739,20 @@ def _dec_set_of_operand(buf, i, end, syms, grouped=False):
     raise Unsupported("SET variant outside forced subset")
 
 
+def _dec_area_letter(buf, i, end, syms):
+    """(letter, next_index) of a work-area letter A to J, or None.
+
+    The frame holds the area's number as `f8 01 <n>` and the table still names the letter.
+    A number the source wrote is `f9 <digits> <u16>`, so the two never meet."""
+    if i + 3 <= end and buf[i] == S.INT8 and buf[i + 1] == 1 and 1 <= buf[i + 2] <= 10:
+        letter = chr(0x40 + buf[i + 2])
+        for at, name in enumerate(syms):
+            if name == letter:
+                _sym(syms, at)
+        return letter, i + 3
+    return None
+
+
 def _dec_relation_into(buf, i, end, syms):
     """One INTO target of SET RELATION (r36-sim, r52-setin, r71-relation).
 
@@ -12675,14 +12767,9 @@ def _dec_relation_into(buf, i, end, syms):
         if i + 3 > end:
             raise Unsupported("SET variant outside forced subset")
         return _sym(syms, S.u16(buf, i + 1)), i + 3
-    if buf[i] == S.INT8 and i + 3 <= end and buf[i + 1] == 1 \
-            and 1 <= buf[i + 2] <= 10:
-        # a work-area letter: the frame holds its number, the table still names it
-        letter = chr(0x40 + buf[i + 2])
-        for at, name in enumerate(syms):
-            if name == letter:
-                _sym(syms, at)
-        return letter, i + 3
+    letter = _dec_area_letter(buf, i, end, syms)
+    if letter:
+        return letter
     if buf[i] == S.INT16 and i + 4 <= end:
         return "%0*d" % (buf[i + 1], S.u16(buf, i + 2)), i + 4  # a work-area number
     if buf[i] == S.FC:
@@ -12766,8 +12853,8 @@ def _dec_in_alias(buf, i, end, syms,
                   refusal="SET variant outside forced subset"):
     """One work area behind a `16` IN mark (r52-setin, r54-inalias).
 
-    Three measured spellings: a bare `f7` symbol (`IN tt`), a bare numeric
-    literal (`IN 1`), and the statement's own `fc..fd` group, which carries the
+    Measured spellings: a bare `f7` symbol (`IN tt`), a work-area letter (`IN J`),
+    a bare numeric literal (`IN 1`), and the statement's own `fc..fd` group, which carries the
     `03` runtime-paren postfix exactly when the source parenthesises the alias
     (`IN (m.a)`) and none when it does not (`IN SELECT()`). Returns
     (spelling, next_index).
@@ -12778,6 +12865,9 @@ def _dec_in_alias(buf, i, end, syms,
     verb whose envelope a caller is guarding."""
     if i + 3 <= end and buf[i] == S.SYM:
         return _sym(syms, S.u16(buf, i + 1)), i + 3
+    letter = _dec_area_letter(buf, i, end, syms)
+    if letter:
+        return letter
     if i < end and buf[i] == S.FC:
         es, k = _dec_expr(buf, i + 1, end, syms, stop_bytes=_IF_COND_STOP)
         if len(es) != 1:
@@ -12992,6 +13082,10 @@ def _dec_scatter_gather(buf, end, syms, *, verb, what):
                 and buf[t + 1] == S.SYM:
             target = _sym(syms, S.u16(buf, t + 2))
             t += 4
+            if t < end and buf[t] == S.SCATTER_MEMVAR_MARK:
+                # older compilers took both destinations; VFP9 rejects the line
+                memvar = True
+                t += 1
         elif not scatter and t + 4 <= end and buf[t] == S.GATHER_FROM_MARK \
                 and buf[t + 1] == S.SYM:
             source = _sym(syms, S.u16(buf, t + 2))
@@ -13090,6 +13184,8 @@ def _emit_scatter_gather(ast):
         parts.append("MEMVAR")
         if ast.memo:
             parts.append("MEMO")
+        if scatter and ast.target is not None:
+            parts.append("TO " + ast.target)
         if scatter and ast.blank:
             parts.append("BLANK")
         if fields:
@@ -16087,6 +16183,10 @@ def _dec_statement(buf, syms):
                 elif j < end and buf[j] == S.FC:
                     br_e, j = _fc_group(buf, j, end, syms)
                     box_tail.append(_emit(br_e))
+            while not box_tail and j < end and buf[j] == S.ARGJOIN:
+                # a third number behind TO, as in `TO 12, 25,000`: VFP9 stores it
+                extra, j = _at_coord(j + 1)
+                corner += (extra,)
         elif fill:
             raise Unsupported("@ FILL without TO")
         # Legacy r116 order: COLOR may also appear after TO if ever emitted there
@@ -17286,6 +17386,15 @@ def _dec_statement(buf, syms):
         elif t + 3 <= end and buf[t] == S.SYM:
             var = Sym(_sym(syms, S.u16(buf, t + 1)))
             t += 3
+        elif t + 6 <= end and buf[t] == S.MEMBER:
+            hops = []
+            while t + 3 <= end and buf[t] == S.MEMBER:
+                hops.append(_sym(syms, S.u16(buf, t + 1)))
+                t += 3
+            if t + 3 > end or buf[t] != S.SYM:
+                raise Unsupported("FOR EACH loop variable form")
+            var = Sym(".".join(hops + [_sym(syms, S.u16(buf, t + 1))]))
+            t += 3
         else:
             raise Unsupported("FOR EACH loop variable form")
         as_class = of_lib = None
@@ -18306,7 +18415,7 @@ def _dec_statement(buf, syms):
                 return ReleaseAll(extended=True)
             if buf[2] in (S.RELEASE_LIKE_MARK, S.RELEASE_EXCEPT_MARK):
                 skel, t = _dec_release_file(buf, 3, end, syms)
-                if skel is None or t != end:
+                if skel is None or t != end or any(c.isspace() for c in skel):
                     raise Unsupported("RELEASE ALL skeleton form")
                 return ReleaseAll(
                     clause=("LIKE" if buf[2] == S.RELEASE_LIKE_MARK
@@ -18572,6 +18681,8 @@ def _dec_statement(buf, syms):
                 elif j + 3 <= end and buf[j] == S.SYM:
                     in_area = _sym(syms, S.u16(buf, j + 1))
                     j += 3
+                elif _dec_area_letter(buf, j, end, syms):
+                    in_area, j = _dec_area_letter(buf, j, end, syms)
                 elif j < end and buf[j] == S.FC:
                     # round-26 u1/u4 + corpus stmts[39]/[46]/[50]:
                     # 'USE IN (m.lcAlias)' groups its runtime expression
@@ -21118,7 +21229,7 @@ def _dec_statement(buf, syms):
                     es, k, _u = dec_set_value(buf, 4, end, syms, sid=None)
                     if k != end:
                         raise Unsupported("SET trailing bytes")
-                    return SetStmt("SET COLOR SET TO %s" % _emit(es))
+                    return SetStmt("SET COLOR SET TO %s" % _emit_name_group(es))
                 if end >= 7 and buf[4] in (S.STR, S.STR2):
                     n = S.u16(buf, 5)
                     if 7 + n > end:
@@ -21480,6 +21591,8 @@ def _dec_statement(buf, syms):
             if buf[t] == S.SYM and t + 3 <= end:
                 alias = _sym(syms, S.u16(buf, t + 1))
                 t += 3
+            elif _dec_area_letter(buf, t, end, syms):
+                alias, t = _dec_area_letter(buf, t, end, syms)
             elif buf[t] == S.FC:
                 aes, ak = _dec_expr(buf, t + 1, end, syms, stop_bytes=_IF_COND_STOP)
                 if len(aes) != 1:
@@ -21774,6 +21887,8 @@ def _dec_statement(buf, syms):
             if t + 3 <= end and buf[t] == S.SYM:
                 in_spec = _sym(syms, S.u16(buf, t + 1))
                 t += 3
+            elif _dec_area_letter(buf, t, end, syms):
+                in_spec, t = _dec_area_letter(buf, t, end, syms)
             elif t < end and buf[t] == S.FC:
                 depth, fd_pos = 1, t + 1
                 while fd_pos < end and depth:
@@ -22324,6 +22439,9 @@ def _dec_statement(buf, syms):
                     raise Unsupported("GO IN target truncated")
                 in_target = Sym(_sym(syms, S.u16(buf, t + 1)))
                 t += 3
+            elif _dec_area_letter(buf, t, end, syms):
+                letter, t = _dec_area_letter(buf, t, end, syms)
+                in_target = Sym(letter)
             elif buf[t] == S.FC:
                 es, k = _dec_expr(buf, t + 1, end, syms, stop_bytes=_IF_COND_STOP)
                 if len(es) != 1 or k >= end or buf[k] != S.FD:
@@ -22351,6 +22469,8 @@ def _dec_statement(buf, syms):
             if end - t != 1 or buf[t] not in (S.GO_TOP[1], S.GO_BOTTOM_MARK):
                 raise Unsupported("GO shape")
             selector = None if buf[t] == S.GO_TOP[1] else "BOTTOM"
+        elif selector is None:
+            raise Unsupported("GO record or direction missing")
         return GoTop(selector=selector, in_target=in_target)
     if lead == S.SELECT_WA:
         if end == 4 and buf[1] == S.SYM:
@@ -23387,7 +23507,7 @@ def _dec_statement(buf, syms):
                 tag = _emit(Str(txt, dq=dq))
             elif buf[t + 1] == S.FC:
                 tag, t = _fc_group(buf, t + 1, end, syms)
-                tag = _emit(tag)
+                tag = _emit_name_group(tag)
             else:
                 raise Unsupported("statement lead 0x26")
         else:
@@ -23748,6 +23868,8 @@ def _dec_statement(buf, syms):
             if t + 3 + n > end:
                 raise Unsupported("ALTER TABLE type truncated")
             typ = _payload_text(buf[t + 3:t + 3 + n])
+            if typ != typ.upper() or typ and not typ.isalnum():
+                raise Unsupported("ALTER TABLE type %r" % typ)     # a type is stored in capitals
             if not typ:
                 raise Unsupported("ALTER TABLE COLUMN clause missing"
                                   if not column_word
@@ -24448,7 +24570,7 @@ def _dec_statement(buf, syms):
             prompt = " " + txt
         if t >= end or buf[t] != S.TO_MARK:
             raise Unsupported("%s TO clause missing" % word)
-        target, t = _r50_operand(buf, t + 1, end, syms, word + " TO")
+        target, t = _r50_operand(buf, t + 1, end, syms, word + " TO", symbol_slot=True)
         if t != end:
             raise Unsupported("%s trailing bytes" % word)
         return CommandLine("%s%s TO %s" % (word, prompt, target))
@@ -24499,7 +24621,8 @@ def _dec_statement(buf, syms):
         t = 1
         if t + 3 > end or buf[t] != S.REPLACE_WITH:
             raise Unsupported("JOIN WITH clause missing")
-        alias, t = _r50_operand(buf, t + 1, end, syms, "JOIN WITH")
+        alias, t = _dec_area_letter(buf, t + 1, end, syms) \
+            or _r50_operand(buf, t + 1, end, syms, "JOIN WITH")
         if t >= end or buf[t] != S.TO_MARK:
             raise Unsupported("JOIN TO clause missing")
         target, t = _r50_operand(buf, t + 1, end, syms, "JOIN TO")
@@ -24957,7 +25080,8 @@ def _dec_statement(buf, syms):
         memo = ""
         if t < end and buf[t] == S.SAVE_RESTORE_MEMO_MARK:
             memo, t = "MEMO ", t + 1
-        name, t = _r50_operand(buf, t, end, syms, word)
+        name, t = _r50_operand(buf, t, end, syms, word, 
+                               symbol_slot=bool(memo) or kind == "SCREEN")
         win = ""
         if kind == "WINDOW":
             if t + 3 > end or buf[t] != S.SYM:
@@ -28642,7 +28766,7 @@ def _emit_line(ast):
         elif getattr(ast, "fill", False):
             txt += " FILL"
         if ast.corner is not None:
-            txt += " TO %s, %s" % (_emit(ast.corner[0]), _emit(ast.corner[1]))
+            txt += " TO " + ", ".join(_emit(at) for at in ast.corner)
             for piece in (getattr(ast, "box_tail", None) or ()):
                 txt += " " + piece
         has_get_color = any(

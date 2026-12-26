@@ -165,6 +165,10 @@ def _menu_constant(buf, t, end, bank):
     return name, t + 2
 
 
+# A property path or an `m.` variable, which a name slot takes without parentheses.
+_PROPERTY = re.compile(r"[\w.]*(\([^\"']*\)|\[[^\"']*\])?(\.[^\W\d]\w*)+")
+
+
 class Reader:
     """Operand readers that also record what each clause introduced."""
 
@@ -225,10 +229,13 @@ class Reader:
         return self._counted(t, (1, 2, 3))
 
     def ref(self, t):
+        """A variable or field; the slot also takes `(expression)` and a quoted name."""
+        if self.buf[t:t + 1] in (b"\xfb", b"\xd9", b"\xfc"):
+            return self.ident(t)
         return read_ref(self.buf, t, self.end, self.syms)
 
     def refs(self, t):
-        return read_list(read_ref, self.buf, t, self.end, self.syms)
+        return self.names(t, self.ref)
 
     def name(self, t, bank=None):
         """A name slot: bare text, a quoted literal, a group, a reference or a menu id."""
@@ -254,6 +261,13 @@ class Reader:
             return _menu_constant(buf, t, end, bank)
         raise Unsupported("file name form")
 
+    def class_name(self, t):
+        """AS: a bare class name is stored in capitals, so other text was quoted."""
+        if self.buf[t:t + 1] not in (b"\xfb", b"\xd9"):
+            return self.name(t)
+        text, n = L._dec_str_arg(self.buf, t, self.end)
+        return L._as_class_name(self.buf[t], text), n
+
     def file(self, t):
         """A name slot whose quoted literal stands in a group."""
         if t < self.end and self.buf[t] == S.STR2:
@@ -270,9 +284,12 @@ class Reader:
         if t < self.end and self.buf[t] not in (S.STR2, FC, S.MENU_BAR_ID_MARK):
             return self.ref(t)
         text, n = self.name(t, bank)
-        if self.buf[t:t + 2] in (b"\xfc\xf8", b"\xfc\xfa"):
-            text = "(%s)" % text       # the compiler folds the parentheses of a constant away
-        elif self.buf[t] == FC and text[0] not in "('\"[" and text[-1] != ")":
+        if self.buf[t:t + 2] in (b"\xfc\xf8", b"\xfc\xf9"):
+            text = "(%s)" % text       # the compiler folds the parentheses of an integer away
+        elif self.buf[t:t + 2] == b"\xfc\xfa":
+            pass                       # and marks a decimal it took out of them
+        elif self.buf[t] == FC and text[0] not in "('\"[" and text[-1] != ")" \
+                and not _PROPERTY.fullmatch(text):
             raise Unsupported("name group without its parentheses")
         return text, n
 
@@ -355,11 +372,6 @@ class Reader:
 
     def column(self, t):
         """A field name, or `(expression)` that yields one."""
-        if t < self.end and self.buf[t] == FC:
-            text, t = self.expr(t)
-            if not (text.startswith("(") and text.endswith(")")):
-                raise Unsupported("field group without its parentheses")
-            return text, t
         return self.ref(t)
 
     def output(self, t):
@@ -407,7 +419,10 @@ class Reader:
         return self.name(t)
 
     def area(self, t):
-        """An IN operand: a work area number and its digit count, or a table reference."""
+        """An IN operand: a work area number and its digit count, a letter, or a table reference."""
+        letter = L._dec_area_letter(self.buf, t, self.end, self.syms)
+        if letter:
+            return letter
         if self.buf[t:t + 1] == b"\xf9" and t + 4 <= self.end:
             return str(u16(self.buf, t + 2)).zfill(self.buf[t + 1]), t + 4
         return self.ident(t)
@@ -536,10 +551,11 @@ class Reader:
 
     def area_letter(self, t):
         """UPDATE ... FROM a: the letter of one of the first ten work areas."""
-        if self.buf[t:t + 2] == b"\xf8\x01" and t + 3 <= self.end \
-                and 1 <= self.buf[t + 2] <= 10:
-            return "ABCDEFGHIJ"[self.buf[t + 2] - 1], t + 3
-        return self.ident(t)
+        return L._dec_area_letter(self.buf, t, self.end, self.syms) or self.ident(t)
+
+    def areas(self, t):
+        """SET SKIP TO: work areas, each a letter, a number, a name or an expression."""
+        return self.names(t, lambda k: self.expr(k) if self.buf[k:k + 1] == b"\xfc" else self.area(k))
 
     def export_type(self, t):
         if t < self.end and self.buf[t] in S.EXPORT_TYPE_WORDS:
@@ -623,7 +639,8 @@ class Reader:
                 if t >= self.end or self.buf[t] != JOIN:
                     raise Unsupported("print item missing")
                 t += 1
-            text, t = self.ref_or_expr(t)
+            text, t = (self.expr(t) if self.buf[t:t + 1] == b"\xfc"
+                       else read_ref(self.buf, t, self.end, self.syms))
             for mark, word, kind in ((S.PRINT_FUNC_MARK, "FUNCTION", self.expr),
                                      (S.PRINT_PIC_MARK, "PICTURE", self.expr),
                                      (S.PRINT_AT_MARK, "AT", self.expr),
@@ -861,6 +878,21 @@ COMMANDS.update({
         (b"\xd4", "TYPE", "import_type"), (b"\xd6", "SHEET", "name"), (b"\x51", "AS", "expr")]),
     b"\x31\xc6": ("ON POPUP", "popup_or_all", [(b"", "", "handler")]),
     b"\x31\x17\x10": ("ON KEY =", "expr", [(b"", "", "handler")]),
+    b"\x7b\x17\x10": ("ON KEY =", "expr", [(b"", "", "handler")]),
+    b"\x31\xc1": ("ON APLABOUT", None, [(b"", "", "handler")]),
+    b"\x7b\xc1": ("ON APLABOUT", None, [(b"", "", "handler")]),
+    b"\x31\xc2": ("ON MACHELP", None, [(b"", "", "handler")]),
+    b"\x7b\xc2": ("ON MACHELP", None, [(b"", "", "handler")]),
+    b"\x31\xca\xc6": ("ON EXIT POPUP", "popup", [(b"", "", "handler")]),
+    b"\x7b\xca\xc6": ("ON EXIT POPUP", "popup", [(b"", "", "handler")]),
+    b"\x31\xca\x1c": ("ON EXIT MENU", "popup", [(b"", "", "handler")]),
+    b"\x7b\xca\x1c": ("ON EXIT MENU", "popup", [(b"", "", "handler")]),
+    b"\x31\xca\x06": ("ON EXIT BAR", "expr", [(b"\xc3", "OF", "popup"), (b"", "", "handler")]),
+    b"\x7b\xca\x06": ("ON EXIT BAR", "expr", [(b"\xc3", "OF", "popup"), (b"", "", "handler")]),
+    b"\x31\xca\xbc": ("ON EXIT PAD", "popup", [(b"\xc3", "OF", "popup"), (b"", "", "handler")]),
+    b"\x7b\xca\xbc": ("ON EXIT PAD", "popup", [(b"\xc3", "OF", "popup"), (b"", "", "handler")]),
+    b"\x47\x93": ("SET REPORTBEHAVIOR", None, []),
+    b"\x47\x4e\x28": ("SET SKIP TO", "areas", []),
     b"\x31\xbe\x05\xc1": ("ON PAGE AT LINE", "expr", [(b"", "", "handler")]),
     b"\x31\xbe": ("ON PAGE", None, [(b"", "", "handler")]),
     b"\x8a\xc6": ("PUSH POPUP", "idents_or_all", []),
@@ -869,7 +901,7 @@ COMMANDS.update({
         (b"", "", "expr"), (b"\x28", "TO", "ref"), (b"\x2c\x05", "WINDOW AT", "pair"),
         (b"\x2c", "WINDOW", None), (b"\xd0", "NOCLEAR", None), (b"\x3a", "NOWAIT", None),
         (b"\xce", "TIMEOUT", "expr")]),
-    b"\x15": ("DIMENSION", "declareds", [(b"\x51", "AS", "name"), (b"\xc3", "OF", "name")]),
+    b"\x15": ("DIMENSION", "declareds", [(b"\x51", "AS", "class_name"), (b"\xc3", "OF", "name")]),
     b"\x0f\x21": ("CLOSE PRINTER", None, []),
     b"\x40\x2c": ("RESTORE WINDOW", None, [
         (b"", "", "idents_or_all"), (b"\x15\x1b", "FROM MEMO", "ref"), (b"\x15", "FROM", "name")]),
@@ -880,7 +912,7 @@ COMMANDS.update({
         (b"\x20", "ON", "ref"), (b"\x15", "FROM", "area_letter"), (b"\xc3", "REPLACE", "puts"),
         (b"\xc2", "RANDOM", None)]),
     b"\x29": ("JOIN", None, [
-        (b"\xd1", "WITH", "ident"), (b"\x28", "TO", "name"), (b"\x13", "FOR", "expr"),
+        (b"\xd1", "WITH", "area_letter"), (b"\x28", "TO", "name"), (b"\x13", "FOR", "expr"),
         (b"\x11", "FIELDS", "fields")] + _NOOPT),
     b"\x81\x1a": ("PLAY MACRO", "name", [(b"\xce", "TIME", "expr")]),
     b"\x83": ("COMPILE", None, [
@@ -1784,7 +1816,9 @@ def _select_columns_first(buf, syms):
 def _set_no_order(buf, syms):
     """SET ORDER IN area TO: behind TO, the word IN would name a tag."""
     if buf[-1] != S.TO_MARK:
-        return _table_command(buf, syms)
+        words, clauses, claimed = _table_parts(buf, syms)
+        clauses = _joined(clauses, "OF", "TO")       # VFP9 takes OF only right behind the tag
+        return L.CommandLine(_command_text(words, in_source_order(clauses, claimed)))
     rd = Reader(buf, len(buf), syms)
     rd.trace = _Trace(syms)
     area, t = rd.area(3)
@@ -1910,7 +1944,10 @@ def _key_clauses(rd, t, end, syms, word):
     if ("REFERENCES" in rd.words) != (word == "FOREIGN KEY") \
             or not rd.words & {"", "TAG"} or "" not in rd.words and word != "FOREIGN KEY":
         raise Unsupported(word + " clauses")
-    return " ".join([word] + in_source_order(got))
+    # VFP9 takes FOR only right behind the key expression
+    texts = in_source_order(got)
+    return " ".join([word] + sorted(texts, key=lambda text: (
+        text.startswith(("TAG ", "REFERENCES ", "COLLATE ")))))
 
 
 def _pack(buf, syms):

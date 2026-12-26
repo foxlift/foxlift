@@ -23,7 +23,7 @@ A compiled module begins with a 4-byte magic. The same magic introduces standalo
 | `fe f2 ff 1f` | 9 | Normal module, older variant |
 | `fe f2 ff 1b` | 35 distinct records | Normal module, earlier VFP: procedure entries without a class word (below) |
 | `fe f2 ff ff` / `fe` / `fd` / `fc` | 901 distinct files | FoxPro 2.x program, a different container, see §12 |
-| `fe f2 ee XX` | 6 files | **Encrypted/compressed APP**, see §8 |
+| `fe f2 ee XX`, `fe f2 fe`, `fe f2 fc` | 6 `ee` files in corpora 1 and 2 | **Encrypted**, see §8 |
 
 The fourth byte names the compiler generation. It selects the section framing (`22` → u32), the
 procedure entry and `SELECT` layout (`1b`, below) and, for `1f`, the system-menu numbers. In
@@ -358,8 +358,8 @@ ReportBuilder, ReportPreview, AATest) — the population with a motive to obfusc
 applications are not like this: the two customer production EXEs measured are plain PE at 6.03 and
 6.05 bits/byte with readable module magic.
 
-Decrypting these is real work we would want eventually for ReFox parity. It is **not** on the
-critical path, and it is explicitly not a feasibility question about module identity.
+Modules that start `fe f2 fe` or `fe f2 fc` also hold bytes that look encrypted. FoxLift reports
+all three as encrypted and does not decrypt them.
 
 ## 9. The DBF family
 
