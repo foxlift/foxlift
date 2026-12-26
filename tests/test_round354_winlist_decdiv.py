@@ -284,3 +284,11 @@ def test_int_over_decimal_division_negative_guards():
     assert FP.synthesize_float(8, 4, True, math.pi) is None
     assert FP.synthesize_float(8, 4, True, 0.0) is None
     assert FP.synthesize_float(8, 4, True, float("nan")) is None
+
+
+def test_r355_decimal_over_decimal_division():
+    # Oracle: `x = 1.155/1.21` compiles to fa 07 05 <21/22> cc, and
+    # `x = 1.05/1.1` to fa 05 03 <one ulp below> cc.
+    assert FP.synthesize_float(7, 5, True, 21 / 22) == "1.155/1.21"
+    assert FP.synthesize_float(5, 3, True, 1.05 / 1.1) == "1.05/1.1"
+    assert _lift_fa(7, 5, 21 / 22, True) == "X = 1.155/1.21"

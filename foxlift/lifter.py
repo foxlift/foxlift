@@ -6,13 +6,20 @@ import contextlib as _contextlib
 import struct as _struct
 import math as _math
 import re as _re
+import sys as _sys
+import threading as _threading
 from dataclasses import dataclass, field, replace as _dc_replace
 from datetime import date as _date
+from fractions import Fraction as _Fraction
 
-from foxlift import codepage as _codepage, fold_preimages, productions, schemas as S
+from foxlift import (
+    clause_order as _clause_order, codepage as _codepage, fold_preimages,
+    fox2x as _fox2x, productions, schemas as S,
+)
 from foxlift.container import (
     PROLOGUE_BASE, PROLOGUE_U16, PROLOGUE_U32, class_identities,
     class_init_offsets, procedure_directory, procedure_names, _declared_layout,
+    stores_older_menu_bar as _stores_older_menu_bar,
     _method_names, _ident_bytes, _skip_symbol_table,
 )
 
@@ -640,7 +647,7 @@ class AtCommand:
     menu: tuple | None = None        # (arr_name, n, m_or_None, title_or_None, shadow)
     say_clauses: list | None = None  # ordered SAY sub-clauses
     edit: bool = False               # True for 0x34 EDIT, False for 0xc1 GET
-    get_clauses: list | None = None  # [(sym_idx_or_None, rendered_clause), ...]
+    get_clauses: list | None = None  # [(new entries or None, rendered_clause), ...]
     cls_spec: tuple | None = None    # (class_text, name_node_or_None) for @ CLASS
 
 
@@ -1215,6 +1222,7 @@ class ShowGetStmt:
     level: object = None
     prompt: object = None
     flag: str = ""
+    read_level: object = None   # LEVEL <n>: c3 fc <expr>, ahead of the flag
 
 
 @dataclass
@@ -1222,9 +1230,13 @@ class ShowGetsStmt:
     """80 c2 [1f] — SHOW GETS [OFF]. SHOW only.
 
     r275-showhide: the carried frames are the bare keyword and the one
-    OFF byte. Any other tail stays `SHOW GETS clause`. HIDE GETS (87 c2)
-    is not this statement."""
+    OFF byte. LEVEL c3, DISABLE bf / ENABLE d6 and WINDOW 2c stand between
+    them in that order whatever order the source wrote. Any other tail stays
+    `SHOW GETS clause`. HIDE GETS (87 c2) is not this statement."""
     off: bool = False
+    level: object = None
+    flag: str = ""
+    window: object = None
 
 
 @dataclass
@@ -1232,9 +1244,9 @@ class ShowMenuStmt:
     """<80|87> 1c 03 | <80|87> 1c ec 02 — SHOW/HIDE MENU ALL|_MSYSMENU.
 
     r275-showhide: ALL is the bare 03 the WINDOW arm also spends, in
-    this slot. The only carried system id is 02 (_MSYSMENU). A user
-    symbol, a paren, a quoted name, another system id, PAD and SAVE
-    stay `<verb> MENU name form`."""
+    this slot. The only carried system id is 02 (_MSYSMENU). User names are
+    the WINDOW arm's name list, behind the SAVE byte 25. Another system id
+    and PAD stay `<verb> MENU name form`."""
     verb: str
     target: str
 
@@ -1254,8 +1266,8 @@ class ShowObjectStmt:
 class ShowPopupStmt:
     """<80|87> c6 f7 <sym> — SHOW/HIDE POPUP <name>, statement-final.
 
-    r275-showhide: the name is the bare f7 symbol and nothing follows.
-    ALL, SAVE, a paren and a quoted name stay `<verb> POPUP name form`."""
+    r275-showhide: the name is the bare f7 symbol and nothing follows. ALL is
+    the bare 03, and a name list may stand behind the SAVE byte 25."""
     verb: str
     name: object
 
@@ -1529,8 +1541,9 @@ class ScanStmt:
     # and pins are written against it.
     scope_word: str = ""       # REST | NEXT | RECORD ("" when none or ALL)
     scope_expr: object = None  # the count/record number NEXT and RECORD take
-    nooptimize: bool = False
+    nooptimize: str = ""       # NOOPTIMIZE | OPTIMIZE
     while_first: bool = False  # r305-scanwhile: the source wrote WHILE before FOR
+    head: str = ""             # the SCAN line in the order the symbol table numbers it
 
 
 @dataclass
@@ -2452,7 +2465,7 @@ _IF_COND_STOP = frozenset({S.FD})   # the IF condition ends at its fd (FINDINGS 
 # `_SYM_TABLE_HI` is the highest index EARLIER statements resolved, and None
 # outside a section walk, where nothing about first use is known and every
 # clause order falls back to canonical. Module state for the same reason
-# `_MENU_SHIFTED_BLOCK` is: the readers sit deep under the walk and statement
+# `_MENUS` is: the readers sit deep under the walk and statement
 # decoding is single-threaded and never nested.
 _SYM_TABLE_HI = None
 _SYM_STMT_HI = -1
@@ -2471,11 +2484,21 @@ _SYM_SPELLED = None
 # string the grammar reads as a name (FROM, INTO, USE, ...) is spelled. None
 # outside a statement decode.
 _EXPR_STR_AT = None
+# The section in progress comes from a language without 0x literals: a digit
+# count wider than the value is always leading zeros.
+_DECIMAL_LITERALS = False
 # r305-scopeclaim: indexes of the table-only scope words (ALL, IN, FOR, ...) that
 # an earlier statement's emitted REPLACE or DELETE interns. Such an entry has no
 # operand, so it never raises _SYM_TABLE_HI, yet the earlier statement numbered
 # it. None outside a section walk.
 _SYM_CLAIMED = None
+# r355-clauseorder: (clause key, len(_SYM_SEEN) where its decode starts) for the
+# REPLACE, DELETE or RECALL in progress.
+_CLAUSE_MARKS = []
+
+
+def _clause_mark(key):
+    _CLAUSE_MARKS.append((key, len(_SYM_SEEN)))
 
 
 class _sym_tap:
@@ -2631,6 +2654,8 @@ def _scope_words(ast):
     order is the one `_emit` writes. A parenthesised IN and words whose
     interning is not measured (ADDITIVE, DELETE WHILE) claim nothing."""
     words = []
+    if getattr(ast, "clause_words", None) is not None:
+        return ast.clause_words         # r355-clauseorder
     if isinstance(ast, ReplaceStmt):
         if ast.all_first:
             words.append("ALL" if ast.all_scope else "REST")
@@ -2932,7 +2957,8 @@ def _without_spelled_earlier(buf, order_at, syms, idxs):
 
 
 def _order_written_first(where_idxs, where_already, order_idxs, order_already,
-                         group_terms, having_expr, where_expr, order_terms):
+                         group_terms, having_expr, where_expr, order_terms,
+                         order_read=None):
     """r271-orderfirst: the source wrote ORDER BY before WHERE.
 
     The wire stores WHERE then ORDER BY either way. Both clauses must
@@ -2958,7 +2984,7 @@ def _order_written_first(where_idxs, where_already, order_idxs, order_already,
     # BY spells stands below the names only WHERE spells.
     if max(where_new) < min(order_new):
         return False
-    shared = set(order_idxs)
+    shared = set(order_idxs if order_read is None else order_read)
     where_only = [i for i in where_new if i not in shared]
     ahead = [i for i in where_new if i in shared] + order_new
     return not where_only or max(ahead) < min(where_only)
@@ -3742,6 +3768,89 @@ def _fmt_float(v):
     return repr(float(v))
 
 
+def _digits_as_double(digits):
+    v = 0.0
+    for c in digits:
+        v = v * 10.0 + int(c)
+    return v
+
+
+_TENS = [1.0]                   # powers of ten as VFP9 builds them, one product at a time
+for _ in range(330):
+    _TENS.append(_TENS[-1] * 10.0)
+
+
+def _decimal_token_value(token):
+    """The double VFP9 stores for a decimal token.
+
+    The digits ahead of the point and behind it are each gathered as a double and the
+    second is divided by its power of ten; an exponent multiplies or divides the sum by
+    a power of ten built by repeated products. This is not correct rounding.
+    """
+    mantissa, _, exponent = token.partition("e")
+    whole, _, behind = mantissa.partition(".")
+    v = _digits_as_double(whole) + _digits_as_double(behind) / _TENS[len(behind)]
+    power = _TENS[min(abs(int(exponent or 0)), 330)]
+    return v / power if exponent.startswith("-") else v * power
+
+
+def _token_reads_as(token, v):
+    return _decimal_token_value(token.lstrip("-")) == abs(v)
+
+
+def _exponent_token(width, decimals, v):
+    """The shortest `d.ddde±n` VFP9 stores as `v` under this header, or None."""
+    for digits in range(17):
+        mantissa, exponent = ("%.*e" % (digits, v)).split("e")
+        n = int(exponent)
+        if n < 0:
+            header = min(40, max(4, 1 + digits - n)), min(18, digits - n)
+        else:
+            header = min(40, n + 3), 0
+        token = "%se%d" % (mantissa, n)
+        if not n or digits > n > 0 or header != (width, decimals):
+            continue
+        if _token_reads_as(token, v):
+            return token
+        if digits == 16:
+            near = _neighbour_token(mantissa, v, "e%d" % n)
+            return near and "%se%d" % (near, n)
+    return None
+
+
+def _long_fraction_token(width, v):
+    """A token of more than 18 decimals: the header keeps its width and says 18."""
+    for decimals in range(width - 2, 18, -1):
+        token = "%0*.*f" % (width, decimals, v)
+        if len(token) == width:
+            return token if _token_reads_as(token, v) else _neighbour_token(token, v)
+    return None
+
+
+def _negated_token(node, v):
+    """A negative literal written as the sign and its positive token; refuses otherwise."""
+    if v > 0 or node.marked:
+        raise Unsupported("decimal literal without a spelling that reads back")
+    return "-" + _emit(_dc_replace(node, spelling=repr(-v), width=node.width - 1))
+
+
+def _neighbour_token(token, v, exponent=""):
+    """The nearest digits of the same width that VFP9 stores as `v`, or None."""
+    whole, _, behind = token.partition(".")
+    digits, span = whole + behind, 10 ** len(behind)
+    # a sixteenth of the value's ulp, counted in units of the last digit
+    stride = 1 if exponent else max(1, int(_Fraction(_math.ulp(v)) * span) // 16)
+    for step in range(1, 65):
+        for near in (int(digits) - step * stride, int(digits) + step * stride):
+            near = "%0*d" % (len(digits), near)
+            if near[0] == "-" or len(near) != len(digits):
+                continue
+            near = near[:len(whole)] + ("." + near[len(whole):] if behind else "")
+            if _token_reads_as(near + exponent, v):
+                return near
+    return None
+
+
 # ---------- typed-constant payloads (round-27: oracle-forced + corpus-aligned) ----------
 # All three 8-byte families carry a LITTLE-ENDIAN IEEE-754 double whose value is the
 # Julian Day Number of the date, plus seconds-of-day/86400 for datetimes. Oracle
@@ -3787,6 +3896,12 @@ def _dec_datetime_payload(raw):
     if total <= 0:
         raise Unsupported("datetime constant rounds below one second")
     days, secs = divmod(total, 86400)
+    if days == 0:
+        # `{  /  /  ,13:15:00}`: a time with an empty date stores the day fraction alone.
+        if abs(v * 86400 - secs) > 1e-6:
+            raise Unsupported("datetime constant is not second-quantised")
+        h, rem = divmod(secs, 3600)
+        return DateTimeLit(None, (h,) + divmod(rem, 60))
     # The wire double must BE the seconds-quantised value, not merely near it:
     # midnight keeps fraction 0 on the wire (corpus replicas) and b12 re-encodes
     # bit-exactly, so anything else is an unmeasured shape.
@@ -3812,7 +3927,11 @@ def _currency_spelling(pfx, val):
             f"currency literal shape unmeasured (prefix 0x{pfx:02x}, scaled {val})")
     whole, frac = divmod(val, 10000)
     base = "%d.%04d" % (whole, frac)
-    if pfx != len(base):
+    # `$001` keeps its leading zeros in the width: each one adds a character
+    zeros = pfx - len(base)
+    if 0 < zeros <= 16:
+        return "$" + "0" * zeros + base.rstrip("0").rstrip(".")
+    if zeros:
         raise Unsupported(
             f"currency literal shape unmeasured (prefix 0x{pfx:02x}, scaled {val})")
     return "$" + base.rstrip("0").rstrip(".")
@@ -4005,7 +4124,30 @@ def _elem_e0_receiver(stack):
     return elem
 
 
+_INLIST_CONSTANT_WIDTH = {S.INT32: 6, S.FLOAT: 11, S.TRUE: 1, S.FALSE: 1, S.NULL: 1,
+                          S.DATE: 9, S.DATETIME: 9, S.CURRENCY: 11}
+
+
 def _dec_inlist_items(raw, syms=None):
+    """An IN list's items: plain ones, or a whole expression in each place."""
+    try:
+        return _dec_plain_inlist(raw, syms)
+    except Unsupported as refusal:
+        from foxlift import operands
+        items, k = [], 0
+        while raw:
+            try:
+                node, k = operands.read(raw, k, len(raw), syms, {S.ARGJOIN})
+            except Unsupported:
+                break
+            items.append(node)
+            if k == len(raw):
+                return InList(items)
+            k += 1
+        raise refusal
+
+
+def _dec_plain_inlist(raw, syms):
     """The payload of an `ff 00 <u16 N> <N bytes>` SQL IN-list: 07-joined
     stock literals, `f8 <width> <value>` ints, `f9 <width> <i16>` ints and
     `fb <u16> <bytes>` strings (round-104 r104-binlit matrix; the f9 item is
@@ -4040,13 +4182,13 @@ def _dec_inlist_items(raw, syms=None):
             vv = _struct.unpack_from("<h", raw, k + 2)[0]
             items.append(Num(str(vv), op=b, width=raw[k + 1]))
             k += 4
-        elif b == S.STR:
+        elif b in (S.STR, S.STR2):
             if k + 3 > n:
                 raise Unsupported("binary literal 0x00 item truncated")
             m = S.u16(raw, k + 1)
             if k + 3 + m > n:
                 raise Unsupported("binary literal 0x00 item truncated")
-            items.append(Str(_payload_text(raw[k + 3:k + 3 + m])))
+            items.append(Str(_payload_text(raw[k + 3:k + 3 + m]), dq=b == S.STR2))
             k += 3 + m
         elif b == S.SYM:
             # r302-inmember: a bare field item, `f7 <sym>`.
@@ -4071,6 +4213,15 @@ def _dec_inlist_items(raw, syms=None):
                 raise Unsupported("binary literal 0x00 memvar item shape")
             items.append(MemvarRef(_sym(syms, S.u16(raw, k + 3))))
             k += 5
+        elif b in _INLIST_CONSTANT_WIDTH:
+            stop = k + _INLIST_CONSTANT_WIDTH[b]
+            if stop > n:
+                raise Unsupported("binary literal 0x00 item truncated")
+            nodes, _at = _dec_expr(raw, k, stop, syms)
+            if len(nodes) != 1:
+                raise Unsupported("binary literal 0x00 item shape")
+            items.append(nodes[0])
+            k = stop
         else:
             raise Unsupported(
                 f"binary literal 0x00 item opcode 0x{b:02x} unmeasured")
@@ -4082,8 +4233,53 @@ def _dec_inlist_items(raw, syms=None):
         k += 1
 
 
+_OPERAND_STACK_PASS = False   # True only while _dec_operand_pass re-reads a statement
+
+
+def _dec_expr_operands(buf, i, end, syms, stop_bytes):
+    """One whole expression in the operand-stack pass: this module's reader where it
+    takes the bytes, foxlift.operands where it does not."""
+    global _OPERAND_STACK_PASS
+    from foxlift import operands
+    _OPERAND_STACK_PASS = False
+    try:
+        try:
+            nodes, at = _dec_expr(buf, i, end, syms, stop_bytes=stop_bytes)
+            if len(nodes) == 1:
+                return nodes, at
+        except (_GroupDone, _ChainOpen, Unsupported):
+            pass
+        _reset_arg_byref_close()
+        node, at = operands.read(buf, i, end, syms, stop_bytes)
+        return [node], at
+    finally:
+        _OPERAND_STACK_PASS = True
+
+
+def _dec_operand_pass(buf, syms):
+    """A statement every reader refused, with foxlift.operands behind each expression.
+    None leaves the original refusal standing."""
+    global _OPERAND_STACK_PASS
+    from foxlift import commands
+    for reader in (_dec_statement_checked, commands.decode):
+        _SYM_SEEN.clear()
+        _EXPR_STR_AT.clear()
+        _reset_arg_byref_close()
+        _OPERAND_STACK_PASS = True
+        try:
+            return reader(buf, syms)
+        except (Unsupported, _GroupDone, _ChainOpen, IndexError, _struct.error,
+                RecursionError):
+            continue
+        finally:
+            _OPERAND_STACK_PASS = False
+    return None
+
+
 def _dec_expr(buf, i, end, syms, stop_at_one=False, stop_bytes=frozenset(),
               member_callee_tail=False, packet=_PACKET_NONE):
+    if _OPERAND_STACK_PASS and not stop_at_one:
+        return _dec_expr_operands(buf, i, end, syms, stop_bytes)
     stack = []
     _ARENA.append(stack)
     try:
@@ -4350,7 +4546,8 @@ def _dec_expr_run(buf, i, end, syms, stack, stop_at_one=False,
                                  and (_EXPR_RETRY_ACTIVE
                                       or packet & _PACKET_INSIDE_FIRST
                                       or (packet & _PACKET_SINGLE_NONFIRST
-                                          and _GROUP_DEPTH >= 3)))):
+                                          and (_GROUP_DEPTH >= 3
+                                               or _member_value_at(buf, jk + 3, end)))))):
                     recv = []
                     kt = i
                     while kt < jk:
@@ -4671,6 +4868,11 @@ def _dec_expr_run(buf, i, end, syms, stack, stop_at_one=False,
             if i + 3 > end:
                 raise Unsupported("array-element receiver truncated")
             sub = stack.pop()
+            if _is_with_chain_operand(sub) and sub.prop is None:
+                # r355-linkcall: `.qa(qi).qr(qs).qc()` is `43 43 <qs> 43 <qi>
+                # e2 e5 qa e5 qr f6 qc`. The open link is this one's receiver;
+                # read as a subscript it gave QR[.QA(QI)].QC() and lost QS.
+                raise Unsupported("element link over an open chain")
             extra = []
             if _GROUP_DEPTH >= 2 and stack and i + 3 < end \
                     and not isinstance(sub, MemberRef) \
@@ -5231,15 +5433,20 @@ def _dec_expr_run(buf, i, end, syms, stack, stop_at_one=False,
             # constant group (`fc ec <id> fd`), and the SET SKIP OF BAR
             # number group. Ids are schemas.MENU_BAR_IDS with their own
             # provenance, read here as the constant NAME the compiler maps
-            # back onto `ec <id>` in the same slot. The VFP9-era wide
-            # `ec ff <id>` bank and unknown ids stay Unsupported (a future
-            # lane arms them if the queue surfaces them), never guessed.
+            # back onto `ec <id>` in the same slot; the second bank is
+            # `ec ff <id>`. Unknown ids stay Unsupported, never guessed.
             if i + 2 > end:
                 raise Unsupported("system-menu bar id truncated")
-            if buf[i + 1] not in S.MENU_BAR_IDS:
+            constant = (_MENUS.bars.get(buf[i + 1])
+                        or _MENUS.edges.get(buf[i + 1])
+                        or _MENUS.popups.get(buf[i + 1]))
+            if buf[i + 1] == S.MENU_BAR_ID_WIDE_MARK and i + 3 <= end:
+                i += 1
+                constant = _MENUS.wide.get(buf[i + 1])
+            if constant is None:
                 raise Unsupported(
                     f"system-menu bar id 0x{buf[i + 1]:02x} unmeasured")
-            stack.append(Sym(S.MENU_BAR_IDS[buf[i + 1]]))
+            stack.append(Sym(constant))
             i += 2
             continue
         elif op == 0xCD:
@@ -5254,6 +5461,15 @@ def _dec_expr_run(buf, i, end, syms, stack, stop_at_one=False,
             stack.append(EmptyArg())
             i += 1
             continue
+        elif op == S.CALL_OPEN and _SQL_AGG_SCOPE and buf[i + 1:i + 4] == bytes(
+                [S.SQLSEL_AGG_STAR, S.ESCAPE, S.FC]):      # COUNT(*) as an operand
+            stack.append(SqlAgg(_sql_count_name(S.SQLSEL_AGG[S.FC], syms, buf), "*"))
+            i += 4
+        elif op == S.CALL_OPEN and i + 1 < end and buf[i + 1] in (0x13, 0x15):
+            # `$`, the current column (13) or row (15) of an @ coordinate: a
+            # group that closes on its first byte.
+            stack.append(Sym("$"))
+            i += 2
         elif op == S.CALL_OPEN:
             # r35-A: a group whose value completes via the group-level pivot's
             # implicit close (_GroupDone) surfaces HERE when the group was
@@ -5451,7 +5667,11 @@ def _with_pivot(buf, j, end, syms):
     return [_sym(syms, h) for h in hops], k
 
 
-def _as_class_name(marker, text):
+# A bare class name as stored: its first component folded to upper case.
+_BARE_CLASS_NAME = _re.compile(r"[A-Z_][A-Z0-9_]*(\.[A-Za-z0-9_]+)*")
+
+
+def _as_class_name(marker, text, library=False):
     """Spelling of a class name after AS / OF.
 
     r47-localas: a BARE name is an identifier — the compiler uppercases it and
@@ -5463,10 +5683,21 @@ def _as_class_name(marker, text):
     characters is not an identifier — so it is written with the delimiters its
     own marker records, which is round 42's strdelim rule applied to the one
     payload where the bare form does not exist ('AS []' -> fb 00 00,
-    'AS ""' -> d9 00 00)."""
+    'AS ""' -> d9 00 00).
+
+    r355-quotedclass: single quotes and brackets store fb too, with the case
+    kept. A bare name folds its first component (`Qlib.Qtype` -> QLIB.Qtype),
+    so an fb text no bare name stores was quoted. A library's bare name keeps
+    its case, and a name with a byte above 7f is not measured: both stay bare."""
     if text == "":
         return '""' if marker == S.STR2 else "[]"
-    return '"%s"' % text if marker == S.STR2 else text
+    if marker == S.STR2:
+        return '"%s"' % text
+    if library or not text.isascii() or _BARE_CLASS_NAME.fullmatch(text):
+        return text
+    if "'" not in text:
+        return "'%s'" % text
+    return "[%s]" % text if "]" not in text else text
 
 
 # r50-leadsweep: the one-byte command bank, identified by compiling every one
@@ -5593,7 +5824,8 @@ def _dec_list_records(buf, end, syms):
 
     Wire order canonicalised by VFP9:
       2b [03|24|1e fc..fd|23 fc..fd] [13 fc..fd] [2b fc..fd]
-         [28 12 <bare|fc..fd> [01]] [1f] [39] [11] f8 03 <n> [<item> (07 <item>)*]
+         [28 12 <bare|fc..fd> [01] | 28 21] [1f] [39] [11] f8 03 <n>
+         [<item> (07 <item>)*]            (28 21 is TO PRINTER)
     Returns CommandLine or None when the stream belongs to the shipped TO FILE
     (no fields/OFF) or sub-word arms.
     """
@@ -5651,6 +5883,10 @@ def _dec_list_records(buf, end, syms):
             to_part += " ADDITIVE"
             k += 1
             has_modifier = True
+    elif k + 1 < end and buf[k] == S.TO_MARK and buf[k + 1] == 0x21:
+        to_part = "TO PRINTER"
+        k += 2
+        has_modifier = True
     off = False
     if k < end and buf[k] == 0x1F:
         off = True
@@ -5770,10 +6006,14 @@ def _dec_read_clauses(buf, end, syms):
             t += 1
             with _sym_tap() as tap:
                 while True:
-                    if t + 3 > end or buf[t] != S.SYM:
+                    if t < end and buf[t] == S.FC:      # a quoted or parenthesised title
+                        title, t = _fc_group(buf, t, end, syms)
+                        names.append(_emit(title))
+                    elif t + 3 <= end and buf[t] == S.SYM:
+                        names.append(_sym(syms, S.u16(buf, t + 1)))
+                        t += 3
+                    else:
                         raise Unsupported("READ WITH window name missing")
-                    names.append(_sym(syms, S.u16(buf, t + 1)))
-                    t += 3
                     if t == end or buf[t] != S.ARGJOIN:
                         break
                     t += 1
@@ -5974,7 +6214,7 @@ def _typed_extension(name, buf, t, end, syms, what):
         raise Unsupported("%s OF library unresolved" % what)
     lib_marker = buf[m]
     lib, t = _dec_str_arg(buf, m, end)
-    return (name, typ, _as_class_name(lib_marker, lib)), t
+    return (name, typ, _as_class_name(lib_marker, lib, library=True)), t
 
 
 def _dec_dim_element_declarator(buf, t, end, syms):
@@ -6160,6 +6400,13 @@ def _dims_text(name, dims, close):
     # the source used '( ... )' (03) or '[ ... ]' (16); see dec side
     o, c = ("(", ")") if close == ")" else ("[", "]")
     return "%s%s%s%s" % (name, o, ", ".join(dims), c)
+
+
+def _dec_coordinate(buf, t, end, syms):
+    """One coordinate: an fc group, or a bare e7 literal when it is fractional."""
+    if t + 5 <= end and buf[t] == 0xE7:
+        return _dec_fixed_e7(buf, t)
+    return _fc_group(buf, t, end, syms)
 
 
 def _dec_move_name(buf, t, end, syms):
@@ -6422,29 +6669,19 @@ def _do_with_first(to_target, args, syms):
     return max(tab[s] for s in to_syms) > max(tab[s] for s in arg_syms)
 
 
-def _do_with_before_in(in_target, args, syms):
+def _do_with_before_in(in_target, arg_idxs, syms):
     """WITH before IN when the bare filename's symbol stands behind the WITH args.
 
     r272-order: `DO p IN f WITH a.b, c` and `DO p WITH a.b, c IN f` compile
-    to one wire. A bare filename is interned; a quoted or bracketed one is
-    not, and that form keeps IN first. The table follows the source, the
-    same reading as `_do_with_first`.
+    to one wire. A bare filename is interned, word by word; a quoted or
+    bracketed one is not, and that form keeps IN first. The table follows
+    the source, the same reading as `_do_with_first`.
     """
-    if not isinstance(in_target, str) or not in_target or not args:
+    word = isinstance(in_target, str) and _re.match(r"\w+", in_target)
+    if not word or not arg_idxs:
         return False
-    tab = {s.upper(): i for i, s in enumerate(syms)}
-    key = in_target.upper()
-    if key not in tab:
-        return False
-    arg_syms = []
-    for arg in args:
-        got = _do_clause_symbols(arg)
-        if not got:
-            return False
-        arg_syms.extend(got)
-    if any(s.upper() not in tab for s in arg_syms):
-        return False
-    return tab[key] > max(tab[s.upper()] for s in arg_syms)
+    at = [i for i, s in enumerate(syms) if s.upper() == word.group().upper()]
+    return bool(at) and at[0] > max(arg_idxs)
 
 
 def _seek_in_before_order(in_alias, order, syms):
@@ -6612,6 +6849,25 @@ def _delete_in_before_all(alias, syms):
     return False
 
 
+def _do_name_expression(text, blanks):
+    """An expression naming DO's program, form or IN file, as VFP9 reads one.
+
+    Without a quote, a bracket or a `%` the word is a file name, never an expression. A
+    program expression that starts with a bare name also ends at its first blank, unless a
+    quote or bracket stands ahead of it: `DO a+'x'` compiles, `DO a + 'x'` does not.
+    """
+    head = _re.match(r"[^'\"(\[%]*", text).group()
+    if head == text:
+        raise Unsupported("DO name expression without a quote or bracket")
+    if blanks or not _re.match(r"\w+\s", head):
+        return text
+    if _re.search(r"\s(AND|OR|NOT)\s", head):
+        raise Unsupported("DO name expression without a spelling")
+    if "%" in text[len(head):len(head) + 1]:
+        head = _re.match(r"[^'\"(\[]*", text).group()
+    return "".join(head.split()) + text[len(head):]
+
+
 def _dec_do_in(buf, t, end, syms):
     """IN operand after byte 0x16 (r68-dotail).
 
@@ -6633,15 +6889,15 @@ def _dec_do_tail(buf, t, end, syms):
     """Optional IN then optional WITH, the interned order (r68-dotail).
 
     A WITH-then-IN source compiles to the same wire as IN-then-WITH. Returns
-    (args, in_target, t).
+    (args, in_target, whether WITH was written first, t).
     """
     in_target = None
     if t < end and buf[t] == 0x16:
         in_target, t = _dec_do_in(buf, t + 1, end, syms)
-    args = []
+    args, seen = [], len(_SYM_SEEN)
     if t < end and buf[t] == S.REPLACE_WITH:
         args, t = _dec_do_with_list(buf, t + 1, end, syms)
-    return args, in_target, t
+    return args, in_target, _do_with_before_in(in_target, _SYM_SEEN[seen:], syms), t
 
 
 _DO_FORM_FLAGS = {0x53: "NOREAD", 0xBE: "LINKED", 0xCE: "NOSHOW"}
@@ -7178,6 +7434,8 @@ def _dec_object_chain(buf, i, end, syms, recv=None):
             # another call appears.
             tail.append(_sym(syms, S.u16(buf, j + 1)))
             j += 3
+            if b == S.SYM and j < end and buf[j] == S.MEMBER:
+                break       # `f7` ended the value; the `f4` run is the outer call's receiver
             continue
         if b == S.NAME and j + 6 <= end and buf[j + 3] == S.FC:
             # chained method by name with its own argument units
@@ -7434,6 +7692,14 @@ def _dec_w15_elem_prop_tail(buf, i, end, syms, stack, sub, seg_start,
     tail = [_sym(syms, h) for h in hops]
     tail.append(_sym(syms, prop_id))
     return ObjectChain([recv], [(_sym(syms, arr_id), [sub])], tail), j + 3
+
+
+def _member_value_at(buf, j, end) -> bool:
+    """Whether `(f4 <hop>)+ f7 <prop>` stands at j: a member read, not a receiver."""
+    k = j
+    while k + 3 <= end and buf[k] == S.MEMBER:
+        k += 3
+    return k > j and k + 3 <= end and buf[k] == S.SYM
 
 
 def _dec_args_first_call(buf, j, end, syms, stack, recv):
@@ -8559,7 +8825,10 @@ def _dec_group_run(buf, i, end, syms, stack, opens_first_packet=False):
                 # paren '@(' and bare '@' forms are compiler-rejected
                 # (a0005/a0006) and never synthesized.
                 return ByrefCall(("user", name), stack), j + 3
-            if stack and isinstance(stack[-1], ObjectChain):
+            if stack and isinstance(stack[-1], ObjectChain) \
+                    and not (stack[-1].tail and buf[j - 3] == S.SYM):
+                # r355: a chain whose tail ends in `f7` is a finished value, the
+                # last argument (`qs('x', o.a.b(c).d.e)`), as a MemberPath is.
                 # r48-callchain: `o.a.b().c()` is
                 # `43 43 <c-args> <b-args> <hops> e5 <B> f6 <C>`. The inner
                 # call closes with e5 BECAUSE its value is the receiver of the
@@ -8644,6 +8913,9 @@ def _dec_group_run(buf, i, end, syms, stack, opens_first_packet=False):
             # r73-like: `43 <lhs> <rhs> cf` is `lhs LIKE rhs`. The round-34
             # WHERE matrix already binds SYM SYM; ALLTRIM / UPPER / concat /
             # string-literal operands close here. Two operands, always.
+            if len(stack) == 3 and isinstance(stack[2], Str):
+                return Bin("LIKE", stack[0],
+                           Sym("%s ESCAPE %s" % (_emit(stack[1]), _emit(stack[2])))), j + 1
             if len(stack) != 2:
                 raise Unsupported("LIKE operand count")
             return Bin("LIKE", stack[0], stack[1]), j + 1
@@ -9496,6 +9768,10 @@ def _emit_at_color(color) -> str:
     return "COLOR %s" % _emit(color[1])
 
 
+def _at_color_pair(buf, t, end):
+    return t < end and (buf[t] == 0x42 or t + 3 <= end and buf[t:t + 2] == b"\xf8\x03")
+
+
 def _dec_at_rgb(buf, t, end, syms):
     """Decode `42` RGB(r,g,b[,r2,g2,b2]) with optional skipped slots (r328-atcolor)."""
     t += 1  # past 0x42
@@ -9513,6 +9789,12 @@ def _dec_at_rgb(buf, t, end, syms):
             raise Unsupported("@ clause 0x0d unmeasured")
         s_i, t = _read_slot(t + 1)
         slots.append(s_i)
+    if buf[t:t + 4] == bytes([S.ARGJOIN]) * 4 and t + 4 <= end:
+        # RGB(r,g,b,,,,), GENSCRN's spelling. Outside the parentheses the commas are the same
+        # bytes, but count as colour pairs, of which a statement may hold too many. The last
+        # of four stays outside when it separates the next pair.
+        inside = 3 if _at_color_pair(buf, t + 4, end) else 4
+        return ("rgb", tuple(slots) + (None,) * inside), t + inside
     if t < end and buf[t] == S.ARGJOIN and (
             (t + 1 < end and buf[t + 1] == S.FC)
             or all(s is None for s in slots)):
@@ -9544,24 +9826,19 @@ def _dec_at_color(buf, t, end, syms):
     if buf[t] in (0x42, S.ARGJOIN) or (
             t + 3 <= end and buf[t] == 0xF8 and buf[t + 1] == 0x03):
         items = []
-        while t < end:
-            if buf[t] == S.ARGJOIN:
+        while True:
+            if not _at_color_pair(buf, t, end):
                 items.append(None)
-                t += 1
-                continue
-            if buf[t] == 0x42:
+            elif buf[t] == 0x42:
                 rgb_item, t = _dec_at_rgb(buf, t, end, syms)
                 items.append(rgb_item)
-            elif t + 3 <= end and buf[t] == 0xF8 and buf[t + 1] == 0x03:
+            else:
                 items.append(("code", buf[t + 2]))
                 t += 3
-            else:
+            if t >= end or buf[t] != S.ARGJOIN:
                 break
-            if t < end and buf[t] == S.ARGJOIN:
-                t += 1
-                continue
-            break
-        if not items or all(it is None for it in items):
+            t += 1
+        if all(it is None for it in items):
             raise Unsupported("@ clause 0x0d unmeasured")
         if len(items) == 1 and items[0][0] == "code":
             return items[0], t
@@ -9672,6 +9949,8 @@ def _dec_at_target(buf, j, end, syms):
     if buf[j] == S.FC:
         expr, j = _fc_group(buf, j, end, syms)
         return _emit(expr), j
+    if j + 2 <= end and buf[j] == S.SYSVAR_READ and buf[j + 1] in S.SYSTEM_VARS:
+        return S.SYSTEM_VARS[buf[j + 1]], j + 2
     prefix = ""
     parts = []
     if buf[j] == S.WITHREF:
@@ -9713,18 +9992,20 @@ def _dec_at_target(buf, j, end, syms):
     raise Unsupported("@ GET var form")
 
 
-def _at_clause_sym_idx(tap_idx, prior_syms, extra_text=None, syms=None):
-    """Lowest symbol index newly introduced by one `@` clause, or None."""
+def _at_clause_sym_idx(tap_idx, prior_syms, syms, extra_text=None):
+    """The symbol entries one `@` clause introduces and their names, or None."""
     cands = set(tap_idx)
-    if extra_text and syms:
+    if extra_text:
         words = {w.upper() for w in _re.split(r"\W+", extra_text) if w}
         for i, s in enumerate(syms):
             if isinstance(s, str) and s.upper() in words:
                 cands.add(i)
     hi = _SYM_TABLE_HI
-    fresh = [i for i in cands
-             if i not in prior_syms and (hi is None or i > hi)]
-    return min(fresh) if fresh else None
+    from foxlift import commands
+    fresh = commands.Entries(i for i in cands
+                             if i not in prior_syms and (hi is None or i > hi))
+    fresh.name(tap_idx, syms)
+    return fresh or None
 
 
 def _dec_at_get_bank(buf, j, end, syms, prior_syms, is_edit=False):
@@ -9734,7 +10015,7 @@ def _dec_at_get_bank(buf, j, end, syms, prior_syms, is_edit=False):
     earliest newly-introduced symbol index so the emitter restores exact source
     clause order (symbol-table parity) when the author reordered clauses.
     Returns (var_text, clauses_list, next_j) where clauses_list holds
-    `(sym_idx_or_None, rendered_text)` pairs.
+    `(new entries or None, rendered_text)` pairs.
     """
     j += 1  # past c1 or 34
     with _sym_tap() as var_tap:
@@ -9743,7 +10024,7 @@ def _dec_at_get_bank(buf, j, end, syms, prior_syms, is_edit=False):
     clauses = []
 
     def _add(txt, tap_idx, extra_text=None):
-        sidx = _at_clause_sym_idx(tap_idx, seen_before, extra_text, syms)
+        sidx = _at_clause_sym_idx(tap_idx, seen_before, syms, extra_text)
         clauses.append((sidx, txt))
 
     if j < end and buf[j] == S.AT_DEFAULT_MARK:
@@ -9811,7 +10092,7 @@ def _dec_at_get_bank(buf, j, end, syms, prior_syms, is_edit=False):
         with _sym_tap() as tap:
             fn_e, j = _fc_group(buf, j + 1, end, syms)
         _add("FUNCTION %s" % _emit(fn_e), tap.idx)
-    if not is_edit and j < end and buf[j] == S.AT_PICTURE_MARK:
+    if j < end and buf[j] == S.AT_PICTURE_MARK:
         with _sym_tap() as tap:
             pic_e, j = _fc_group(buf, j + 1, end, syms)
         _add("PICTURE %s" % _emit(pic_e), tap.idx)
@@ -9916,6 +10197,16 @@ def _dec_window_name_list(buf, t, end, syms, err_msg):
     return first, tuple(extras), t
 
 
+def _dec_show_names(buf, end, syms, err_msg):
+    """[25 SAVE] <name>[, <name>...] behind SHOW/HIDE MENU and POPUP, as text."""
+    save = end > 2 and buf[2] == 0x25
+    first, extras, t = _dec_window_name_list(buf, 3 if save else 2, end, syms,
+                                             err_msg)
+    if t != end:
+        raise Unsupported(err_msg)
+    return ", ".join(_emit(n) for n in (first, *extras)) + (" SAVE" if save else "")
+
+
 def _fc_group(buf, t, end, syms):
     """One fc-wrapped expression whose closing fd may be reader-stripped when it
     is statement-final (round-19 framing note, re-confirmed round-24). Returns
@@ -10001,6 +10292,12 @@ def _dec_copy_fields(buf, t, end, syms):
     return (names, None, None, None), t
 
 
+def _dec_delimiter(buf, t, end):
+    """DELIMITED WITH's character; `WITH ""` is stored as one NUL."""
+    text, t = _dec_str_arg(buf, t, end)
+    return ("" if text == "\0" else text), t
+
+
 def _dec_copy_tail(buf, t, end, syms):
     """COPY's whole clause bank behind the target, in wire order. r77-copy.
 
@@ -10046,15 +10343,25 @@ def _dec_copy_tail(buf, t, end, syms):
                     c["delimited"] = (S.COPY_DELIM_WORDS[buf[t]],)
                     t += 1
                 elif t < end and buf[t] in (S.STR, S.STR2):
-                    ch, t = _dec_str_arg(buf, t, end)
+                    ch, t = _dec_delimiter(buf, t, end)
                     c["delimited"] = ("CHARACTER", ch)
                 else:
                     raise Unsupported("COPY DELIMITED WITH form")
             elif t < end and buf[t] in (S.STR, S.STR2):
-                ch, t = _dec_str_arg(buf, t, end)
+                ch, t = _dec_delimiter(buf, t, end)
                 c["delimited"] = ("WITH", ch)
             else:
                 raise Unsupported("COPY DELIMITED WITH form")
+            if t + 1 < end and buf[t] == S.COPY_DELIM_WITH:
+                # both WITH clauses, kept in the order the wire stores them
+                first = c["delimited"]
+                if first[0] == "CHARACTER" and buf[t + 1] == S.STR:
+                    ch, t = _dec_delimiter(buf, t + 1, end)
+                    c["delimited"] = ("CHARACTER_WITH", first[1], ch)
+                elif first[0] == "WITH" and buf[t + 1] == S.COPY_DELIM_WORD \
+                        and buf[t + 2:t + 3] == bytes([S.STR]):
+                    ch, t = _dec_str_arg(buf, t + 2, end)
+                    c["delimited"] = ("WITH_CHARACTER", first[1], ch)
     if t < end and buf[t] == S.COPY_DATABASE_MARK:
         c["database"], t = _dec_copy_operand(buf, t + 1, end, syms)
         if c["database"] is None:
@@ -10114,126 +10421,143 @@ def _dec_report_name(buf, t, end, syms):
 
 
 def _dec_report_clauses(buf, t, end, syms):
-    """Walk the REPORT FORM clause bank in wire order. r69-bank."""
-    clauses = []
+    """The REPORT FORM or LABEL FORM clauses; those that introduce names stand in the
+    order the symbol table numbered them, among the places the wire gives them."""
+    clauses = _dec_report_bank(buf, t, end, syms)
+    if _SYM_TABLE_HI is None:
+        return [c for c, _new in clauses]
+    from foxlift import commands
+    places = [k for k, (_c, new) in enumerate(clauses) if new]
+    order = commands.in_source_order([(clauses[k][1], str(k)) for k in places])
+    out = [c for c, _new in clauses]
+    for place, k in zip(places, order):
+        out[place] = clauses[int(k)][0]
+    return out
+
+
+def _dec_report_bank(buf, t, end, syms):
+    """Each clause in wire order with the symbol entries it introduces."""
+    out = []
+    hi = _SYM_TABLE_HI
     while t < end:
-        b = buf[t]
-        if b in S.REPORT_FLAG_CLAUSES:
-            clauses.append(("flag", S.REPORT_FLAG_CLAUSES[b]))
+        tap = _sym_tap()
+        with tap:
+            clause, t = _dec_report_clause(buf, t, end, syms)
+        new = {i for i in tap.idx if hi is not None and i > hi}
+        if hi is not None and clause[0] == "to_file" and isinstance(clause[1], str):
+            from foxlift import commands
+            trace = commands._Trace(syms)
+            trace.spelled(clause[1])
+            new |= trace.new
+        out.append((clause, frozenset(new)))
+    return out
+
+
+def _dec_report_clause(buf, t, end, syms):
+    """One clause of the REPORT FORM bank. r69-bank."""
+    b = buf[t]
+    if b in S.REPORT_FLAG_CLAUSES:
+        return ("flag", S.REPORT_FLAG_CLAUSES[b]), t + 1
+    if b in S.REPORT_SCOPE_WORDS:
+        word = S.REPORT_SCOPE_WORDS[b]
+        t += 1
+        count = None
+        if word in S.REPORT_SCOPE_COUNTED:
+            try:
+                count, t = _fc_group(buf, t, end, syms)
+            except Unsupported:
+                raise Unsupported("REPORT FORM %s count unresolved" % word)
+        return ("scope", (word, count)), t
+    if b == S.FOR_MARK:
+        t += 1
+        try:
+            expr, t = _fc_group(buf, t, end, syms)
+        except Unsupported:
+            raise Unsupported("REPORT FORM FOR unresolved")
+        return ("for", expr), t
+    if b == S.DELETE_WHILE_MARK:
+        t += 1
+        try:
+            expr, t = _fc_group(buf, t, end, syms)
+        except Unsupported:
+            raise Unsupported("REPORT FORM WHILE unresolved")
+        return ("while", expr), t
+    if b == S.REPORT_HEADING:
+        t += 1
+        try:
+            expr, t = _fc_group(buf, t, end, syms)
+        except Unsupported:
+            raise Unsupported("REPORT FORM HEADING unresolved")
+        return ("heading", expr), t
+    if b == S.REPORT_RANGE:
+        t += 1
+        args = []
+        if t < end and buf[t] == S.ARGJOIN:
             t += 1
-            continue
-        if b in S.REPORT_SCOPE_WORDS:
-            word = S.REPORT_SCOPE_WORDS[b]
-            t += 1
-            count = None
-            if word in S.REPORT_SCOPE_COUNTED:
-                try:
-                    count, t = _fc_group(buf, t, end, syms)
-                except Unsupported:
-                    raise Unsupported("REPORT FORM %s count unresolved" % word)
-            clauses.append(("scope", (word, count)))
-            continue
-        if b == S.FOR_MARK:
-            t += 1
+        elif t < end and buf[t] == S.FC:
             try:
                 expr, t = _fc_group(buf, t, end, syms)
             except Unsupported:
-                raise Unsupported("REPORT FORM FOR unresolved")
-            clauses.append(("for", expr))
-            continue
-        if b == S.DELETE_WHILE_MARK:
-            t += 1
-            try:
-                expr, t = _fc_group(buf, t, end, syms)
-            except Unsupported:
-                raise Unsupported("REPORT FORM WHILE unresolved")
-            clauses.append(("while", expr))
-            continue
-        if b == S.REPORT_HEADING:
-            t += 1
-            try:
-                expr, t = _fc_group(buf, t, end, syms)
-            except Unsupported:
-                raise Unsupported("REPORT FORM HEADING unresolved")
-            clauses.append(("heading", expr))
-            continue
-        if b == S.REPORT_RANGE:
-            t += 1
-            args = []
+                raise Unsupported("REPORT FORM RANGE unresolved")
+            args.append(expr)
             if t < end and buf[t] == S.ARGJOIN:
                 t += 1
-            elif t < end and buf[t] == S.FC:
-                try:
-                    expr, t = _fc_group(buf, t, end, syms)
-                except Unsupported:
-                    raise Unsupported("REPORT FORM RANGE unresolved")
-                args.append(expr)
-                if t < end and buf[t] == S.ARGJOIN:
-                    t += 1
-                    if t < end and buf[t] == S.FC:
-                        try:
-                            expr, t = _fc_group(buf, t, end, syms)
-                        except Unsupported:
-                            raise Unsupported("REPORT FORM RANGE unresolved")
-                        args.append(expr)
-            clauses.append(("range", args))
-            continue
-        if b == S.TO_MARK:
-            t += 1
-            if t < end and buf[t] == S.PRINTER_KW:
-                t += 1
-                prompt = t < end and buf[t] == S.REPORT_PROMPT_KW
-                if prompt:
-                    t += 1
-                clauses.append(("to_printer", prompt))
-                continue
-            if t < end and buf[t] == S.REPORT_FILE_KW:
-                t += 1
-                if t < end and buf[t] in (S.STR, S.STR2):
-                    n = S.u16(buf, t + 1)
-                    if t + 3 + n > end:
-                        raise Unsupported("REPORT FORM TO FILE unresolved")
-                    expr = _payload_text(buf[t + 3:t + 3 + n])
-                    t += 3 + n
-                else:
+                if t < end and buf[t] == S.FC:
                     try:
                         expr, t = _fc_group(buf, t, end, syms)
                     except Unsupported:
-                        raise Unsupported("REPORT FORM TO FILE unresolved")
-                clauses.append(("to_file", expr))
-                continue
-            raise Unsupported("REPORT FORM TO clause missing FILE")
-        if b == S.REPORT_OBJECT_KW:
+                        raise Unsupported("REPORT FORM RANGE unresolved")
+                    args.append(expr)
+        return ("range", args), t
+    if b == S.TO_MARK:
+        t += 1
+        if t < end and buf[t] == S.PRINTER_KW:
             t += 1
-            typed = t < end and buf[t] == S.TYPE_WORD_MARK
-            if typed:
+            prompt = t < end and buf[t] == S.REPORT_PROMPT_KW
+            if prompt:
                 t += 1
-            try:
-                expr, t = _fc_group(buf, t, end, syms)
-            except Unsupported:
-                raise Unsupported("REPORT FORM OBJECT unresolved")
-            clauses.append(("object_type" if typed else "object", expr))
-            continue
-        if b == S.REPORT_NAME_KW:
+            return ("to_printer", prompt), t
+        if t < end and buf[t] == S.REPORT_FILE_KW:
             t += 1
-            try:
-                name, t = _r50_operand(buf, t, end, syms, "REPORT FORM NAME")
-            except Unsupported:
-                raise Unsupported("REPORT FORM NAME unresolved")
-            clauses.append(("name", name))
-            continue
-        if b == S.GO_IN_CLAUSE:
+            if t < end and buf[t] in (S.STR, S.STR2):
+                n = S.u16(buf, t + 1)
+                if t + 3 + n > end:
+                    raise Unsupported("REPORT FORM TO FILE unresolved")
+                expr = _payload_text(buf[t + 3:t + 3 + n])
+                t += 3 + n
+            else:
+                try:
+                    expr, t = _fc_group(buf, t, end, syms)
+                except Unsupported:
+                    raise Unsupported("REPORT FORM TO FILE unresolved")
+            return ("to_file", expr), t
+        raise Unsupported("REPORT FORM TO clause missing FILE")
+    if b == S.REPORT_OBJECT_KW:
+        t += 1
+        typed = t < end and buf[t] == S.TYPE_WORD_MARK
+        if typed:
             t += 1
-            name, t = _dec_report_name(buf, t, end, syms)
-            clauses.append(("in", name))
-            continue
-        if b == S.DEFINE_WINDOW_KW:
-            t += 1
-            name, t = _dec_report_name(buf, t, end, syms)
-            clauses.append(("window", name))
-            continue
-        raise Unsupported("REPORT FORM trailing bytes")
-    return clauses
+        try:
+            expr, t = _fc_group(buf, t, end, syms)
+        except Unsupported:
+            raise Unsupported("REPORT FORM OBJECT unresolved")
+        return ("object_type" if typed else "object", expr), t
+    if b == S.REPORT_NAME_KW:
+        t += 1
+        try:
+            name, t = _r50_operand(buf, t, end, syms, "REPORT FORM NAME")
+        except Unsupported:
+            raise Unsupported("REPORT FORM NAME unresolved")
+        return ("name", name), t
+    if b == S.GO_IN_CLAUSE:
+        t += 1
+        name, t = _dec_report_name(buf, t, end, syms)
+        return ("in", name), t
+    if b == S.DEFINE_WINDOW_KW:
+        t += 1
+        name, t = _dec_report_name(buf, t, end, syms)
+        return ("window", name), t
+    raise Unsupported("REPORT FORM trailing bytes")
 
 
 def _emit_report_clause(kind, val):
@@ -10392,7 +10716,8 @@ def _dec_define_window(buf, end, syms):
         elif j + 1 < end and buf[j + 1] == S.FC:
             obj_name, j = _fc_group(buf, j + 1, end, syms)
         else:
-            raise Unsupported("DEFINE WINDOW NAME form")
+            obj_name, j = _dec_reference(buf, j + 1, end, syms,
+                                         "DEFINE WINDOW NAME form")
         seen.add("NAME")
     if j < end and buf[j] == S.DEFINE_FROM_MARK:
         j += 1
@@ -10532,6 +10857,18 @@ def _dec_define_window(buf, end, syms):
             seen.add(word)
             flags.append(word)
             j += 1
+        elif buf[j] == S.FC:
+            # the border characters: a comma list that ends the statement
+            border, k = _fc_group(buf, j, end, syms)
+            border = [border]
+            while k < end and buf[k] == S.ARGJOIN:
+                node, k = _fc_group(buf, k + 1, end, syms)
+                border.append(node)
+            if len(border) < 2 or k != end:
+                raise Unsupported(
+                    "DEFINE WINDOW clause 0x%02x unmeasured" % buf[j])
+            flags.append(", ".join(_emit(b) for b in border))
+            j = k
         else:
             raise Unsupported(
                 "DEFINE WINDOW clause 0x%02x unmeasured" % buf[j])
@@ -10594,9 +10931,9 @@ def _dec_define_popup(buf, end, syms):
         # ACTIVATE POPUP (r108) and DEFINE BAR (r49) readers already read.
         # Either namespace binds (no id sits in both); an id neither table
         # holds stays in this lane's class.
-        name = S.MENU_POPUP_IDS.get(buf[j + 1])
+        name = _MENUS.popups.get(buf[j + 1])
         if name is None:
-            name = S.MENU_BAR_IDS.get(buf[j + 1])
+            name = _MENUS.bars.get(buf[j + 1])
         if name is None:
             raise Unsupported("DEFINE POPUP name form")
         j += 2
@@ -10786,28 +11123,21 @@ def _dec_define_menu(buf, end, syms):
     return DefineStmt("MENU", name=name, flags=flags)
 
 
-_MENU_SHIFTED_BLOCK = False    # section-scoped, set by lift_section (round-40 lane E)
+_MENUS = S.SYSTEM_MENUS_VFP9    # the section's own menu ids, set by lift_section
 
 
-def _menu_bar_shifted_section(stmts):
-    """True when this section carries a DEFINE BAR system-menu id that can ONLY
-    read as a historical (current-minus-one) constant.
+_FOX2X_COMPILERS = frozenset(magic[3] for magic in _fox2x.MAGICS)
 
-    One corpus artifact was built by an older VFP whose Edit-block ids sit one
-    below today's table. Four of its six ids (0x39/0x3c/0x40/0x47) match nothing
-    in the measured current table, so they read shifted with no ambiguity; the
-    other two (0x3d/0x3e) ARE live current ids for a different name and may only
-    follow their unambiguous siblings inside the same method. Sections without
-    such a sibling keep the current table — a blanket 'minus one inside menus'
-    rule would silently re-bind real constants."""
-    for st in stmts:
-        b = getattr(st, "stream", None) or b""
-        if (len(b) >= 6 and b[0] == S.DEFINE_LEAD and b[1] == S.DEFINE_BAR_KW
-                and b[2] == S.FC and b[3] == S.MENU_BAR_ID_MARK
-                and b[5] == S.FD and b[4] in S.MENU_BAR_IDS_SHIFTED
-                and b[4] not in S.MENU_BAR_IDS):
-            return True
-    return False
+
+def _system_menus(sec):
+    """The menu numbers of the compiler that wrote this section."""
+    if getattr(sec, "compiler", None) == 0x1F:
+        return S.SYSTEM_MENUS_1F
+    if getattr(sec, "compiler", None) in _FOX2X_COMPILERS:      # fox2x gave them VFP9's numbers
+        return S.SYSTEM_MENUS_VFP9
+    if getattr(sec, "older_menus", False) or _stores_older_menu_bar(sec):
+        return S.SYSTEM_MENUS_OLDER_20
+    return S.SYSTEM_MENUS_VFP9
 
 
 def _menu_bar_id_name(buf, k, end, where):
@@ -10820,13 +11150,15 @@ def _menu_bar_id_name(buf, k, end, where):
     closing fd, which is reader-stripped when statement-final."""
     if k + 3 <= end and buf[k + 1] == S.MENU_BAR_ID_WIDE_MARK:
         wid = buf[k + 2]
-        if wid not in S.MENU_BAR_IDS_WIDE:
+        if wid not in _MENUS.wide:
             raise Unsupported(
                 "%s system-menu id 0xff%02x unmeasured" % (where, wid))
-        return S.MENU_BAR_IDS_WIDE[wid], k + 3
+        return _MENUS.wide[wid], k + 3
     bid = buf[k + 1]
-    if bid in S.MENU_BAR_IDS:
-        return S.MENU_BAR_IDS[bid], k + 2
+    if bid in _MENUS.bars:
+        return _MENUS.bars[bid], k + 2
+    if bid in _MENUS.popups:
+        return _MENUS.popups[bid], k + 2
     raise Unsupported("%s system-menu id 0x%02x unmeasured" % (where, bid))
 
 
@@ -10840,13 +11172,8 @@ def _menu_bar_number(buf, j, end, syms):
     if (j + 4 <= end and buf[j] == S.FC and buf[j + 1] == S.MENU_BAR_ID_MARK
             and buf[j + 3] == S.FD):
         bid = buf[j + 2]
-        if _MENU_SHIFTED_BLOCK and bid in S.MENU_BAR_IDS_SHIFTED:
-            return S.MENU_BAR_IDS_SHIFTED[bid], j + 4
-        if bid in S.MENU_BAR_IDS:
-            return S.MENU_BAR_IDS[bid], j + 4
-        if bid in S.MENU_BAR_IDS_SHIFTED \
-                and bid not in S.MENU_BAR_SHIFT_AMBIGUOUS:
-            return S.MENU_BAR_IDS_SHIFTED[bid], j + 4
+        if bid in _MENUS.bars:
+            return _MENUS.bars[bid], j + 4
         raise Unsupported("DEFINE BAR system-menu id 0x%02x unmeasured" % bid)
     if (j + 4 <= end and buf[j] == S.FC and buf[j + 1] == S.MENU_BAR_ID_MARK
             and buf[j + 2] == S.MENU_BAR_ID_WIDE_MARK):
@@ -10868,7 +11195,7 @@ def _menu_popup_operand(buf, t, end, syms):
     if t + 3 <= end and buf[t] == S.SYM:
         return _sym(syms, S.u16(buf, t + 1)), t + 3
     if t + 2 <= end and buf[t] == S.MENU_BAR_ID_MARK:
-        name = S.MENU_POPUP_IDS.get(buf[t + 1])
+        name = _MENUS.popups.get(buf[t + 1])
         if name is None:
             raise Unsupported("system-menu popup id 0x%02x unmeasured"
                               % buf[t + 1])
@@ -11185,15 +11512,20 @@ def _dec_define_pad(buf, end, syms):
     # FOR / COLOR SCHEME / KEY were the Main.MPX set; AT / FONT / STYLE /
     # MESSAGE / MARK / BEFORE / NEGOTIATE LEFT compiled in the same batch.
     j = 2
-    if j + 3 > end or buf[j] not in (S.SYM, S.MENU_BAR_ID_MARK):
+    if j + 3 > end or buf[j] not in (S.SYM, S.MENU_BAR_ID_MARK, S.FC):
         raise Unsupported("DEFINE PAD name form")
-    if buf[j] == S.MENU_BAR_ID_MARK:
+    if buf[j] == S.FC:
+        node, j = _fc_group(buf, j, end, syms)
+        if not isinstance(node, Paren):
+            raise Unsupported("DEFINE PAD name form")
+        name = _emit(node)
+    elif buf[j] == S.MENU_BAR_ID_MARK:
         # r155-padname: the pad NAME is a system-menu PAD constant, a bare
         # `ec <id>` with no fc wrapper and no fd consumed, read out of the
         # PAD namespace S.MENU_BAR_IDS — never the popup namespace the c3
         # OF slot behind it reads. The ec ff wide bank compiles but has no
         # carrier and stays refused, as do the literal and paren names.
-        name = S.MENU_BAR_IDS.get(buf[j + 1]) or S.MENU_POPUP_IDS.get(buf[j + 1])
+        name = _MENUS.bars.get(buf[j + 1]) or _MENUS.popups.get(buf[j + 1])
         if name is None:
             raise Unsupported("DEFINE PAD name form")
         j += 2
@@ -11210,7 +11542,7 @@ def _dec_define_pad(buf, end, syms):
     # a bare name that would recompile to `f7 <sym>`, a different frame,
     # so it stays refused (r48 law 15).
     if j + 2 <= end and buf[j] == S.MENU_BAR_ID_MARK:
-        of_menu = S.PUSH_POP_MENU_IDS.get(buf[j + 1])
+        of_menu = _MENUS.menus.get(buf[j + 1])
         if of_menu is None:
             raise Unsupported(
                 "DEFINE PAD menu id 0x%02x unmeasured" % buf[j + 1])
@@ -11550,6 +11882,20 @@ def _dec_create_cursor(buf, end, syms):
     fields = []
     type_word = None
     while True:
+        if j + 1 < end and buf[j] == 0xCD and buf[j + 1] == S.FC and fields:
+            # a table-level CHECK <expr> [ERROR <message>]
+            check, j = _fc_group(buf, j + 1, end, syms)
+            ctext = "CHECK " + _emit(check)
+            if j < end and buf[j] == S.EQ:
+                message, j = _fc_group(buf, j + 1, end, syms)
+                ctext += " ERROR " + _emit(message)
+            fields.append((None, ctext, {}))
+            if j >= end or buf[j] not in (0x07, 0x03):
+                raise Unsupported("CREATE CURSOR field list unterminated")
+            j += 1
+            if buf[j - 1] == 0x07:
+                continue
+            break
         # r329-createddl: table-level constraints inside CREATE TABLE (...)
         # ride as comma-joined items: PRIMARY KEY (cb 17), UNIQUE (d3), or
         # FOREIGN KEY (cc 17) followed by `fc <expr> fd ca <tag>` (+ `6b`
@@ -11559,13 +11905,19 @@ def _dec_create_cursor(buf, end, syms):
                 or (j + 1 < end and buf[j] in (0xCB, 0xCC) and buf[j + 1] == 0x17)):
             ckind = buf[j]
             j += 1 if ckind == 0xD3 else 2
-            if j >= end or buf[j] != S.FC:
-                raise Unsupported("CREATE CURSOR field name form")
-            es, k = _dec_expr(buf, j + 1, end, syms, stop_bytes=_IF_COND_STOP)
-            if len(es) != 1 or k >= end or buf[k] != S.FD:
-                raise Unsupported("CREATE CURSOR field name form")
-            cexpr = _emit(es[0])
-            j = k + 1
+            if ckind == 0xCC and j < end and buf[j] == 0xCA:
+                cexpr = ""
+            else:
+                if j >= end or buf[j] != S.FC:
+                    raise Unsupported("CREATE CURSOR field name form")
+                es, k = _dec_expr(buf, j + 1, end, syms, stop_bytes=_IF_COND_STOP)
+                if len(es) != 1 or k >= end or buf[k] != S.FD:
+                    raise Unsupported("CREATE CURSOR field name form")
+                cexpr = _emit(es[0]) + " "
+                j = k + 1
+            if j + 1 < end and buf[j] == 0x13 and buf[j + 1] == S.FC:
+                only, j = _fc_group(buf, j + 1, end, syms)
+                cexpr += "FOR %s " % _emit(only)
             if j >= end or buf[j] != 0xCA:
                 raise Unsupported("CREATE CURSOR field name form")
             tag, j = _create_ref_target(buf, j + 1, end, syms,
@@ -11575,14 +11927,14 @@ def _dec_create_cursor(buf, end, syms):
                     raise Unsupported("CREATE CURSOR field name form")
                 ref, j = _create_ref_target(buf, j + 1, end, syms,
                                             type("_C", (), {"refusal": "CREATE CURSOR field name form"})())
-                ctext = "FOREIGN KEY %s TAG %s REFERENCES %s" % (cexpr, tag, ref)
+                ctext = "FOREIGN KEY %sTAG %s REFERENCES %s" % (cexpr, tag, ref)
                 if j < end and buf[j] == 0xCA:
                     rtag, j = _create_ref_target(buf, j + 1, end, syms,
                                                  type("_C", (), {"refusal": "CREATE CURSOR field name form"})())
                     ctext += " TAG %s" % rtag
             else:
                 lead_word = "PRIMARY KEY" if ckind == 0xCB else "UNIQUE"
-                ctext = "%s %s TAG %s" % (lead_word, cexpr, tag)
+                ctext = "%s %sTAG %s" % (lead_word, cexpr, tag)
                 if j < end and buf[j] == 0x6B:
                     if j + 1 >= end or buf[j + 1] != S.FC:
                         raise Unsupported("CREATE CURSOR COLLATE value unresolved")
@@ -12265,10 +12617,12 @@ def _set_path_needs_quote(lead: str, syms) -> bool:
         return False
     if _spelled_earlier(syms, idx) or _claimed_earlier(idx):
         return False
+    # `SET PROCEDURE TO qa.prg` numbers QA and PRG
     spelled_leads = {
-        _leading_ascii_ident(t).casefold()
+        _leading_ascii_ident(word).casefold()
         for t in (_SYM_SPELLED or ())
         if isinstance(t, str)
+        for word in t.split(".")
     }
     for j in range(_SYM_TABLE_HI + 1, idx):
         if _spelled_earlier(syms, j) or _claimed_earlier(j):
@@ -12290,9 +12644,9 @@ def _dec_set_of_operand(buf, i, end, syms, grouped=False):
     spelling. The `ec` slot looks up MENU_POPUP_IDS then MENU_BAR_IDS
     (r127-setof0b; no id sits in both). Returns (spelling, next_index)."""
     if i + 2 <= end and buf[i] == S.MENU_BAR_ID_MARK and not grouped:
-        name = S.MENU_POPUP_IDS.get(buf[i + 1])
+        name = _MENUS.popups.get(buf[i + 1])
         if name is None:
-            name = S.MENU_BAR_IDS.get(buf[i + 1])
+            name = _MENUS.bars.get(buf[i + 1])
         if name is None:
             raise Unsupported("SET OF system-menu id 0x%02x unmeasured"
                               % buf[i + 1])
@@ -12321,6 +12675,16 @@ def _dec_relation_into(buf, i, end, syms):
         if i + 3 > end:
             raise Unsupported("SET variant outside forced subset")
         return _sym(syms, S.u16(buf, i + 1)), i + 3
+    if buf[i] == S.INT8 and i + 3 <= end and buf[i + 1] == 1 \
+            and 1 <= buf[i + 2] <= 10:
+        # a work-area letter: the frame holds its number, the table still names it
+        letter = chr(0x40 + buf[i + 2])
+        for at, name in enumerate(syms):
+            if name == letter:
+                _sym(syms, at)
+        return letter, i + 3
+    if buf[i] == S.INT16 and i + 4 <= end:
+        return "%0*d" % (buf[i + 1], S.u16(buf, i + 2)), i + 4  # a work-area number
     if buf[i] == S.FC:
         es, k = _dec_expr(buf, i + 1, end, syms, stop_bytes=_IF_COND_STOP)
         if len(es) != 1:
@@ -12910,8 +13274,8 @@ class CalculateStmt:
     Every clause rides AHEAD of the 28 TO mark in one fixed frame order —
     IN, scope, FOR, WHILE — whatever order the source spelled them, so the
     SOURCE order is recovered from the symbol table (r49-clauseorder, under
-    a third lead) and carried in `clause_first`. The source spells IN after
-    the TO section (and after NOOPTIMIZE), so it is emitted last.
+    a third lead) out of the entries each clause introduces. Where the table
+    says nothing, IN is emitted last, behind the TO section.
     `28 04` marks TO ARRAY, and a CALCULATE with no TO section at all
     compiles (round59_calcclause). IN is the shared `16` clause (r52-setin,
     r54-inalias): a bare `f7` alias, a bare numeric literal, the
@@ -12923,7 +13287,7 @@ class CalculateStmt:
     while_cond: object = None
     in_alias: object = None     # IN <alias> spelling, emitted after TO
     to_array: bool = False
-    clause_first: bool = True   # the source wrote the clauses before TO
+    clause_entries: object = None   # {clause: symbol entries it introduces}
 
 
 @dataclass
@@ -13054,11 +13418,85 @@ def _dec_statement_checked(buf, syms):
                 and not _spells_absent_word(syms, plain, ast) \
                 and not _in_moved_ahead(plain, ast):
             ast = plain
-        _claim_scope_words(syms, ast)
-        return ast
-    ast = _dec_statement_flags(buf, syms)
+    else:
+        ast = _dec_statement_flags(buf, syms)
+    _read_clause_order(syms, ast)
     _claim_scope_words(syms, ast)
     return ast
+
+
+def _order_clauses(ast):
+    """(verb, {key: Clause}) of a REPLACE, DELETE or RECALL, or None."""
+    names = {}
+    for (key, a), nxt in zip(_CLAUSE_MARKS,
+                             _CLAUSE_MARKS[1:] + [(None, len(_SYM_SEEN))]):
+        names[key] = names.get(key, ()) + tuple(_SYM_SEEN[a:nxt[1]])
+    clauses = {}
+
+    def add(key, word, text, silent=False):
+        clauses[key] = _clause_order.Clause(word, text, names.get(key, ()), silent)
+
+    if isinstance(ast, ReplaceStmt):
+        verb, for_cond, spec = "REPLACE", ast.for_cond, ast.in_spec
+        if ast.additive and not ast.additive_pairs:
+            return None
+        add("FIELDS", "", _emit_replace_pairs(ast))
+        kind = "ALL" if ast.all_scope else ast.scope_word
+        count = ast.scope_count
+        if isinstance(spec, tuple):
+            spec = spec[0] + _emit(spec[1]) + spec[2]
+    elif isinstance(ast, (DeleteScopeStmt, RecallScopeStmt)):
+        if ast.kind in ("FILE", "VIEW", "CONNECTION"):
+            return None
+        verb = "RECALL" if isinstance(ast, RecallScopeStmt) else "DELETE"
+        for_cond, spec, kind, count = ast.cond, ast.alias, ast.kind, ast.target
+    else:
+        return None
+    if kind:
+        add("SCOPE", kind, kind if count is None else kind + " " + _emit(count))
+    if getattr(ast, "nooptimize", False):
+        add("NOOPTIMIZE", "NOOPTIMIZE", "NOOPTIMIZE")
+    if for_cond is not None:
+        add("FOR", "FOR", "FOR " + _emit(for_cond), _opens_with_paren(for_cond))
+    if ast.while_cond is not None:
+        add("WHILE", "WHILE", "WHILE " + _emit(ast.while_cond))
+    if spec is not None:
+        add("IN", "IN", "IN " + str(spec))
+    return verb, clauses
+
+
+def _read_clause_order(syms, ast) -> None:
+    """r355-clauseorder: write the clauses in another order when the table
+    contradicts the one about to be emitted and proves that other one."""
+    if _SYM_TABLE_HI is None:
+        return
+    found = _order_clauses(ast)
+    if found is None or len(found[1]) < 2:
+        return
+    verb, clauses = found
+    try:
+        current = _emit_line(ast)
+    except Unsupported:
+        current = None
+
+    def is_old(i):
+        return i <= hi or _claimed_earlier(i) or _spelled_earlier(syms, i)
+
+    hi = _SYM_TABLE_HI
+    bracketed = any(getattr(ast, k, None) not in (None, False) for k in
+                    ("for_bracket", "while_bracket", "bracket_word"))
+    order = _clause_order.written_order(verb, clauses, syms, is_old, hi + 1,
+                                        current, bracketed)
+    if order is not None and bracketed \
+            and not _clause_order.numbered_words(verb, order, clauses):
+        order = None      # a bracketed lead string numbers no word either
+    if order is not None:
+        ast.clause_order = (verb, order, clauses)
+    else:
+        order = _clause_order.order_of(verb, clauses, current)
+    if order is not None:
+        ast.clause_words = [clauses[k].word for k in
+                            _clause_order.numbered_words(verb, order, clauses)]
 
 
 def _for_moved_ahead(syms, plain, ast) -> bool:
@@ -13202,6 +13640,32 @@ def _cast_widths_ok(typ, ops):
     return len(ops) == 1 and ops[0] in (S.INT16, S.FLOAT)
 
 
+def _fold_cast_general(stack) -> bool:
+    """CAST with a computed width, or with a NULL / NOT NULL word.
+
+    The operands are `<value> <type letter> [<width> [<decimals>]] <word>`, where the
+    word is e4 for none, .T. for NULL and .F. for NOT NULL, and a width is any
+    expression: `CAST(x AS N(nw, nd) NULL)`. Literal widths with no word stay with the
+    measured arms below.
+    """
+    if not 3 <= len(stack) <= 5 or not isinstance(stack[1], Str) \
+            or not _cast_widths_ok(stack[1].text, []):
+        return False
+    word, widths = stack[-1], stack[2:-1]
+    if isinstance(word, Bool):
+        tail = " NULL" if word.value else " NOT NULL"
+    elif isinstance(word, Null) and widths and any(
+            not isinstance(w, (Num, Flt)) for w in widths):
+        tail = ""
+    else:
+        return False
+    text = stack[1].text
+    if widths:
+        text += "(%s)" % ",".join(_emit(w) for w in widths)
+    stack[1:] = [Str(text + tail)]
+    return True
+
+
 def _fold_cast_args(stack):
     """CAST closer 1a 0f: consume the e4 Null marker and optional widths.
 
@@ -13211,6 +13675,8 @@ def _fold_cast_args(stack):
     'N(20,12)', 'V(300)', 'N(10.2)'). Anything else keeps
     ``CAST argument/type marker shape``.
     """
+    if _fold_cast_general(stack):
+        return
     if not stack or not isinstance(stack[-1], Null):
         raise Unsupported("CAST argument/type marker shape")
     stack.pop()
@@ -14101,9 +14567,9 @@ def _dec_sql_from_list(buf, j, end, syms):
                     raise Unsupported("SQL JOIN ON unwrapped")
                 oes, ok = _dec_expr(buf, j + 1, end, syms,
                                     stop_bytes=_IF_COND_STOP)
-                if len(oes) != 1 or ok >= end or buf[ok] != S.FD:
+                if len(oes) != 1 or ok < end and buf[ok] != S.FD:
                     raise Unsupported("SQL JOIN ON unresolved")
-                j = ok + 1
+                j = min(ok + 1, end)     # the statement end drops the last fd
                 on_exprs.append(oes[0])
                 continue
             break
@@ -14119,7 +14585,7 @@ def _dec_sql_from_list(buf, j, end, syms):
                 ent = "%s ON %s" % (ent, _emit(on))
         entries.append(ent)
         if j + 1 < end and buf[j] == S.ARGJOIN \
-                and buf[j + 1] in (S.FC, S.STR, S.STR2):
+                and buf[j + 1] in (S.FC, S.STR, S.STR2, 0xE8):
             j += 1
             continue
         break
@@ -14176,6 +14642,7 @@ def _sql_trailing_keywords(distinct, top_n, has_cols, order_terms, to_txt,
 
 _SQL_GROUP_NEW = []
 _SQL_GH_SHARED = []
+_SQL_CLAUSE_NAMES = [(), (), (), ()]    # r355: new names of WHERE, GROUP BY, HAVING, ORDER BY
 """r303-groupwhere / r321-groupwhereext: the indexes the SELECT being decoded
 first resolved in its GROUP BY / HAVING, above the section high-water. Set by
 the reader just before the statement text is built. `_SQL_GROUP_NEW` holds
@@ -14338,6 +14805,19 @@ def _sql_select_result(distinct, top_n, cols, star_leading, star_extra,
             order_txt = ""
             order_before_where = False
             order_new = None
+    elif (where_txt and "(SELECT " not in where_txt and not _SQL_SUBQUERY_BODY
+            and not _SQL_SPLICED_BODY and not order_txt and not group_terms
+            and having_expr is None and not trail_distinct
+            and head.endswith(" FROM " + str(tbl))):
+        # r355-wherefrom: WHERE alone stands ahead of FROM in VFP9 too
+        from_name = _re.match(r"[A-Za-z_]\w*(?=\s|$|,)", str(tbl))
+        from_idx = _table_new_index(syms, from_name.group()) if from_name else None
+        names = _unspelled(syms, where_new)
+        if from_idx is not None and not _spelled_earlier(syms, from_idx) \
+                and names and max(names) == from_idx - 1:
+            head = head[:-len(" FROM " + str(tbl))] + where_txt + " FROM " + str(tbl)
+            where_txt = ""
+            where_new = []
     # r271-orderfirst: ORDER BY before WHERE when the symbol table says
     # the ORDER names were written first. GROUP BY and HAVING stay where
     # the wire put them; the flag is refused for those shapes.
@@ -14376,7 +14856,8 @@ def _sql_select_result(distinct, top_n, cols, star_leading, star_extra,
     if order_terms:
         where_new = _unspelled(syms, where_new)
         into_array_new = _unspelled(syms, into_array_new)
-    into_idx = _table_new_index(syms, cur_literal)
+    drive = _re.match(r"([A-Za-z]):", str(cur_literal))    # only a path's drive is numbered
+    into_idx = _table_new_index(syms, drive.group(1) if drive else cur_literal)
     # r305b-literalname: an INTO cursor that is the FROM table was numbered by
     # FROM whichever order the source wrote (oracle round 305 s54-s57: both
     # spellings store one table). The table cannot place it, so it keeps
@@ -14425,6 +14906,28 @@ def _sql_select_result(distinct, top_n, cols, star_leading, star_extra,
             head[:-len(" FROM " + str(tbl))] + into_txt,
             readwrite=readwrite, nofilter=nofilter,
             tail_text=" FROM " + str(tbl) + rest, display=display)
+    if group_terms or having_expr is not None:
+        # r355-selectorder: VFP9 takes WHERE, GROUP BY, HAVING, ORDER BY and INTO
+        # in any order behind FROM and stores one frame; the table keeps the order.
+        from foxlift import commands
+        wire = [(frozenset(new), text) for new, text in zip(
+            _SQL_CLAUSE_NAMES + [
+                _unspelled(syms, into_array_new) if into_array_new
+                else [] if into_idx is None or into_is_from else [into_idx]],
+            (where_txt, group_txt, having_txt, order_txt, into_txt)) if text]
+        if group_txt and having_txt and not _SQL_CLAUSE_NAMES[1]:
+            # a GROUP BY that introduces nothing stands with its HAVING
+            both = group_txt + having_txt
+            wire = [(new, both if text == having_txt else text) for new, text in wire
+                    if text != group_txt]
+        wire.sort(key=lambda c: (rest + (into_txt or "")).find(c[1]))
+        texts = commands.settled(wire)
+        if texts != [text for _new, text in wire]:
+            at = texts.index(into_txt) + 1 if into_txt else len(texts)
+            return SqlSelectColumns(
+                head + "".join(texts[:at]) + to_txt,
+                readwrite=readwrite, nofilter=nofilter,
+                tail_text="".join(texts[at:]), display=display)
     # r37 P3 (C13): the d7 tag is emitted ONCE, by _emit_line via the
     # readwrite flag — appending it here too doubled the tag on the
     # wire-visible text ('READWRITE READWRITE', rejected by VFP). The tag
@@ -14516,6 +15019,16 @@ def _dec_sql_select_dest(buf, pos, end, syms):
                 name = _sym(syms, S.u16(buf, k + 1))
                 array_syms = (S.u16(buf, k + 1),)
                 k += 3
+            elif k + 3 <= end and buf[k] == S.NAME:
+                name = _sym(syms, S.u16(buf, k + 1))
+                array_syms = (S.u16(buf, k + 1),)
+                dims, close, k = _dec_declarator_dims(buf, k + 3, end, syms, "array")
+                name = _dims_text(name, dims, close)
+            elif k + 5 <= end and buf[k:k + 3] == bytes([S.WORKAREA_REF, 0x0D, S.NAME]):
+                array_syms = (S.u16(buf, k + 3),)
+                name = "m." + _sym(syms, array_syms[0])
+                dims, close, k = _dec_declarator_dims(buf, k + 5, end, syms, "array")
+                name = _dims_text(name, dims, close)
             elif k + 5 <= end and buf[k] == S.WORKAREA_REF \
                     and buf[k + 1] == 0x0D:
                 # r74-columns / r346-sqlinto: m.<sym> or m.<hop>*.<sym>
@@ -14623,9 +15136,14 @@ def _dec_sql_select_dest(buf, pos, end, syms):
             return None
         k = j + 2
         if tw == "FILE":
-            if k >= end or buf[k] not in (S.STR, S.STR2):
+            if k < end and buf[k] == S.FC:
+                fname, k = _group(k)
+                if fname is None:
+                    return None
+            elif k < end and buf[k] in (S.STR, S.STR2):
+                fname, k = _dec_str_arg(buf, k, end)
+            else:
                 return None
-            fname, k = _dec_str_arg(buf, k, end)
             to_txt = " TO FILE " + fname
             if k < end and buf[k] == S.SQL_TO_FILE_ADDITIVE:
                 to_txt += " ADDITIVE"
@@ -14754,6 +15272,17 @@ def _dec_browse_fields(buf, t, end, syms):
         elif t + 3 <= end and buf[t] == S.SYM:
             fname = _sym(syms, S.u16(buf, t + 1))
             t += 3
+        elif (t + 3 <= end and buf[t] in (S.STR, S.STR2)
+              and buf[t + 3 + S.u16(buf, t + 1):][:1] == bytes([S.EQ])):
+            # a calculated field may carry a quoted name
+            dq = buf[t] == S.STR2
+            text, t = _dec_str_arg(buf, t, end)
+            fname = _emit(Str(text, dq=dq))
+        elif t < end and buf[t] == S.FC:        # `(expression)` that yields the name
+            node, t = _fc_group(buf, t, end, syms)
+            fname = _emit(node)
+            if not (fname.startswith("(") and fname.endswith(")")):
+                raise Unsupported("BROWSE FIELDS name form")
         else:
             raise Unsupported("BROWSE FIELDS name form")
 
@@ -14901,6 +15430,19 @@ def _dec_browse_name(buf, t, end, syms, byte, *, literals=False):
     raise Unsupported("BROWSE clause 0x%02x operand form" % byte)
 
 
+def _dec_browse_color(buf, t, end, syms):
+    """BROWSE COLOR: `@`'s colour clause, or its pair list as one bare string.
+    Returns the text behind the word COLOR."""
+    if t + 4 <= end and buf[t + 1] in (S.STR, S.STR2):
+        dq = buf[t + 1] == S.STR2
+        text, t = _dec_str_arg(buf, t + 1, end)
+        return _emit(Str(text, dq=dq)), t
+    if t + 1 < end and buf[t + 1] in (0x4E, 0x42, S.ARGJOIN, S.FC, S.INT8):
+        color, t = _dec_at_color(buf, t, end, syms)
+        return _emit_at_color(color)[len("COLOR "):], t
+    raise Unsupported("BROWSE clause 0x0d operand form")
+
+
 def _dec_browse(buf, end, syms, word="BROWSE"):
     """BROWSE: `09` and then a clause list in ONE canonical order.
 
@@ -14963,6 +15505,19 @@ def _dec_browse(buf, end, syms, word="BROWSE"):
                     break
                 t += 1
             value = operands[0] if most == 1 else operands
+        elif kind == "color":
+            value, t = _dec_browse_color(buf, t - 1, end, syms)
+        elif byte == 0xC0 and t + 6 <= end and buf[t] == S.MEMBER \
+                and buf[t + 3] == S.SYM:
+            # FREEZE takes a FIELDS item's name, work area included
+            value = "%s.%s" % (_sym(syms, S.u16(buf, t + 1)),
+                               _sym(syms, S.u16(buf, t + 4)))
+            t += 6
+        elif byte == 0xC0 and t + 5 <= end and buf[t] == S.WORKAREA_REF \
+                and 1 <= buf[t + 1] <= 10 and buf[t + 2] == S.SYM:
+            value = "%s.%s" % (chr(0x40 + buf[t + 1]),
+                               _sym(syms, S.u16(buf, t + 3)))
+            t += 5
         elif kind in ("name", "litname"):
             value, t = _dec_browse_name(buf, t, end, syms, byte,
                                         literals=kind == "litname")
@@ -15074,7 +15629,7 @@ def _dec_foreach_element(buf, t, end, syms):
         k += 3
     if with_root:
         if hops or k + 3 > end or buf[k] != S.NAME:
-            raise Unsupported("FOR EACH collection form")
+            return _dec_reference(buf, t, end, syms, "FOR EACH collection form")
         name = _sym(syms, S.u16(buf, k + 1))
         subs, k = _dec_foreach_subscripts(buf, k + 3, end, syms)
         if k >= end or buf[k] not in (S.PAREN, 0x16):
@@ -15240,7 +15795,8 @@ def dec_statement(buf, syms):
             _SQL_DISTINCT_PREPASS["spelled"] = frozenset(_SYM_SPELLED or ())
     try:
         try:
-            return _link_packets_or(buf, syms, _dec_statement_checked(buf, syms))
+            ast = _link_packets_or(buf, syms, _dec_statement_checked(buf, syms))
+            return _reordered(buf, syms, ast) or ast
         except Unsupported:
             pass
         _EXPR_RETRY_ACTIVE = True
@@ -15275,6 +15831,10 @@ def dec_statement(buf, syms):
             if ast is None:
                 ast = _dec_with_chain_put(buf, syms)
             if ast is None:
+                ast = _dec_command(buf, syms)
+            if ast is None:
+                ast = _dec_operand_pass(buf, syms)
+            if ast is None:
                 raise
             return ast
         finally:
@@ -15295,6 +15855,46 @@ def dec_statement(buf, syms):
                 if n in first)
 
 
+def _reordered(buf, syms, ast):
+    """A command the symbol numbering says was written in another clause order."""
+    if _SYM_TABLE_HI is None or len(buf) < 2:
+        return None
+    from foxlift import commands
+    if buf[0] not in commands.ORDERED_LEADS:
+        return None
+    seen = list(_SYM_SEEN)
+    try:
+        return commands.reordered(buf, syms, ast) or commands.in_table_order(buf, syms, ast)
+    except (Unsupported, IndexError, _struct.error, RecursionError):
+        return None
+    finally:
+        _SYM_SEEN[:] = seen
+
+
+def _dec_reference(buf, t, end, syms, refusal):
+    """A bare variable, path or array element as one node, read by foxlift.commands."""
+    from foxlift import commands
+    try:
+        text, t = commands.read_ref(buf, t, end, syms)
+    except Unsupported:
+        raise Unsupported(refusal)
+    return Sym(text), t
+
+
+def _dec_command(buf, syms):
+    """A command both passes refused, read by the clause tables in foxlift.commands.
+
+    None leaves the original refusal standing, so its message still names the
+    statement the way the per-verb readers do.
+    """
+    from foxlift import commands
+    _SYM_SEEN.clear()
+    try:
+        return commands.decode(buf, syms)
+    except (Unsupported, IndexError, _struct.error, RecursionError):
+        return None
+
+
 _TEXT_FLAG_MARKS = (S.TEXT_FLAG_TEXTMERGE, S.TEXT_FLAG_NOSHOW, S.TEXT_FLAG_ADDITIVE,
                     S.TEXT_FLAG_PRETEXT, S.TEXT_FLAG_FLAGS)
 
@@ -15308,6 +15908,7 @@ def _text_flags(buf, t, end, syms):
     permissive than the bytes the oracle produces.
     """
     flags = []
+    valued = []
     for mark, word in ((S.TEXT_FLAG_TEXTMERGE, "TEXTMERGE"),
                        (S.TEXT_FLAG_NOSHOW, "NOSHOW"),
                        (S.TEXT_FLAG_ADDITIVE, "ADDITIVE")):
@@ -15319,12 +15920,26 @@ def _text_flags(buf, t, end, syms):
         if t < end and buf[t] == mark:
             if t + 1 >= end or buf[t + 1] != S.FC:
                 raise Unsupported("TEXT %s argument shape" % word)
-            expr, t = _fc_group(buf, t + 1, end, syms)
-            flags.append("%s %s" % (word, _emit(expr)))
+            tap = _sym_tap()
+            with tap:
+                expr, t = _fc_group(buf, t + 1, end, syms)
+            valued.append((tap, "%s %s" % (word, _emit(expr))))
     if t != end:
         raise Unsupported(
             "TEXT clause flag 0x%02x unmeasured" % buf[t])
-    return flags
+    return flags + _settled(valued, syms)
+
+
+def _settled(tapped, syms):
+    """The texts of (tap, text) clauses, in source order where the symbol table shows it."""
+    from foxlift import commands
+    clauses = []
+    for tap, text in tapped:
+        new = commands.Entries(i for i in tap.idx
+                               if _SYM_TABLE_HI is not None and i > _SYM_TABLE_HI)
+        new.name(tap.idx, syms)
+        clauses.append((new or None, text))
+    return commands.settled(clauses)
 
 
 def _rename_grouped_end(buf, j, end):
@@ -15938,6 +16553,10 @@ def _dec_statement(buf, syms):
                 if t >= end or buf[t] != S.ARGJOIN:
                     raise Unsupported("print arg joiner")
                 t += 1
+        if n and t + 1 == end and buf[t] == S.ARGJOIN:
+            # `? a,`: the count leaves the empty last slot out
+            args.append(EmptyArg())
+            t += 1
         if t != end:
             raise Unsupported("print trailing bytes")
         return Print(lead == S.PRINTEE, args, arg_clauses=arg_clauses)
@@ -16228,7 +16847,7 @@ def _dec_statement(buf, syms):
         # with the same BAR tail behind it.
         if end >= 4 and buf[1] == S.DEFINE_POPUP_KW \
                 and buf[2] == S.MENU_BAR_ID_MARK:
-            name = S.MENU_POPUP_IDS.get(buf[3])
+            name = _MENUS.popups.get(buf[3])
             if name is None:
                 raise Unsupported("system-menu popup id 0x%02x unmeasured"
                                   % buf[3])
@@ -16375,10 +16994,10 @@ def _dec_statement(buf, syms):
             return MovePopup(name, None, None, word=word, prep="CENTER")
         if t < end and buf[t] in S.MOVE_COORD_MARKS:
             prep = S.MOVE_COORD_MARKS[buf[t]]
-            row, t = _fc_group(buf, t + 1, end, syms)
+            row, t = _dec_coordinate(buf, t + 1, end, syms)
             if t >= end or buf[t] != S.ARGJOIN:
                 raise Unsupported("MOVE POPUP TO coordinate list")
-            col, t = _fc_group(buf, t + 1, end, syms)
+            col, t = _dec_coordinate(buf, t + 1, end, syms)
             if t != end:
                 raise Unsupported("MOVE POPUP trailing bytes")
             return MovePopup(name, row, col, word=word, prep=prep)
@@ -16573,10 +17192,13 @@ def _dec_statement(buf, syms):
             if t + 3 <= end and buf[t] == S.SYM:
                 names.append(_sym(syms, S.u16(buf, t + 1)))
                 t += 3
+            elif t < end and buf[t] in (S.NAME, S.ARRAY_ELEM_CALL):
+                target, t = _dec_reference(buf, 2, end, syms, "TEXT TO target form")
+                return TextStmt(target, _text_flags(buf, t, end, syms))
             target = MemberPath(names) if len(names) > 1 \
                 else MemberRef(names[0])
         else:
-            raise Unsupported("TEXT TO target form")
+            target, t = _dec_reference(buf, t, end, syms, "TEXT TO target form")
         return TextStmt(target, _text_flags(buf, t, end, syms))
     if lead == S.IF_LEAD:
         # 25 fc <cond> fd f9 05 <u16 rel-target> — the fd survives here because the u16
@@ -16700,7 +17322,7 @@ def _dec_statement(buf, syms):
                         raise Unsupported("FOR EACH OF library unresolved")
                     lib_marker = buf[t]
                     lib, t = _dec_str_arg(buf, t, end)
-                    of_lib = _as_class_name(lib_marker, lib)
+                    of_lib = _as_class_name(lib_marker, lib, library=True)
         if t >= end or buf[t] != S.FOREACH_IN_MARK:
             raise Unsupported("FOR EACH IN clause missing")
         t += 1
@@ -16754,7 +17376,8 @@ def _dec_statement(buf, syms):
                     raise Unsupported("FOR EACH collection form")
             else:
                 raise Unsupported("FOR EACH collection form")
-        elif t + 3 <= end and buf[t] == S.WITHREF and buf[t + 1] == S.NAME:
+        elif t + 3 <= end and buf[t] == S.WITHREF \
+                and _foreach_elem_ahead(buf, t + 1, end):
             coll, t = _dec_foreach_element(buf, t, end, syms)
         elif t < end and buf[t] == S.WITHREF:
             node, t = _dec_withref(buf, t, end, syms)
@@ -16777,6 +17400,8 @@ def _dec_statement(buf, syms):
                 raise Unsupported("FOR EACH collection form")
         elif t < end and buf[t] == S.FC:
             coll, t = _dec_foreach_grouped(buf, t, end, syms)
+        elif t < end and buf[t] == S.ARRAY_ELEM_CALL:       # an element's own path: a[1].b
+            coll, t = _dec_reference(buf, t, end, syms, "FOR EACH collection form")
         else:
             raise Unsupported("FOR EACH collection form")
         fox = False
@@ -17224,6 +17849,9 @@ def _dec_statement(buf, syms):
             level = None
             if t < end and buf[t] == S.ARGJOIN:
                 level, t = _fc_group(buf, t + 1, end, syms)
+            read_level = None
+            if t < end and buf[t] == 0xC3:
+                read_level, t = _fc_group(buf, t + 1, end, syms)
             flag = ""
             if t < end and buf[t] == S.SHOW_GET_DISABLE_MARK:
                 flag, t = "DISABLE", t + 1
@@ -17239,7 +17867,7 @@ def _dec_statement(buf, syms):
                 flag, t = "ENABLE", t + 1
             if t != end:
                 raise Unsupported("statement lead 0x80 trailing bytes")
-            return ShowGetStmt(name, level, prompt, flag)
+            return ShowGetStmt(name, level, prompt, flag, read_level)
         # r275-showhide: the second bytes the eleven authored carriers
         # spend, each an exact frame. Anything else in the slot keeps a
         # name-form or clause refusal so an uncarried spelling cannot
@@ -17249,13 +17877,27 @@ def _dec_statement(buf, syms):
                 return ShowGetsStmt(off=False)
             if end == 3 and buf[2] == S.SHOW_GETS_OFF:
                 return ShowGetsStmt(off=True)
-            raise Unsupported("SHOW GETS clause")
+            t, gets = 2, ShowGetsStmt()
+            if buf[t] == 0xC3:
+                gets.level, t = _fc_group(buf, t + 1, end, syms)
+            if t < end and buf[t] in (S.SHOW_GET_DISABLE_MARK,
+                                      S.SHOW_GET_ENABLE_MARK):
+                gets.flag = ("DISABLE" if buf[t] == S.SHOW_GET_DISABLE_MARK
+                             else "ENABLE")
+                t += 1
+            if t < end and buf[t] == 0x2C:
+                gets.window, t, _closed = _dec_window_name_item(
+                    buf, t + 1, end, syms, "SHOW GETS clause")
+            if t != end:
+                raise Unsupported("SHOW GETS clause")
+            return gets
         if end >= 2 and buf[1] == S.SHOW_MENU_KW:
             if end == 3 and buf[2] == 0x03:
                 return ShowMenuStmt(verb, "ALL")
             if (end == 4 and buf[2] == S.MENU_BAR_ID_MARK and buf[3] == 0x02):
-                return ShowMenuStmt(verb, S.MENU_POPUP_IDS[0x02])
-            raise Unsupported("%s MENU name form" % verb)
+                return ShowMenuStmt(verb, _MENUS.popups[0x02])
+            return ShowMenuStmt(verb, _dec_show_names(
+                buf, end, syms, "%s MENU name form" % verb))
         if end >= 2 and buf[1] == S.SHOW_OBJECT_KW:
             if (end == 6 and buf[2] == S.FC and buf[3] == S.INT8
                     and buf[4] == 0x01):
@@ -17264,7 +17906,10 @@ def _dec_statement(buf, syms):
         if end >= 2 and buf[1] == S.SHOW_POPUP_KW:
             if end == 5 and buf[2] == S.SYM:
                 return ShowPopupStmt(verb, Sym(_sym(syms, S.u16(buf, 3))))
-            raise Unsupported("%s POPUP name form" % verb)
+            if end == 3 and buf[2] == 0x03:
+                return ShowPopupStmt(verb, Sym("ALL"))
+            return ShowPopupStmt(verb, Sym(_dec_show_names(
+                buf, end, syms, "%s POPUP name form" % verb)))
         if end < 3 or buf[1] != 0x2C:
             raise Unsupported("statement lead 0x%02x" % lead)
         if end == 3 and buf[2] == 0x03:
@@ -17294,6 +17939,9 @@ def _dec_statement(buf, syms):
                 # r354: SHOW WINDOW <names> IN WINDOW <parent> REFRESH places 0xc4 AFTER IN.
                 modifier = "REFRESH"
                 t += 1
+        if lead == 0x87 and in_win is not None and not modifier \
+                and t + 1 == end and buf[t] == 0x03:
+            return ShowWindowStmt("ALL", in_win, verb=verb)
         name, extras, t = _dec_window_name_list(
             buf, t, end, syms, "%s WINDOW name form" % verb
         )
@@ -17491,7 +18139,7 @@ def _dec_statement(buf, syms):
             j, to_master = 4, " TO MASTER"
         if end == j + 2 and buf[1] == S.ON_SELECTION_MENU \
                 and buf[j] == S.MENU_BAR_ID_MARK:
-            name = S.PUSH_POP_MENU_IDS.get(buf[j + 1])
+            name = _MENUS.menus.get(buf[j + 1])
             if name is None:
                 raise Unsupported("PUSH/POP MENU id 0x%02x unmeasured"
                                   % buf[j + 1])
@@ -17580,7 +18228,11 @@ def _dec_statement(buf, syms):
             name_from = str(name_from)
         elif t + 3 <= end and buf[t] == S.COPY_MEMO_MARK:
             t += 1
-            memo_field, t = _dec_copy_qualified(buf, t, end, syms)
+            if buf[t] == S.FC:
+                memo_field, t = _fc_group(buf, t, end, syms)
+                memo_field = _emit(memo_field)
+            else:
+                memo_field, t = _dec_copy_qualified(buf, t, end, syms)
             if memo_field is None:
                 raise Unsupported("COPY MEMO field form")
         name_to = None
@@ -17868,12 +18520,9 @@ def _dec_statement(buf, syms):
             k = k2
         if k != end:
             raise Unsupported("LOCATE FOR expression unresolved")
-        # r49-clauseorder: the ALL spelling with a WHILE clause is unmeasured
-        # in either order, so the scope word keeps the canonical emission.
         return LocateFor(es[0], all_scope=all_scope, while_cond=while_cond,
                          scope_word=scope_word, scope_expr=scope_expr,
-                         while_first=(while_tap is not None and not all_scope
-                                      and scope_word is None
+                         while_first=(while_tap is not None
                                       and _written_first(while_tap, for_tap)))
     if lead == S.USE_LEAD:
         if end == 1:
@@ -17960,7 +18609,7 @@ def _dec_statement(buf, syms):
                 j += 1
             elif op in (S.STR, S.STR2) and not seen_name:
                 n = int.from_bytes(buf[j + 1:j + 3], "little")
-                name = buf[j + 3:j + 3 + n].decode("utf-8", "replace")
+                name = _payload_text(buf[j + 3:j + 3 + n])
                 seen_name = True
                 j += 3 + n
             elif op == S.FC and not seen_name:  # parenthesized name expression
@@ -18261,11 +18910,11 @@ def _dec_statement(buf, syms):
         # scope one of 03 ALL / 24 REST / 1e NEXT <n> / 23 RECORD <n>. The three
         # positions are independent — FOR and WHILE can both be present, and the
         # scope word never forbids either.
-        nooptimize = False
+        nooptimize = ""
         scope_word = ""
         scope_expr = None
-        if j < end and buf[j] == 0x30:
-            nooptimize = True
+        if j < end and buf[j] in (0x30, 0x2F):
+            nooptimize = "NOOPTIMIZE" if buf[j] == 0x30 else "OPTIMIZE"
             j += 1
         if j < end and buf[j] == 0x03:
             scan_all = True
@@ -18330,9 +18979,8 @@ def _dec_statement(buf, syms):
             raise Unsupported("SCAN WHILE frame without ENDSCAN-distance word")
         # r305-scanwhile: `SCAN WHILE w FOR c` stores the frame `SCAN FOR c
         # WHILE w` stores; the table numbers each clause where it was written
-        # (oracle round 305 n01-n03). Only with no scope word and no NOOPTIMIZE.
+        # (oracle round 305 n01-n03), with a scope word or NOOPTIMIZE as well.
         while_first = (True in scan_taps and False in scan_taps
-                       and not scan_all and not scope_word and not nooptimize
                        and _written_first(scan_taps[True], scan_taps[False]))
         return ScanStmt(scan_cond, scan_all, while_cond=scan_while,
                         rel_target=rel_target, scope_word=scope_word,
@@ -18536,8 +19184,8 @@ def _dec_statement(buf, syms):
             if t + 3 <= end and buf[t] == S.SYM:
                 pad_name, t = _sym(syms, S.u16(buf, t + 1)), t + 3
             elif t + 2 <= end and buf[t] == S.MENU_BAR_ID_MARK:
-                pad_name = (S.MENU_PAD_IDS.get(buf[t + 1])
-                            or S.MENU_BAR_IDS.get(buf[t + 1]))
+                pad_name = (_MENUS.pads.get(buf[t + 1])
+                            or _MENUS.bars.get(buf[t + 1]))
                 if pad_name is None:
                     raise Unsupported("ON 0x7b form unmeasured")
                 t += 2
@@ -18549,7 +19197,7 @@ def _dec_statement(buf, syms):
             if t + 3 <= end and buf[t] == S.SYM:
                 of_menu, t = _sym(syms, S.u16(buf, t + 1)), t + 3
             elif t + 2 <= end and buf[t] == S.MENU_BAR_ID_MARK:
-                of_menu = S.PUSH_POP_MENU_IDS.get(buf[t + 1])
+                of_menu = _MENUS.menus.get(buf[t + 1])
                 if of_menu is None:
                     raise Unsupported("ON 0x7b form unmeasured")
                 t += 2
@@ -18607,10 +19255,13 @@ def _dec_statement(buf, syms):
         # NOOPTIMIZE (`30`) is not a corpus shape and stays refused.
         t = 1
         alias = None
+        _CLAUSE_MARKS.clear()
+        _clause_mark("IN")
         if t < end and buf[t] == S.GO_IN_CLAUSE:
             alias, t = _dec_in_alias(buf, t + 1, end, syms,
                                      refusal="RECALL trailing bytes")
         scope, count = None, None
+        _clause_mark("SCOPE")
         if t < end and buf[t] in S.DELETE_SCOPE_WORDS:
             scope = S.DELETE_SCOPE_WORDS[buf[t]]
             t += 1
@@ -18627,6 +19278,7 @@ def _dec_statement(buf, syms):
         # closes with fd, a final unit runs to stream end.
         cond = while_cond = None
         for_tap = while_tap = None
+        _clause_mark("FOR")
         if t + 2 < end and buf[t] == 0x13 and buf[t + 1] == S.FC:
             with _sym_tap() as for_tap:
                 es, k = _dec_expr(buf, t + 2, end, syms,
@@ -18638,6 +19290,7 @@ def _dec_statement(buf, syms):
             elif k != end:
                 raise Unsupported("RECALL FOR condition unresolved")
             cond, t = es[0], k
+        _clause_mark("WHILE")
         if t + 2 < end and buf[t] == S.DELETE_WHILE_MARK \
                 and buf[t + 1] == S.FC:
             with _sym_tap() as while_tap:
@@ -19018,7 +19671,7 @@ def _dec_statement(buf, syms):
                 if file_type == "DELIMITED":
                     delim_char = None
                     if j + 1 < end and buf[j] == 0xD1 and buf[j + 1] == S.STR:
-                        delim_char, j = _dec_str_arg(buf, j + 1, end)
+                        delim_char, j = _dec_delimiter(buf, j + 1, end)
                     if j + 1 < end and buf[j] == 0xD1 and buf[j + 1] == 0xBF:
                         j += 2
                         if j < end and buf[j] == 0xC4 and delim_char is None:
@@ -19028,9 +19681,13 @@ def _dec_statement(buf, syms):
                             delimited = ("BLANK",)
                             j += 1
                         elif j < end and buf[j] in (S.STR, S.STR2):
-                            sep_char, j = _dec_str_arg(buf, j, end)
+                            sep_char, j = _dec_delimiter(buf, j, end)
                             if delim_char is not None:
                                 delimited = ("DELIMITER_CHARACTER", delim_char, sep_char)
+                            elif j + 1 < end and buf[j] == 0xD1 \
+                                    and buf[j + 1] == S.STR:
+                                delim_char, j = _dec_delimiter(buf, j + 1, end)
+                                delimited = ("CHARACTER_DELIMITER", sep_char, delim_char)
                             else:
                                 delimited = ("CHARACTER", sep_char)
                         else:
@@ -19105,7 +19762,7 @@ def _dec_statement(buf, syms):
                         node, t = _fc_group(buf, t, end, syms)
                 except Unsupported:
                     raise Unsupported("DO FORM program expression unresolved")
-                prog = _emit(node)
+                prog = _do_name_expression(_emit(node), True)
                 form = tap.idx
             else:
                 raise Unsupported("DO FORM name missing")
@@ -19128,11 +19785,11 @@ def _dec_statement(buf, syms):
             # (07 f7 <sym>)*` to the bare frame — the same bare-symbol WITH
             # list round 32 measured under the symbol-named DO. r68-dotail
             # adds IN (16 <str> or 16 <group>) interned before WITH.
-            args, in_target, t = _dec_do_tail(buf, t, end, syms)
+            args, in_target, with_first, t = _dec_do_tail(buf, t, end, syms)
             if t != end:
                 raise Unsupported("DO trailing bytes")
             return DoStmt(prog, args, in_target=in_target,
-                          with_before_in=_do_with_before_in(in_target, args, syms))
+                          with_before_in=with_first)
         if buf[1] == S.FC:
             es, k = _dec_expr(buf, 2, end, syms, stop_bytes=_IF_COND_STOP)
             if len(es) != 1:
@@ -19144,11 +19801,11 @@ def _dec_statement(buf, syms):
                 k += 1
             if k < end and buf[k] == S.FD:
                 k += 1
-            args, in_target, k = _dec_do_tail(buf, k, end, syms)
+            args, in_target, with_first, k = _dec_do_tail(buf, k, end, syms)
             if k != end:
                 raise Unsupported("DO trailing bytes")
             return DoStmt(es[0], args, in_target=in_target,
-                          with_before_in=_do_with_before_in(in_target, args, syms))
+                          with_before_in=with_first)
         if end >= 2 and buf[1] == S.SYM:
             # DO <program-name-by-symbol>: the payload is a SYMBOL PUSH, not a
             # jump word — ORACLE round-25 BOUND (d1 'DO someloc' -> 18 f7<sym>,
@@ -19164,12 +19821,12 @@ def _dec_statement(buf, syms):
             # final fd). r68-dotail reads IN (16) interned before WITH.
             # An inner _dec_expr refusal keeps its own class.
             t3 = 4
-            eargs, in_target, t3 = _dec_do_tail(buf, t3, end, syms)
+            eargs, in_target, with_first, t3 = _dec_do_tail(buf, t3, end, syms)
             if t3 != end:
                 raise Unsupported("unsupported 0x18 frame subtype")
             return DoStmt(_sym(syms, S.u16(buf, 2)), eargs,
                           in_target=in_target,
-                          with_before_in=_do_with_before_in(in_target, eargs, syms))
+                          with_before_in=with_first)
         # other subtypes: WHILE(2b)/CASE(48) handled above via dedicated branches;
         # anything else is unforced
         raise Unsupported("unsupported 0x18 frame subtype")
@@ -19312,10 +19969,6 @@ def _dec_statement(buf, syms):
             raise Unsupported("WAIT WINDOW unwrapped")
         else:
             j = 2
-        # r171-waitmsg: where the modifier bank opened. A message-less
-        # WINDOW frame ends wherever its bank ends; an empty bank keeps
-        # refusing below (the r115 `52 2c` pin).
-        bank = j
         at_clause = None
         noclear = nowait = False
         timeout = None
@@ -19375,13 +20028,8 @@ def _dec_statement(buf, syms):
                 raise Unsupported(
                     "WAIT modifier 0x%02X unmeasured" % op)
         if j >= end:
-            # Only a frame that measured something past the 2c marker may
-            # end with no message group: the TO shape (`WAIT WINDOW TO v`)
-            # or a WINDOW frame with a non-empty modifier bank (`WAIT
-            # WINDOW NOWAIT`); a bare WINDOW frame with an empty bank
-            # stays rejected.
-            if to_var is None and j == bank:
-                raise Unsupported("WAIT message missing")
+            # No message group: the TO shape (`WAIT WINDOW TO v`), a modifier
+            # bank (`WAIT WINDOW NOWAIT`), or the bare `52 2c` WAIT WINDOW.
             return WaitStmt(None, at=at_clause, timeout=timeout,
                             noclear=noclear, nowait=nowait, to_var=to_var)
         if buf[j] != S.FC:
@@ -19460,9 +20108,9 @@ def _dec_statement(buf, syms):
                 while j < end and buf[j] == S.FC:
                     with _sql_agg_scope():
                         ces, ck = _dec_sql_cond(buf, j + 1, end, syms)
-                    if len(ces) != 1 or ck >= end or buf[ck] != S.FD:
+                    ck = _clause_group_close(buf, ck, end)
+                    if len(ces) != 1 or ck is None:
                         raise Unsupported("SQL SELECT column unresolved")
-                    ck += 1
                     alias = None
                     if ck + 4 <= end and buf[ck] == 0x51 \
                             and buf[ck + 1] == S.SYM:
@@ -19492,6 +20140,8 @@ def _dec_statement(buf, syms):
                         arm_star_extra = True
                         arm_star_tail = "*"
                         j += 1
+                if not arm_cols and buf[j:j + 1] != b"\xc7":
+                    raise Unsupported("SQL SELECT without columns")
                 if not arm_cols and j < end and buf[j] == 0xC7:
                     nxt = buf[j + 1] if j + 1 < end else None
                     if nxt != 0xC6:
@@ -19527,17 +20177,19 @@ def _dec_statement(buf, syms):
                         raise Unsupported("SQL GROUP BY unwrapped")
                     ges, gk = _dec_expr(buf, j + 1, end, syms,
                                         stop_bytes=_IF_COND_STOP)
-                    if len(ges) != 1 or gk >= end or buf[gk] != S.FD:
+                    gk = _clause_group_close(buf, gk, end)
+                    if len(ges) != 1 or gk is None:
                         raise Unsupported("SQL GROUP BY unresolved")
-                    j = gk + 1
+                    j = gk
                     arm_groups.append(ges[0])
                     while j + 1 < end and buf[j] == S.ARGJOIN \
                             and buf[j + 1] == S.FC:
                         mes, mk = _dec_expr(buf, j + 2, end, syms,
                                             stop_bytes=_IF_COND_STOP)
-                        if len(mes) != 1 or mk >= end or buf[mk] != S.FD:
+                        mk = _clause_group_close(buf, mk, end)
+                        if len(mes) != 1 or mk is None:
                             break
-                        j = mk + 1
+                        j = mk
                         arm_groups.append(mes[0])
                 arm_having = None
                 if j < end and buf[j] == S.SQLSEL_HAVING_MARK:
@@ -19547,10 +20199,11 @@ def _dec_statement(buf, syms):
                     # projection already reads under _sql_agg_scope.
                     with _sql_agg_scope():
                         hes, hk = _dec_sql_cond(buf, j + 2, end, syms)
-                    if len(hes) != 1 or hk >= end or buf[hk] != S.FD:
+                    hk = _clause_group_close(buf, hk, end)
+                    if len(hes) != 1 or hk is None:
                         raise Unsupported("SQL HAVING unresolved")
                     arm_having = hes[0]
-                    j = hk + 1
+                    j = hk
                 arms.append((all_flag, distinct, tbl_a, arm_cols, arm_star,
                              arm_where, arm_groups, arm_having,
                              arm_star_leading, arm_star_extra, arm_star_tail,
@@ -19706,6 +20359,8 @@ def _dec_statement(buf, syms):
         if t2 + 3 < end and buf[t2] == S.MEMBER and buf[t2 + 3] == 0xC7:
             star_lead_txt = _sym(syms, S.u16(buf, t2 + 1)) + ".*"
             t2 += 3
+        if t2 >= end or buf[t2] in (0xC6, 0xC3, 0xBC, 0xBF, 0xC0):
+            raise Unsupported("SQL SELECT without columns")     # `*` itself is a c7
         if t2 + 1 < end and buf[t2] == 0xC7 and buf[t2 + 1] == S.ARGJOIN:
             # r48-sqlproj: `SELECT *, <col> …` stores the star as c7 and the
             # rest of the projection behind an 07 separator. The same c7 opens
@@ -19945,6 +20600,7 @@ def _dec_statement(buf, syms):
         global _SQL_GROUP_NEW, _SQL_GH_SHARED
         _group_mark = len(_SYM_SEEN)
         _group_already = set(_SYM_SEEN)
+        _group_at = pos
         if pos < end and buf[pos] == S.SQLSEL_GROUP_MARK:
             pos += 1
             if pos >= end or buf[pos] != S.FC:
@@ -19978,6 +20634,7 @@ def _dec_statement(buf, syms):
         # clause behind it, so the statement lifted without its HAVING and
         # without its ORDER BY.
         having_expr = None
+        _having_mark = len(_SYM_SEEN)
         if pos < end and buf[pos] == S.SQLSEL_HAVING_MARK:
             if pos + 1 >= end or buf[pos + 1] != S.FC:
                 raise Unsupported("SQL HAVING unwrapped")
@@ -20048,7 +20705,16 @@ def _dec_statement(buf, syms):
             buf, _order_at, syms, _SYM_SEEN[_order_mark:])
         order_before_where = _order_written_first(
             _where_added, _where_already, _order_added, _order_already,
-            group_terms, having_expr, where_expr, order_terms)
+            group_terms, having_expr, where_expr, order_terms,
+            order_read=_SYM_SEEN[_order_mark:])
+        global _SQL_CLAUSE_NAMES
+        _SQL_CLAUSE_NAMES = [
+            _unspelled(syms, _without_spelled_earlier(
+                buf, _group_at, syms,
+                _introduced(part, _where_already, _SYM_TABLE_HI)))
+            for part in (_where_added, _SYM_SEEN[_group_mark:_having_mark],
+                         _SYM_SEEN[_having_mark:_order_mark],
+                         _SYM_SEEN[_order_mark:])]
         # r293-intoorder: the lowest name the ORDER BY introduces, None when it has none
         _order_new = min(_unspelled(syms, _introduced(_order_added, _order_already,
                                                      _SYM_TABLE_HI)), default=None)
@@ -20385,7 +21051,7 @@ def _dec_statement(buf, syms):
                     k += 2
                     if k < end and buf[k] == S.FD:
                         k += 1
-                    name = S.SET_SYSMENU_PAD_IDS.get(pid)
+                    name = _MENUS.sysmenu_pads.get(pid)
                     if name is None:
                         raise Unsupported(
                             "SET SYSMENU pad id 0x%02x unmeasured" % pid)
@@ -20469,6 +21135,29 @@ def _dec_statement(buf, syms):
             raise Unsupported("SET variant outside forced subset")
         # SET FUNCTION <key> TO [<expr>] — the key rides a bare fb string;
         # a quoted key is unmeasured and stays refused.
+        if sid == 0x1D and end >= 5 and buf[2] == S.FC:
+            # a key number, a quoted key or a parenthesised one is an expression
+            key, k = _fc_group(buf, 2, end, syms)
+            if k >= end or buf[k] != S.TO_MARK:
+                raise Unsupported("SET variant outside forced subset")
+            if k + 1 == end:
+                return SetStmt("SET FUNCTION %s TO" % _emit(key))
+            es, k = _fc_group(buf, k + 1, end, syms)
+            if k != end:
+                raise Unsupported("SET trailing bytes")
+            return SetStmt("SET FUNCTION %s TO %s" % (_emit(key), _emit(es)))
+        if sid == 0x26 and end >= 4 and buf[2] == 0x2C:
+            node, k, _closed = _dec_window_name_item(
+                buf, 3, end, syms, "SET variant outside forced subset")
+            if k != end:
+                raise Unsupported("SET trailing bytes")
+            return SetStmt("SET MESSAGE WINDOW %s" % _emit(node))
+        if sid == 0x26 and end >= 6 and buf[2] == S.TO_MARK and buf[3] == S.FC \
+                and buf[end - 1] in (0xBD, 0x58) and buf[end - 2] == S.FD:
+            node, k = _fc_group(buf, 3, end, syms)
+            if k + 1 == end:
+                return SetStmt("SET MESSAGE TO %s %s" % (
+                    _emit(node), "CENTER" if buf[k] == 0xBD else "LEFT"))
         if sid == 0x1D and end >= 6 and buf[2] == S.STR:
             n = S.u16(buf, 3)
             if 5 + n >= end or buf[5 + n] != S.TO_MARK:
@@ -20533,7 +21222,7 @@ def _dec_statement(buf, syms):
                         break
                     continue
                 break
-            if k != end:
+            if k != end or len(parts) == 1 and buf[end - 1] != S.ARGJOIN:
                 raise Unsupported("SET trailing bytes")
             return SetStmt("SET KEY TO RANGE %s" % ", ".join(parts))
         # SET TOPIC ID TO [<expr>] — the ID sub-key then the grouped value
@@ -20551,6 +21240,8 @@ def _dec_statement(buf, syms):
         if sid == 0x32 and end >= 3 and buf[2] == 0x2C:
             if end == 3:
                 return SetStmt("SET TALK WINDOW")
+            if end == 6 and buf[3] == S.SYM:
+                return SetStmt("SET TALK WINDOW %s" % _sym(syms, S.u16(buf, 4)))
             es, k, _u = dec_set_value(buf, 3, end, syms, sid=None)
             if k != end:
                 raise Unsupported("SET trailing bytes")
@@ -20821,7 +21512,9 @@ def _dec_statement(buf, syms):
             name = S.SET_IN_TAIL_TO_FIRST[buf[1]]
             alias, t = _dec_in_alias(buf, 4, end, syms)
             if t == end:
-                return SetStmt("SET %s TO IN %s" % (name, alias))
+                # behind KEY TO a bare IN reads as a name, or IN(...) as a call
+                return SetStmt("SET %s TO%s IN %s"
+                               % (name, "," if name == "KEY" else "", alias))
             if buf[t] != S.FC:
                 raise Unsupported("SET trailing bytes")
             ves, k = _dec_expr(buf, t + 1, end, syms, stop_bytes=_IF_COND_STOP)
@@ -21069,6 +21762,8 @@ def _dec_statement(buf, syms):
             # statement's last byte and the reader strips it. Reading that 03
             # as ALL loses the parentheses AND writes an fd that is not there.
             final_paren = end >= 1 and buf[end - 1] != S.FD
+        _CLAUSE_MARKS.clear()
+        _clause_mark("IN")
         if end >= 2 and buf[1] == 0x16:
             # REPLACE ... IN <alias> | IN (<expr>): measured clause-first layout
             # (VFPxWorkbookXLSX 'REPLACE c_cells.celldeleted WITH True IN
@@ -21100,20 +21795,16 @@ def _dec_statement(buf, syms):
                     raise Unsupported("REPLACE IN expression unresolved")
                 t = fd_pos + 1
                 # r298-replaceinstr: the 03 is the parenthesis the source wrote.
-                # `IN 'tbx'` and `IN "tbx"` store `fc fb|d9 <s> fd` with no 03,
-                # `IN ('tbx')` adds it (oracle round298_cells.json r01, r02, r04).
-                # A string with no 03 is written bare; anything else keeps the
-                # parentheses.
-                if not paren and isinstance(es2[0], Str):
-                    in_spec = ("", es2[0], "")
-                else:
-                    in_spec = ("(", es2[0], ")")
+                # `IN 'tbx'` stores `fc fb <s> fd` with no 03, `IN ('tbx')` adds
+                # it, and so do a call, a member and a sum (r355-replacein).
+                in_spec = ("(", es2[0], ")") if paren else ("", es2[0], "")
             else:
                 raise Unsupported("REPLACE IN clause unresolved")
             j = t
         else:
             j = 1
         pairs_mark = len(_SYM_SEEN)   # r308-forahead: the field list starts here
+        _clause_mark("FIELDS")
         additive_pairs: list[int] = []
         while True:
             lv, j = _dec_quoted_target(buf, j, end)
@@ -21259,6 +21950,7 @@ def _dec_statement(buf, syms):
                 # WITH expression already introduced ahead of FOR (oracle
                 # round319_cells e12).
                 before_cond = set(_SYM_SEEN)
+                _clause_mark("FOR")
                 with _sym_tap() as cond_tap:
                     fes, fk = _dec_expr(buf, k + 2, end, syms, stop_bytes=_IF_COND_STOP)
                 cond_lo = min((i for i in cond_tap.idx
@@ -21273,6 +21965,7 @@ def _dec_statement(buf, syms):
                     # r107-replace: WHILE behind FOR
                     # ('REPLACE f WITH 1 FOR c1 WHILE c2', measured; the
                     # reverse source order wires FOR-first too).
+                    _clause_mark("WHILE")
                     wes, wk = _dec_expr(buf, fk + 2, end, syms,
                                         stop_bytes=_IF_COND_STOP)
                     if len(wes) != 1:
@@ -21282,6 +21975,10 @@ def _dec_statement(buf, syms):
                     if wk != end:
                         raise Unsupported("REPLACE trailing bytes")
                     while_cond = wes[0]
+                    if strip_all:
+                        # r355-whileparen: ALL's 03 closes the field list, so
+                        # one behind the condition is its parenthesis
+                        while_cond, strip_all = Paren(while_cond), False
                     fk = wk
                 if fk != end:
                     raise Unsupported("REPLACE trailing bytes")
@@ -21341,6 +22038,7 @@ def _dec_statement(buf, syms):
             if buf[k] == 0x2B and k + 1 < end and buf[k + 1] == S.FC:
                 # r107-replace: bare trailing WHILE clause
                 # ('REPLACE f WITH 1 WHILE c', measured).
+                _clause_mark("WHILE")
                 wes, wk = _dec_expr(buf, k + 2, end, syms,
                                     stop_bytes=_IF_COND_STOP)
                 if len(wes) != 1:
@@ -21349,6 +22047,8 @@ def _dec_statement(buf, syms):
                     wk += 1
                 if wk != end:
                     raise Unsupported("REPLACE trailing bytes")
+                if strip_all:       # r355-whileparen
+                    wes[0], strip_all = Paren(wes[0]), False
                 return ReplaceStmt(pairs, all_scope=all_scope or strip_all,
                                    in_spec=in_spec,
                                    all_first=_replace_all_first(
@@ -21363,12 +22063,18 @@ def _dec_statement(buf, syms):
             if buf[k] == 0x1E and k + 1 < end and buf[k + 1] == S.FC:
                 # r107-replace: NEXT scope with its count, statement-final
                 # ('REPLACE f WITH 1 NEXT 1', round-47 measured).
+                _clause_mark("SCOPE")
                 nes, nk = _dec_expr(buf, k + 2, end, syms,
                                     stop_bytes=_IF_COND_STOP)
                 if len(nes) != 1:
                     raise Unsupported("REPLACE NEXT clause unresolved")
                 if nk < end and buf[nk] == S.FD:
                     nk += 1
+                if strip_all and nk == orig_end:
+                    # r355-whileparen: the 03 was the count's own value byte
+                    nk, strip_all = end, False
+                elif strip_all and nk == end:
+                    nes[0], strip_all = Paren(nes[0]), False
                 if nk != end:
                     raise Unsupported("REPLACE trailing bytes")
                 return ReplaceStmt(pairs, all_scope=all_scope or strip_all,
@@ -21424,6 +22130,17 @@ def _dec_statement(buf, syms):
         # the bank whole instead, so the hardening is measured away rather than
         # widened by guess.
         verb = "COUNT" if is_count else "SUM"
+        if not is_count and t < end and buf[t] == S.FC:
+            # SUM <expr>[, <expr>...] to the screen: no clause and no TO
+            shown = []
+            while True:
+                node, t = _fc_group(buf, t, end, syms)
+                shown.append(_emit(node))
+                if t == end:
+                    return CommandLine("SUM " + ", ".join(shown))
+                if buf[t] != S.ARGJOIN:
+                    raise Unsupported(shape)
+                t += 1
         if t < end and buf[t] == S.CALC_NOOPTIMIZE:
             raise Unsupported("%s NOOPTIMIZE clause unmeasured" % verb)
         if t < end and buf[t] in S.CALC_SCOPE_WORDS:
@@ -21651,7 +22368,7 @@ def _dec_statement(buf, syms):
             # 46 f9 05 ff 7f; iter. 41 banked the single-digit spelling).
             # 32768 and up the compiler refuses as an invalid table number,
             # so no wider digit count wires here.
-            return SelectStmt(str(S.u16(buf, 3)))
+            return SelectStmt("%0*d" % (buf[2], S.u16(buf, 3)))
         if buf[1] == S.FC:
             # SELECT (<expr>): memvar/path workarea (_reportlistener, iter. 43)
             es, k = _dec_expr(buf, 2, end, syms, stop_bytes=_IF_COND_STOP)
@@ -22044,6 +22761,8 @@ def _dec_statement(buf, syms):
         # alias to the three spellings the shared `16` mark carries and put the
         # scope words, NOOPTIMIZE and WHILE behind it in one walk.
         alias = None
+        _CLAUSE_MARKS.clear()
+        _clause_mark("IN")
         if t < end and buf[t] == S.GO_IN_CLAUSE:
             alias, t = _dec_in_alias(buf, t + 1, end, syms,
                                      refusal="DELETE trailing bytes")
@@ -22052,6 +22771,7 @@ def _dec_statement(buf, syms):
             nooptimize = True
             t += 1
         scope, count = None, None
+        _clause_mark("SCOPE")
         if t < end and buf[t] in S.DELETE_SCOPE_WORDS:
             scope = S.DELETE_SCOPE_WORDS[buf[t]]
             t += 1
@@ -22061,11 +22781,13 @@ def _dec_statement(buf, syms):
                 except Unsupported:
                     raise Unsupported("DELETE %s count unresolved" % scope)
         cond = while_cond = None
+        _clause_mark("FOR")
         if t + 2 < end and buf[t] == 0x13 and buf[t + 1] == S.FC:
             try:
                 cond, t = _fc_group(buf, t + 1, end, syms)
             except Unsupported:
                 raise Unsupported("DELETE FOR condition unresolved")
+        _clause_mark("WHILE")
         if t + 2 < end and buf[t] == S.DELETE_WHILE_MARK \
                 and buf[t + 1] == S.FC:
             try:
@@ -22082,10 +22804,10 @@ def _dec_statement(buf, syms):
             bracket = _delete_bracket_word(syms, cond)
         if alias is None and not nooptimize and while_cond is None \
                 and count is None and scope in (None, "ALL"):
-            if cond is not None:
+            if cond is not None and (scope is None or _SYM_TABLE_HI is None):
                 return DeleteFor(cond, all_scope=scope == "ALL",
                                  bracket_word=bracket)
-            if scope == "ALL":
+            if scope == "ALL" and cond is None:
                 return ("DELETE ALL",)
         if scope is None and count is None and cond is None \
                 and while_cond is None and not nooptimize and alias is None:
@@ -22343,6 +23065,9 @@ def _dec_statement(buf, syms):
         if sel == S.ON_SELECTOR_KEY_LABEL:
             # 31 17 32 fb<label> fb<handler>
             # 31 17 32 fc<literal>fd fb<handler> (r152-onkeylabel)
+            if t + 3 <= end and buf[t] == S.STR \
+                    and t + 3 + S.u16(buf, t + 1) == end:
+                return OnStmt("KEY", _payload_text(buf[t + 3:end]))
             if t >= end or buf[t] != S.ON_KEY_LABEL_MARK:
                 raise Unsupported("ON KEY LABEL form")
             t += 1
@@ -22352,13 +23077,9 @@ def _dec_statement(buf, syms):
                 # on the shipped path below. The inner mark carries the
                 # quote style the source wrote (fb single, d9 double) and
                 # _emit keeps it, so the re-emitted source recompiles to
-                # the same bytes. A non-literal group (explicit parens with
-                # the 03 postfix, a memvar reference, a compound Bin)
-                # compiles into this slot but no section holds one, so it
-                # stays a loud refusal of its own.
+                # the same bytes. A call or a parenthesised name rides the
+                # same group.
                 node, t = _fc_group(buf, t, end, syms)
-                if not isinstance(node, Str):
-                    raise Unsupported("ON KEY LABEL grouped label unmeasured")
                 label = _emit(node)
                 handler, t = _on_handler_text(buf, t, end)
                 return OnStmt("KEY LABEL", handler, label=label)
@@ -22420,10 +23141,10 @@ def _dec_statement(buf, syms):
                             return nm, pos + 2
                     raise Unsupported("ON SELECTION kind 0xbc unmeasured")
 
-                pad, t = _dec_pad_or_menu(t, S.MENU_PAD_IDS)
+                pad, t = _dec_pad_or_menu(t, _MENUS.pads)
                 if t >= end or buf[t] != S.ON_SELECTION_OF:
                     raise Unsupported("ON SELECTION kind 0xbc unmeasured")
-                menu, t = _dec_pad_or_menu(t + 1, S.MENU_POPUP_IDS)
+                menu, t = _dec_pad_or_menu(t + 1, _MENUS.popups)
                 handler, t = _on_handler_text(buf, t, end)
                 return OnStmt("SELECTION PAD", handler, popup=pad,
                               of_menu=menu)
@@ -22482,9 +23203,9 @@ def _dec_statement(buf, syms):
                 pad = _sym(syms, S.u16(buf, t + 1))
                 t += 3
             elif t + 2 <= end and buf[t] == S.MENU_BAR_ID_MARK and (
-                    buf[t + 1] in S.MENU_BAR_IDS
-                    or buf[t + 1] in S.MENU_POPUP_IDS):
-                pad = S.MENU_BAR_IDS.get(buf[t + 1]) or S.MENU_POPUP_IDS[buf[t + 1]]
+                    buf[t + 1] in _MENUS.bars
+                    or buf[t + 1] in _MENUS.popups):
+                pad = _MENUS.bars.get(buf[t + 1]) or _MENUS.popups[buf[t + 1]]
                 t += 2
             elif t < end and buf[t] == S.FC:
                 node, k = _fc_group(buf, t, end, syms)
@@ -22664,6 +23385,9 @@ def _dec_statement(buf, syms):
                 dq = buf[t + 1] == S.STR2
                 txt, t = _dec_str_arg(buf, t + 1, end)
                 tag = _emit(Str(txt, dq=dq))
+            elif buf[t + 1] == S.FC:
+                tag, t = _fc_group(buf, t + 1, end, syms)
+                tag = _emit(tag)
             else:
                 raise Unsupported("statement lead 0x26")
         else:
@@ -22970,9 +23694,8 @@ def _dec_statement(buf, syms):
             if t + 3 <= end and buf[t] == S.SYM:
                 col = _sym(syms, S.u16(buf, t + 1))
                 t += 3
-            elif column_word and t < end and buf[t] == S.FC:
-                col_e, t = _alt_fc(t, "ALTER TABLE column missing")
-                col = _emit(col_e)
+            elif column_word and t < end and buf[t] in (S.FC, S.STR, S.STR2):
+                col, t = _alt_name(t, "ALTER TABLE column missing")
             else:
                 raise Unsupported("ALTER TABLE column missing"
                                   if column_word
@@ -23066,15 +23789,22 @@ def _dec_statement(buf, syms):
                 null = True
                 cons.append("NULL")
                 t += 1
+            valued = []
             if t < end and buf[t] == 0x0E:
-                default, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
-                cons.append("DEFAULT %s" % _emit(default))
+                tap = _sym_tap()
+                with tap:
+                    default, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                valued.append((tap, "DEFAULT %s" % _emit(default)))
             if t < end and buf[t] == 0xCD:
-                ce, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
-                cons.append("CHECK %s" % _emit(ce))
-                if t < end and buf[t] == 0x10:
-                    ee, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
-                    cons.append("ERROR %s" % _emit(ee))
+                tap = _sym_tap()
+                with tap:
+                    ce, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                    text = "CHECK %s" % _emit(ce)
+                    if t < end and buf[t] == 0x10:
+                        ee, t = _alt_fc(t + 1, "ALTER TABLE trailing bytes")
+                        text += " ERROR %s" % _emit(ee)
+                valued.append((tap, text))
+            cons += _settled(valued, syms)
             if t < end and buf[t] == 0xD8:
                 t += 1
                 cons.append("AUTOINC")
@@ -23189,7 +23919,7 @@ def _dec_statement(buf, syms):
                 t += 1
                 continue
             if b == S.MODIFY_PROTECTED_MARK and not protected \
-                    and kind in S.MODIFY_NOENV_KINDS:
+                    and kind in S.MODIFY_NOENV_KINDS and kind != "FORM":
                 protected = True
                 t += 1
                 continue
@@ -23285,12 +24015,12 @@ def _dec_statement(buf, syms):
         for_cond = None
         while_cond = None
         in_alias = None
-        clause_tap = _sym_tap()
+        in_tap, scope_tap, for_tap, while_tap, item_tap = (_sym_tap() for _ in range(5))
         if t < end and buf[t] == S.CALC_IN_MARK:
             # r225-calcin: the shared `16` IN clause (r52-setin, r54-inalias)
             # ZAP, SKIP and the xbase DELETE already spend. Read inside the
             # clause tap: the frame carries IN first of the clause head.
-            with clause_tap:
+            with in_tap:
                 in_alias, t = _dec_in_alias(
                     buf, t + 1, end, syms,
                     refusal="CALCULATE IN clause unmeasured")
@@ -23303,7 +24033,7 @@ def _dec_statement(buf, syms):
             word = S.CALC_SCOPE_COUNTED[buf[t]]
             if t + 1 >= end or buf[t + 1] != S.FC:
                 raise Unsupported("CALCULATE scope count unwrapped")
-            with clause_tap:
+            with scope_tap:
                 ses, k = _dec_expr(buf, t + 2, end, syms,
                                    stop_bytes=_IF_COND_STOP)
             if len(ses) != 1 or k >= end or buf[k] != S.FD:
@@ -23311,7 +24041,7 @@ def _dec_statement(buf, syms):
             scope = (word, ses[0])
             t = k + 1
         if t + 1 < end and buf[t] == S.CALC_FOR_MARK and buf[t + 1] == S.FC:
-            with clause_tap:
+            with for_tap:
                 fes, k = _dec_expr(buf, t + 2, end, syms,
                                    stop_bytes=_IF_COND_STOP)
             if len(fes) != 1 or k >= end or buf[k] != S.FD:
@@ -23319,7 +24049,7 @@ def _dec_statement(buf, syms):
             for_cond = fes[0]
             t = k + 1
         if t + 1 < end and buf[t] == S.CALC_WHILE_MARK and buf[t + 1] == S.FC:
-            with clause_tap:
+            with while_tap:
                 wes, k = _dec_expr(buf, t + 2, end, syms,
                                    stop_bytes=_IF_COND_STOP)
             if len(wes) != 1 or k >= end or buf[k] != S.FD:
@@ -23358,8 +24088,9 @@ def _dec_statement(buf, syms):
             t += 1
             args = []
             while t < end and buf[t] == S.FC:
-                aes, ak = _dec_expr(buf, t + 1, end, syms,
-                                    stop_bytes=_IF_COND_STOP)
+                with item_tap:
+                    aes, ak = _dec_expr(buf, t + 1, end, syms,
+                                        stop_bytes=_IF_COND_STOP)
                 if len(aes) != 1:
                     raise Unsupported("CALCULATE item expression unresolved")
                 ak += 1 if ak < end and buf[ak] == S.FD else 0
@@ -23391,15 +24122,17 @@ def _dec_statement(buf, syms):
         # r49-clauseorder under a third lead: the frame stores the clauses ahead
         # of the TO section whatever order the source wrote, and the symbol
         # table keeps the source's. When neither side introduces a name the
-        # table cannot tell, and the documented order (clauses, then TO) is the
-        # canonical emission — a tie interns the same table either way.
-        cf = clause_tap.first_new()
-        tf = to_tap.first_new()
-        clause_first = True if (cf is None or tf is None) else cf < tf
+        # table cannot tell, and the documented order (clauses, then TO, then
+        # IN) is the canonical emission.
+        clause_entries = {}
+        for key, tap in (("ITEMS", item_tap), ("SCOPE", scope_tap), ("FOR", for_tap),
+                         ("WHILE", while_tap), ("TO", to_tap), ("IN", in_tap)):
+            clause_entries[key] = frozenset(
+                i for i in tap.idx if _SYM_TABLE_HI is not None and i > _SYM_TABLE_HI)
         return CalculateStmt(targets, items, scope=scope, for_cond=for_cond,
                              while_cond=while_cond, in_alias=in_alias,
                              to_array=to_array,
-                             clause_first=clause_first)
+                             clause_entries=clause_entries)
     if lead == 0x3F:
         # REPORT FORM <form> [clauses…]: CMD_SWEEP.md bound row
         # ('REPORT FORM rpt1'); the clause bank is r69-bank, read in wire
@@ -23818,17 +24551,7 @@ def _dec_statement(buf, syms):
             line += " FIELDS " + ", ".join(fields)
         return CommandLine(line)
     if lead == S.TOTAL_LEAD:
-        # r50-leadsweep: `TOTAL ON <field> TO <file>` — the same 20 ON mark
-        # INDEX ON and SORT ON carry, with the key in a group of its own.
-        if end > 2 and buf[1] == S.ON_MARK and buf[2] == S.FC:
-            es, t = _dec_expr(buf, 3, end, syms, stop_bytes=_IF_COND_STOP)
-            if len(es) == 1 and t < end and buf[t] == S.FD:
-                t += 1
-                if t < end and buf[t] == S.TO_MARK:
-                    target, t = _r50_operand(buf, t + 1, end, syms, "TOTAL TO")
-                    if t == end:
-                        return CommandLine("TOTAL ON %s TO %s"
-                                           % (_emit(es[0]), target))
+        # foxlift.commands reads TOTAL whole: its clauses follow the symbol numbering.
         raise Unsupported("statement lead 0x4e")
     if lead == S.MENU_LEAD:
         # r50-leadsweep: `MENU BAR <array>, <n>` — the same 06 BAR mark DEFINE
@@ -24464,8 +25187,50 @@ def _restore_jump_high_byte(st):
     return st
 
 
+_DEEP_RECURSION = 20_000
+_DEEP_STACK_BYTES = 256 * 1024 * 1024
+
+
+def _with_deep_stack(work):
+    """Run ``work`` on a stack deep enough for an expression of several thousand terms.
+
+    A chain `a + b + c ...` nests one node per term, so printing it recurses once per term.
+    The depth stays bounded: input past it is refused like any other unreadable statement."""
+    result = []
+
+    def run():
+        try:
+            result.append((work(), None))
+        except RecursionError:
+            result.append((None, Unsupported("statement nesting exceeds recursion budget")))
+        except BaseException as e:      # handed to the calling thread
+            result.append((None, e))
+
+    limit, size = _sys.getrecursionlimit(), _threading.stack_size(_DEEP_STACK_BYTES)
+    try:
+        _sys.setrecursionlimit(max(limit, _DEEP_RECURSION))
+        thread = _threading.Thread(target=run)
+        thread.start()
+        thread.join()
+    finally:
+        _threading.stack_size(size)
+        _sys.setrecursionlimit(limit)
+    value, error = result[0]
+    if error is not None:
+        raise error
+    return value
+
+
 def lift_section(sec, syms_override=None, keep_marks=False):
-    """Lift one Section into canonical source lines; raises Unsupported outside the slice.
+    """Lift one Section into canonical source lines; raises Unsupported outside the slice."""
+    try:
+        return _lift_section(sec, syms_override, keep_marks)
+    except RecursionError:
+        return _with_deep_stack(lambda: _lift_section(sec, syms_override, keep_marks))
+
+
+def _lift_section(sec, syms_override, keep_marks):
+    """The walk behind lift_section.
 
     ``syms_override`` replaces the section's own symbol table (module-wide fallback for
     multi-section records where per-section tables are incomplete).
@@ -24481,16 +25246,19 @@ def lift_section(sec, syms_override=None, keep_marks=False):
     # model the dominant u16 layout.
     code_base = sec.offset + (PROLOGUE_U32 if getattr(sec, "framing", "u16") == "u32"
                               else PROLOGUE_U16)
+    for st in sec.statements:
+        if getattr(st, "refusal", None):
+            raise Unsupported(st.refusal)
     eff = syms_override if syms_override is not None else sec.symbols
-    # The DEFINE BAR system-menu table has one historical variant whose two
-    # colliding ids can only be told apart by their siblings in the SAME method
-    # (round-40 lane E, _menu_bar_shifted_section). Module state for the same
-    # reason dec_statement uses it: the reader sits deep under the walk and
-    # statement decoding is single-threaded and never nested.
-    global _MENU_SHIFTED_BLOCK, _PAYLOAD_CODEC, _PAYLOAD_PRESERVE_RAW
-    global _SYM_TABLE_HI, _SYM_SPELLED
+    # The menu numbers are module state for the same reason dec_statement uses it:
+    # the reader sits deep under the walk and statement decoding is
+    # single-threaded and never nested.
+    global _MENUS, _PAYLOAD_CODEC, _PAYLOAD_PRESERVE_RAW
+    global _SYM_TABLE_HI, _SYM_SPELLED, _DECIMAL_LITERALS
+    prev_decimal = _DECIMAL_LITERALS
+    _DECIMAL_LITERALS = getattr(sec, "decimal_literals", False)
     global _SQL_DISTINCT_N, _SQL_DISTINCT_NAMES, _SQL_COUNT_ABBR, _SYM_CLAIMED
-    outer = _MENU_SHIFTED_BLOCK
+    outer = _MENUS
     prev_codec = _PAYLOAD_CODEC
     prev_preserve = _PAYLOAD_PRESERVE_RAW
     prev_hi = _SYM_TABLE_HI
@@ -24499,7 +25267,7 @@ def lift_section(sec, syms_override=None, keep_marks=False):
     prev_distinct = _SQL_DISTINCT_N
     prev_names = _SQL_DISTINCT_NAMES
     prev_count = _SQL_COUNT_ABBR
-    _MENU_SHIFTED_BLOCK = _menu_bar_shifted_section(sec.statements)
+    _MENUS = _system_menus(sec)
     _PAYLOAD_CODEC = getattr(sec, "codec", None) or "latin1"
     _PAYLOAD_PRESERVE_RAW = bool(getattr(sec, "preserve_raw", False))
     # r49-clauseorder: the walk runs in source order, so "used by an earlier
@@ -24535,10 +25303,31 @@ def lift_section(sec, syms_override=None, keep_marks=False):
             _SQL_DISTINCT_N = 0
             _SQL_DISTINCT_NAMES = _sql_distinct_names(sec.statements, eff)
         stmts = [_restore_jump_high_byte(st) for st in sec.statements]
-        out, _ = _walk_block(stmts, 0, len(stmts), eff, code_base=code_base)
+        try:
+            out, _ = _walk_block(stmts, 0, len(stmts), eff, code_base=code_base)
+        except Unsupported as refusal:
+            # a macro in a block's clause or closing line leaves no mark of its own,
+            # statements may stand between DO CASE and its first CASE, and the
+            # compiler stores a program whose blocks do not pair
+            from foxlift import frames
+            unpaired = frames.unpaired(stmts, code_base)
+            if not unpaired and not any(st.text is not None for st in stmts) \
+                    and str(refusal) not in ("unexpected statement inside DO CASE",
+                                             "CASE clause after OTHERWISE"):
+                raise
+            _SYM_TABLE_HI = -1
+            _SYM_SPELLED = set()
+            _SYM_CLAIMED = set()
+            _SQL_DISTINCT_N = 0
+            try:
+                out = frames.walk(stmts, eff, code_base, unpaired)
+            except Unsupported:
+                out = None
+            if out is None:
+                raise
     finally:
         _SQL_DISTINCT_PLAN = prev_plan
-        _MENU_SHIFTED_BLOCK = outer
+        _MENUS = outer
         _PAYLOAD_CODEC = prev_codec
         _PAYLOAD_PRESERVE_RAW = prev_preserve
         _SYM_TABLE_HI = prev_hi
@@ -24547,6 +25336,7 @@ def lift_section(sec, syms_override=None, keep_marks=False):
         _SQL_DISTINCT_N = prev_distinct
         _SQL_DISTINCT_NAMES = prev_names
         _SQL_COUNT_ABBR = prev_count
+        _DECIMAL_LITERALS = prev_decimal
     return out if keep_marks else _strip_verbatim_marks(out)
 
 
@@ -25240,6 +26030,26 @@ def _place_lineno(lines, mod):
     raise first
 
 
+def _procedure_lines(name, sec, prefix=""):
+    """One section as `PROCEDURE <name>` ... `ENDPROC`.
+
+    r355-arrayparam: a parameter with empty dimensions (`qa[]`, `qa()`, stored
+    `fc db fd`) compiles only in the header's own list; an LPARAMETERS line
+    refuses it (oracle: "Invalid subscript reference"). The two forms store one
+    frame, so only a list with such a parameter moves into the header."""
+    body = [ln for ln in lift_section(sec, keep_marks=True)
+            if _blank_or_payload(ln)]
+    header = "%sPROCEDURE %s" % (prefix, name)
+    first = (sec.statements[0].stream or b"") if sec.statements else b""
+    if first[:1] == bytes([S.LPARAMS]) and _EMPTY_DIMS in first \
+            and body[0].startswith("LPARAMETERS "):
+        header += "(%s)" % body.pop(0)[len("LPARAMETERS "):]
+    return [header] + body + ["ENDPROC"]
+
+
+_EMPTY_DIMS = bytes([S.FC, 0xDB, S.FD])
+
+
 def lift_program(mod):
     """Lift every section of a parsed module into one source.
 
@@ -25333,10 +26143,7 @@ def lift_program(mod):
         for sec in main:
             out.extend(lift_section(sec))
         for sec, name in zip(named, procs):
-            out.append("PROCEDURE %s" % name)
-            out.extend(ln for ln in lift_section(sec, keep_marks=True)
-                       if _blank_or_payload(ln))
-            out.append("ENDPROC")
+            out.extend(_procedure_lines(name, sec))
         if not out:
             for si, sec in enumerate(mod.sections):
                 out.append("* --- section %d%s ---" % (
@@ -25460,13 +26267,9 @@ def lift_program(mod):
                          if _blank_or_payload(ln)]
 
         def _emit_proc(pi, psec):
-            body = [ln for ln in lift_section(psec, keep_marks=True)
-                    if _blank_or_payload(ln)]
             name = methods[pi] if pi < len(methods) else ("_m%d" % (pi + 1))
             prefix = (vis[pi] + " ") if pi < len(vis) and vis[pi] else ""
-            out.append("%sPROCEDURE %s" % (prefix, name))
-            out.extend(body)
-            out.append("ENDPROC")
+            out.extend(_procedure_lines(name, psec, prefix))
 
         # r301-classinitorder: a class body may interleave PEM assignments and
         # member methods; the class-init records them in source order (54 for a
@@ -25515,10 +26318,7 @@ def lift_program(mod):
                     out.extend(blocks[done])
                     done += 1
                 continue
-            out.append("PROCEDURE %s" % name)
-            out.extend(ln for ln in lift_section(psec, keep_marks=True)
-                       if _blank_or_payload(ln))
-            out.append("ENDPROC")
+            out.extend(_procedure_lines(name, psec))
         for block in blocks[done:]:
             out.extend(block)
     if leftover_procs:
@@ -25543,14 +26343,10 @@ def lift_program(mod):
                     if n not in used
                 ]
         for pi, psec in enumerate(leftover_procs):
-            body = [ln for ln in lift_section(psec, keep_marks=True)
-                    if _blank_or_payload(ln)]
             name = (free_by_off.get(psec.offset)
                     or (extra_names[pi] if pi < len(extra_names) else
                         ("_m%d" % (pi + 1))))
-            out.append("PROCEDURE %s" % name)
-            out.extend(body)
-            out.append("ENDPROC")
+            out.extend(_procedure_lines(name, psec))
     return _place_lineno(_strip_verbatim_marks(out), mod)
 
 
@@ -25800,6 +26596,21 @@ def _walk_block(stmts, i, stop, syms, stops=frozenset(), code_base=None,
             # therefore pairs a framed verbatim opener with whichever block
             # sentinel its own jump target lands on, and that target check is
             # what keeps a real orphan sentinel a hard error.
+            close = next((k for k in range(i + 1, stop)
+                          if stmts[k].offset - code_base == s.jump_rel), None)
+            if close is not None and stmts[close].text is not None \
+                    and stmts[close].jump_rel is None:
+                # `ENDSCAN FOR &cond`: the closing line carries a macro of its own, so
+                # it is stored verbatim too and only the jump target identifies it.
+                v_ast.body, j = _walk_block(stmts, i + 1, stop, syms,
+                                            code_base=code_base,
+                                            stop_rel=s.jump_rel)
+                line = stmts[close]
+                v_ast.closer = _payload_text(line.raw_text) \
+                    if line.raw_text is not None else line.text
+                out.extend(_emit_line(v_ast).split("\n"))
+                i = j + 1
+                continue
             body, j = _walk_block(stmts, i + 1, stop, syms,
                                   stops=_VERBATIM_BLOCK_CLOSERS,
                                   code_base=code_base)
@@ -25863,6 +26674,8 @@ def _walk_block(stmts, i, stop, syms, stops=frozenset(), code_base=None,
                 if sj.text is None and sj.stream == bytes([S.ENDTEXT_LEAD]):
                     break
                 b = sj.stream if sj.text is None else b""
+                if b[:1] == bytes([S.STR]) and getattr(sj, "declared", 0) == len(b) + 4:
+                    b += b"\xfd"        # a line's own last byte, not a group closer
                 if len(b) < 3 or b[0] != S.STR \
                         or 3 + int.from_bytes(b[1:3], "little") != len(b):
                     raise Unsupported("non-verbatim statement inside TEXT frame")
@@ -26308,6 +27121,13 @@ def _emit_bracket_lead(cond) -> str:
     return "[" + lead.text + "]" + text[len(_emit(lead)):]
 
 
+def _delimiter_text(text):
+    """DELIMITED's character. `WITH ''` and `WITH [']` both store other bytes."""
+    if text in ("", "'"):
+        return '"%s"' % text
+    return _emit_vfp_string(text, False)
+
+
 def _emit_vfp_string(text, dq):
     """VFP string literal. r44-codepage (vmlock r44-codepage):
 
@@ -26456,14 +27276,19 @@ def _emit_own_flag_arg(node):
     c22/c28). OBJNUM flags its first argument as a plain or m. name
     (round309_cells b01-b05). The '@' spelling of that flag is rejected
     (round307_cells i03, l16-l18; round309_cells b06-b09), so the flag renders
-    without '@' for these builtins.
+    without '@' for these builtins. An array element flags its name, `18 f6`,
+    under OBJNUM alone.
     """
+    if isinstance(node, ByrefCall):
+        return _emit(node)[1:]
     if isinstance(node, ByrefMemvarRef):
         return "m." + node.name
     if isinstance(node, ByrefSym):
         return node.name
     if isinstance(node, ByrefMemberPath):
         return ".".join(node.names)
+    if isinstance(node, ByrefCall):
+        return _emit(Call(node.func, node.args))    # OBJNUM(a[1 + b]) wires 18 f6 <a>
     return _emit(node)
 
 
@@ -26533,6 +27358,8 @@ def _emit(node):
         if w == dec:
             return node.spelling
         if v >= 0:
+            if _DECIMAL_LITERALS and w > dec:
+                return "%0*d" % (w, v)
             if w == 5 and len("%x" % v) <= 4:
                 return "0x%04x" % v
             if w == len("%x" % v) + 1:
@@ -26651,13 +27478,33 @@ def _emit(node):
                             return "10^%d" % k10
                         if k10 % 2 == 1:
                             return "(-10)^%d" % k10
+                    if not _token_reads_as("%r" % v, v):
+                        raise Unsupported("decimal literal without a spelling that reads back")
                     return "%r^1" % v if v > 0 else "(%r)^1" % v
             if (not node.marked and node.width == 11 and node.decimals == 0
                     and _math.isfinite(v) and v <= -(2 ** 53)):
                 k10 = round(_math.log10(-v))
                 if 16 <= k10 <= 308 and -v == float("1e%d" % k10):
                     return "-(10^%d)" % k10
-            return node.spelling
+            token = None if node.marked else _negated_token(node, v) if v < 0 else \
+                _exponent_token(node.width, node.decimals, v)
+            if token is not None:
+                return token
+            token = node.spelling
+            if not _token_reads_as(token, v):
+                mantissa, exponent = ("%.16e" % v).split("e")
+                exponent = "e%d" % int(exponent)
+                near = v > 0 and (_neighbour_token(mantissa, v, exponent) if "e" in token
+                                  else v < 1e6 and _neighbour_token("%.18f" % v, v))
+                token = near and near + (exponent if "e" in token else "")
+            token = token or _negated_token(node, v)
+            # the mark is a written parenthesis, or a constant the compiler folded
+            return "(%s)" % token if node.marked and "e" in token else token
+        if not _token_reads_as(s, v):
+            s = v > 0 and (_exponent_token(node.width, node.decimals, v)
+                           or _neighbour_token(s, v)
+                           or node.decimals == 18 and _long_fraction_token(node.width, v))
+            s = s or _negated_token(node, v)
         return "(%s)" % s if node.marked else s
     if isinstance(node, ByrefMemberPath):
         return "@" + ".".join(node.names)
@@ -26731,6 +27578,8 @@ def _emit(node):
             return "{}"
         return "{^%04d-%02d-%02d}" % node.ymd
     if isinstance(node, DateTimeLit):
+        if node.ymd is None and node.hms is not None:
+            return "{  /  /  ,%02d:%02d:%02d}" % node.hms
         if node.ymd is None:
             return "{/:}"
         # The explicit time is what keeps the e6 opcode on recompile — midnight
@@ -26985,7 +27834,17 @@ def _dim_declarator(name, dims, bracket, as_type=None):
     return txt
 
 
+def _emit_replace_pairs(ast) -> str:
+    add_idxs = getattr(ast, "additive_pairs", ())
+    return ", ".join(
+        "%s WITH %s%s" % (_emit(lv), _emit(e),
+                          " ADDITIVE" if idx in add_idxs else "")
+        for idx, (lv, e) in enumerate(ast.pairs))
+
+
 def _emit_line(ast):
+    if getattr(ast, "clause_order", None) is not None:
+        return _clause_order.text_of(*ast.clause_order)
     if isinstance(ast, Verbatim):
         if ast.jump_rel is None:
             return ast.text
@@ -27057,7 +27916,9 @@ def _emit_line(ast):
             # behind the TITLE/IN groups. The COLOR SCHEME group stays ahead of
             # the attribute words exactly as round-24 m1/m4 established.
             if ast.in_window is not None:
-                txt += " IN WINDOW " + _emit(ast.in_window)
+                parent = _emit(ast.in_window)
+                txt += (" IN " if parent.upper() in ("DESKTOP", "MACDESKTOP")
+                        else " IN WINDOW ") + parent
             if ast.font:
                 txt += " FONT " + ", ".join(_emit(e) for e in ast.font)
             if ast.style is not None:
@@ -27448,17 +28309,7 @@ def _emit_line(ast):
         return (f"SELECT * FROM {ast.table}{w}{o} INTO CURSOR {ast.cursor}{rw}")
     if isinstance(ast, ReplaceStmt):
         add_idxs = getattr(ast, "additive_pairs", ())
-        if add_idxs:
-            body = ", ".join(
-                "%s WITH %s%s" % (
-                    _emit(lv), _emit(e),
-                    " ADDITIVE" if idx in add_idxs else "",
-                )
-                for idx, (lv, e) in enumerate(ast.pairs)
-            )
-        else:
-            body = ", ".join("%s WITH %s" % (_emit(lv), _emit(e))
-                             for lv, e in ast.pairs)
+        body = _emit_replace_pairs(ast)
         # r49-clauseorder / r282-replacescope: a scope word the table places
         # ahead of the field list is printed there. The clauses after the
         # fields keep their order; the one the table says was written first
@@ -27491,6 +28342,8 @@ def _emit_line(ast):
                 ("NOOPTIMIZE", ast.nooptimize)) if on]
             if first == "IN":
                 return text + _replace_tail(ast) + "".join(" " + w for w in behind)
+            if first not in behind:
+                raise Unsupported("REPLACE clause order unresolved")
             behind.remove(first)
             return (text + " " + first + "".join(" " + w for w in behind)
                     + _replace_tail(ast))
@@ -27640,7 +28493,7 @@ def _emit_line(ast):
             return "CATCH TO %s WHEN %s" % (ast.var, _emit(ast.cond))
         if ast.cond is not None:
             return "CATCH WHEN " + _emit(ast.cond)
-        return "CATCH"
+        return "CATCH" if ast.var is None else "CATCH TO " + ast.var
     if isinstance(ast, SetStmt):
         return ast.text
     if isinstance(ast, ExternalStmt):
@@ -27809,13 +28662,12 @@ def _emit_line(ast):
             # anchored clauses sorted by earliest newly-introduced symbol index
             # so reordered VALID/WHEN/MESSAGE/ERROR/OPEN WINDOW match the
             # original symbol table.
+            from foxlift import commands
             anchored = [c for c in clauses if c[0] is not None]
-            if len(anchored) >= 2 and [c[0] for c in anchored] != sorted(c[0] for c in anchored):
-                unanchored = [c[1] for c in clauses if c[0] is None]
-                ordered = unanchored + [c[1] for c in sorted(anchored, key=lambda c: c[0])]
-            else:
-                ordered = [c[1] for c in clauses]
-            for piece in ordered:
+            if [min(c[0]) for c in anchored] != sorted(min(c[0]) for c in anchored):
+                clauses = ([c for c in clauses if c[0] is None]
+                           + sorted(anchored, key=lambda c: min(c[0])))
+            for piece in commands.settled(clauses):
                 txt += " " + piece
         if ast.color is not None and not (ast.say is not None and has_get_color):
             txt += " " + _emit_at_color(ast.color)
@@ -27859,7 +28711,7 @@ def _emit_line(ast):
         head = "SCAN"
         if getattr(ast, "nooptimize", False):
             # the wire stores 0x30 first whatever position the source wrote it in
-            head += " NOOPTIMIZE"
+            head += " " + ast.nooptimize
         if ast.scan_all:
             head += " ALL"
         elif getattr(ast, "scope_word", ""):
@@ -27874,7 +28726,7 @@ def _emit_line(ast):
                 head += " FOR " + _emit(ast.cond)
             if getattr(ast, "while_cond", None) is not None:
                 head += " WHILE " + _emit(ast.while_cond)
-        lines = [head]
+        lines = [ast.head or head]
         lines += _indent(getattr(ast, "body", []))
         lines.append("ENDSCAN")
         return "\n".join(lines)
@@ -28089,11 +28941,17 @@ def _emit_line(ast):
             out += ", " + _emit(ast.level)
         if ast.prompt is not None:
             out += " PROMPT " + _emit(ast.prompt)
+        if ast.read_level is not None:
+            out += " LEVEL " + _emit(ast.read_level)
         if ast.flag:
             out += " " + ast.flag
         return out
     if isinstance(ast, ShowGetsStmt):
-        return "SHOW GETS" + (" OFF" if ast.off else "")
+        return ("SHOW GETS"
+                + ("" if ast.level is None else " LEVEL " + _emit(ast.level))
+                + (" " + ast.flag if ast.flag else "")
+                + ("" if ast.window is None else " WINDOW " + _emit(ast.window))
+                + (" OFF" if ast.off else ""))
     if isinstance(ast, ShowMenuStmt):
         return "%s MENU %s" % (ast.verb, ast.target)
     if isinstance(ast, ShowObjectStmt):
@@ -28170,7 +29028,9 @@ def _emit_line(ast):
             return out
         # measured spellings differ: plain TO under a clause byte (foxcharts
         # L3306/L3310), TO FILE on the bare form (VFPxWorkbookXLSX L516 family)
-        out += " TO" + ("" if ast.clause is not None else " FILE")
+        # behind a LIKE skeleton a plain `TO (f)` compiles as part of the skeleton
+        out += " TO" + ("" if ast.clause is not None and ast.like_pattern is None
+                        else " FILE")
         # r224-liststruct: a bare TO file is the author's own unquoted
         # wording (quoting it recompiles to the fc-grouped frame instead,
         # the r47-appendfrom precedent)
@@ -28214,14 +29074,15 @@ def _emit_line(ast):
                 elif ast.delimited[0] == "BLANK":
                     out += " WITH BLANK"
                 elif ast.delimited[0] == "DELIMITER":
-                    out += " WITH " + _emit_vfp_string(ast.delimited[1], False)
+                    out += " WITH " + _delimiter_text(ast.delimited[1])
                 elif ast.delimited[0] == "DELIMITER_CHARACTER":
-                    out += " WITH %s WITH CHARACTER %s" % (
-                        _emit_vfp_string(ast.delimited[1], False),
-                        _emit_vfp_string(ast.delimited[2], False),
-                    )
+                    out += " WITH %s WITH CHARACTER %s" % tuple(
+                        map(_delimiter_text, ast.delimited[1:]))
+                elif ast.delimited[0] == "CHARACTER_DELIMITER":
+                    out += " WITH CHARACTER %s WITH %s" % tuple(
+                        map(_delimiter_text, ast.delimited[1:]))
                 else:
-                    out += " WITH CHARACTER " + _emit_vfp_string(ast.delimited[1], False)
+                    out += " WITH CHARACTER " + _delimiter_text(ast.delimited[1])
         if ast.sheet is not None:
             out += " SHEET " + ast.sheet                     # r286-appendtail
         if ast.codepage is not None:
@@ -28301,9 +29162,15 @@ def _emit_line(ast):
                 if ast.delimited[0] in ("TAB", "BLANK"):
                     out += " WITH " + ast.delimited[0]
                 elif ast.delimited[0] == "CHARACTER":
-                    out += " WITH CHARACTER '%s'" % ast.delimited[1]
+                    out += " WITH CHARACTER " + _delimiter_text(ast.delimited[1])
+                elif ast.delimited[0] == "CHARACTER_WITH":
+                    out += " WITH CHARACTER %s WITH %s" % tuple(
+                        map(_delimiter_text, ast.delimited[1:]))
+                elif ast.delimited[0] == "WITH_CHARACTER":
+                    out += " WITH %s WITH CHARACTER %s" % tuple(
+                        map(_delimiter_text, ast.delimited[1:]))
                 else:
-                    out += " WITH '%s'" % ast.delimited[1]
+                    out += " WITH " + _delimiter_text(ast.delimited[1])
         if ast.codepage is not None:
             out += " AS " + _emit(ast.codepage)
         if ast.cdx:
@@ -28335,7 +29202,8 @@ def _emit_line(ast):
         lines.append("ENDDO")
         return "\n".join(lines)
     if isinstance(ast, DoStmt):
-        prog = _emit(ast.prog) if not isinstance(ast.prog, str) else ast.prog
+        prog = ast.prog if isinstance(ast.prog, str) else \
+            _do_name_expression(_emit(ast.prog), False)
         line = ("DO FORM %s" if ast.form else "DO %s") % prog
         if ast.with_before_in and ast.args:
             line += " WITH " + ", ".join(_emit(a) for a in ast.args)
@@ -28345,7 +29213,7 @@ def _emit_line(ast):
             elif isinstance(ast.in_target, str):
                 line += " IN " + ast.in_target
             else:
-                line += " IN " + _emit(ast.in_target)
+                line += " IN " + _do_name_expression(_emit(ast.in_target), True)
         parts = []
         if ast.to_target is not None and not ast.with_first:
             parts.append(" TO " + _emit(ast.to_target))
@@ -28532,10 +29400,6 @@ def _emit_line(ast):
                            else _emit(ast.target))
         if getattr(ast, "of_file", None) is not None:
             text += " OF " + ast.of_file
-        if getattr(ast, "method", None) is not None:
-            # r76-modify: METHOD's optional DEFINITION leaves no trace on the
-            # wire, so the shorter spelling is the one that round-trips.
-            text += " METHOD " + ast.method
         if getattr(ast, "remote", False):
             text += " REMOTE"
         if ast.noedit:
@@ -28554,8 +29418,8 @@ def _emit_line(ast):
         if getattr(ast, "window", None) is not None:
             text += " WINDOW " + ast.window
         if getattr(ast, "in_window", None) is not None:
-            text += (" IN SCREEN" if ast.in_window.upper() == "SCREEN"
-                     else " IN WINDOW " + ast.in_window)
+            text += (" IN " + ast.in_window.upper()
+                     if ast.in_window.upper() in ("SCREEN", "DESKTOP", "MACDESKTOP") else " IN WINDOW " + ast.in_window)
         if getattr(ast, "same", False):
             text += " SAME"
         if getattr(ast, "nomenu", False):
@@ -28564,31 +29428,32 @@ def _emit_line(ast):
             text += " SAVE"
         if getattr(ast, "protected", False):
             text += " PROTECTED"
+        if getattr(ast, "method", None) is not None:
+            # METHOD drops every word behind it, so it closes the line. Its optional
+            # DEFINITION leaves no trace on the wire.
+            text += " METHOD " + ast.method
         return text
     if isinstance(ast, CalculateStmt):
         items = ", ".join("%s(%s)" % (fn, ", ".join(_emit(a) for a in args))
                           for fn, args in ast.items)
-        clause = ""
-        scope = getattr(ast, "scope", None)
-        if scope is not None:
-            word, count = scope
-            clause += " " + word + ("" if count is None
-                                    else " " + _emit(count))
-        if getattr(ast, "for_cond", None) is not None:
-            clause += " FOR " + _emit(ast.for_cond)
-        if getattr(ast, "while_cond", None) is not None:
-            clause += " WHILE " + _emit(ast.while_cond)
-        to = ""
+        from foxlift import commands
+        clauses = [("ITEMS", items)]
+        if ast.scope is not None:
+            word, count = ast.scope
+            clauses.append(("SCOPE", word + ("" if count is None
+                                             else " " + _emit(count))))
+        if ast.for_cond is not None:
+            clauses.append(("FOR", "FOR " + _emit(ast.for_cond)))
+        if ast.while_cond is not None:
+            clauses.append(("WHILE", "WHILE " + _emit(ast.while_cond)))
         if ast.targets:
-            to = " TO %s%s" % ("ARRAY " if getattr(ast, "to_array", False)
-                               else "",
-                               ", ".join(_emit(t) for t in ast.targets))
-        in_clause = ""
-        if getattr(ast, "in_alias", None) is not None:
-            in_clause = " IN %s" % ast.in_alias
-        if getattr(ast, "clause_first", True):
-            return "CALCULATE %s%s%s%s" % (items, clause, to, in_clause)
-        return "CALCULATE %s%s%s%s" % (items, to, clause, in_clause)
+            clauses.append(("TO", "TO %s%s" % ("ARRAY " if ast.to_array else "",
+                                               ", ".join(_emit(t) for t in ast.targets))))
+        if ast.in_alias is not None:
+            clauses.append(("IN", "IN %s" % ast.in_alias))
+        entries = ast.clause_entries or {}
+        return " ".join(["CALCULATE"] + commands.settled(
+            [(entries.get(k), text) for k, text in clauses]))
     if isinstance(ast, ReportFormStmt):
         form = ast.form if isinstance(ast.form, str) else _emit(ast.form)
         text = "REPORT FORM %s" % form
@@ -28597,7 +29462,10 @@ def _emit_line(ast):
     if isinstance(ast, LabelFormStmt):
         form = ast.form if isinstance(ast.form, str) else _emit(ast.form)
         text = "LABEL FORM %s" % form
-        parts = _emit_report_clauses(ast.clauses)
+        # ce is SUMMARY under REPORT FORM and SAMPLE under LABEL FORM
+        parts = _emit_report_clauses(
+            [(k, "SAMPLE" if k == "flag" and v == "SUMMARY" else v)
+             for k, v in ast.clauses])
         return text + "".join(parts)
     if isinstance(ast, RemoveTableStmt):
         return "REMOVE TABLE %s%s%s" % (

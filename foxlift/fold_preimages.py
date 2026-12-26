@@ -464,6 +464,11 @@ def _synthesize_rational_fold(
         if bits_of(-direct_dec if neg else direct_dec) == want_bits:
             return None
     frac = Fraction(mag).limit_denominator(100_000)
+    if decimals == 0 and float(frac) != mag:
+        # `389/8388608` (r355-decimaldiv): small quotients need a longer divisor
+        frac = Fraction(mag).limit_denominator(10_000_000)
+        if float(frac) != mag:
+            frac = Fraction(mag).limit_denominator(100_000)
     p, q = frac.numerator, frac.denominator
     if q < 2 or p >= (1 << 53):
         return None
@@ -563,12 +568,19 @@ def _synthesize_decimal_div(
     if (float(p) / float(scale) != py_num
             or (float(ip) + float(fp) / float(scale)) != py_num):
         return None
-    got = (-py_num if neg else py_num) / float(q)
-    if bits_of(got) != want_bits:
-        return None
+    num = -py_num if neg else py_num
+    by = str(q)
+    if bits_of(num / float(q)) != want_bits:
+        # `12.84/360/100` keeps the header of `12.84/36000`, one ulp away
+        for c in (100, 10, 1000, 12, 30, 360, 365):
+            if q % c == 0 and q > c and bits_of(num / float(q // c) / float(c)) == want_bits:
+                by = f"{q // c}/{c}"
+                break
+        else:
+            return None
     if not marked:
-        return f"-({s_num}/{q})"
-    return f"-{s_num}/{q}" if neg else f"{s_num}/{q}"
+        return f"-({s_num}/{by})"
+    return f"-{s_num}/{by}" if neg else f"{s_num}/{by}"
 
 
 def _synthesize_int_over_decimal_div(
@@ -660,6 +672,61 @@ def _synthesize_int_over_decimal_div(
     return best_padded
 
 
+def _synthesize_decimal_over_decimal(
+    width: int, decimals: int, marked: bool, value: float, want_bits: str
+) -> str | None:
+    """Preimage `A.aa / B.bb` for `fa <w> <d> <double> [cc]` (r355-decimaldiv).
+
+    Measured on 19 authored divisions (`1.05/1.100` -> `fa 07 05`,
+    `254.0/0.007` -> `fa 0a 04`): with `a` and `b` decimals,
+    d = a + b and w = max(len(A), integer digits of the quotient + a + 1) + b;
+    a minus adds 1, and one ahead of a parenthesis drops the `cc`.
+    """
+    neg = value < 0.0
+    if not (2 <= decimals <= 12 and width <= 20) or not (marked or neg):
+        return None
+    mag = -value if neg else value
+    if not 1e-6 < mag < 1e12:
+        return None
+    # The written literal answers for its own bits, and an unmarked one also
+    # for the neighbour VFP9's parser can land on.
+    direct = float(f"{mag:.{decimals}f}")
+    if abs(mag - direct) <= (0.0 if marked else math.ulp(mag)):
+        return None
+    frac = Fraction(mag).limit_denominator(100_000)
+    best: str | None = None
+    for b in range(1, decimals):
+        a = decimals - b
+        length = width - b - (1 if neg else 0)
+        if length < a + 2 or len(str(int(mag))) + a + 1 > length:
+            continue
+        # A/10^a / (B/10^b) = p/q, so A : B = p*10^a : q*10^b
+        ratio = Fraction(frac.numerator * 10 ** a, frac.denominator * 10 ** b)
+        for r in range(1, 1001):
+            num, den = r * ratio.numerator, r * ratio.denominator
+            if num >= 10 ** (length - 1) or den >= 1 << 53:
+                break
+            tokens = []
+            for n, places in ((num, a), (den, b)):
+                ip, fp = divmod(n, 10 ** places)
+                token = f"{ip}.{fp:0{places}d}"
+                if not _vfp_decimal_parser_invariant(token, 10 ** places, n):
+                    break
+                tokens.append(token)
+            if len(tokens) != 2:
+                continue
+            top, bottom = tokens[0].rjust(length, "0"), tokens[1]
+            if len(top) > length or bits_of(float(top) / float(bottom)) != bits_of(mag):
+                continue
+            text = f"{top}/{bottom}"
+            if neg:
+                text = f"-{text}" if marked else f"-({text})"
+            if best is None or (len(text), text) < (len(best), best):
+                best = text
+            break
+    return best
+
+
 def synthesize_float(width: int, decimals: int, marked: bool, value: float) -> str | None:
     """General algebraic preimage for constant-folded `fa <w> <d> <double> [cc]` literals (r342, r348).
 
@@ -694,7 +761,10 @@ def synthesize_float(width: int, decimals: int, marked: bool, value: float) -> s
         dec_div = _synthesize_decimal_div(width, decimals, marked, v, want_bits)
         if dec_div is not None:
             return dec_div
-        return _synthesize_int_over_decimal_div(width, decimals, marked, v, want_bits)
+        int_div = _synthesize_int_over_decimal_div(width, decimals, marked, v, want_bits)
+        if int_div is not None:
+            return int_div
+        return _synthesize_decimal_over_decimal(width, decimals, marked, v, want_bits)
 
     if not marked:
         return _synthesize_rational_fold(width, 0, False, v, want_bits)
@@ -759,7 +829,8 @@ def precedence_of(source: str) -> int:
         elif ch == ")":
             depth -= 1
         elif depth == 0 and ch in _PREC:
-            if ch == "-" and (i == 0 or prev in _PREC):
+            exponent = prev in "eE" and source[i - 2:i - 1].isdigit()     # the sign in 1e-7
+            if ch == "-" and (i == 0 or prev in _PREC or exponent):
                 prev = ch
                 continue
             best = min(best, _PREC[ch])

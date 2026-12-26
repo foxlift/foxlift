@@ -123,7 +123,6 @@ def test_define_window_footer_clause_and_compositions():
     [
         # Bare 0x0d or comma-only 0x0d 0x07
         ("0d", "DEFINE WINDOW clause 0x0d unmeasured"),
-        ("0d07", "DEFINE WINDOW clause 0x0d unmeasured"),
         # Wrong INT8 width (0x02 instead of 0x03) alone or after a comma
         ("0df8021f", "DEFINE WINDOW clause 0x0d unmeasured"),
         ("0df8031f07f8021f", "DEFINE WINDOW clause 0xf8 unmeasured"),

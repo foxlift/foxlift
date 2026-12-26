@@ -11,13 +11,16 @@ from foxlift import codepage as _codepage
 #   fe f2 ff 20   dominant module, VFP8 and VFP9 alike            (24,518 OBJCODE records)
 #   fe f2 ff 22   normal module using u32 section framing (§3)     (16 records)
 #   fe f2 ff 1f   older variant; otherwise reads the same          (9 records)
+#   fe f2 ff 1b   earlier VFP: a procedure-directory entry has no
+#                 class word, otherwise reads the same (§2)         (35 distinct records)
 #
 # fe f2 ee XX is VFP's build-time encryption of redistributable APPs (§8) — deliberately NOT
 # accepted: decrypting them is out of scope and they must never be mistaken for plain modules.
 MAGIC_VFP9 = b"\xfe\xf2\xff\x20"
 MAGIC_U32 = b"\xfe\xf2\xff\x22"
 MAGIC_OLD = b"\xfe\xf2\xff\x1f"
-ACCEPTED_MAGICS = (MAGIC_VFP9, MAGIC_U32, MAGIC_OLD)
+MAGIC_CLASSLESS_DIR = b"\xfe\xf2\xff\x1b"
+ACCEPTED_MAGICS = (MAGIC_VFP9, MAGIC_U32, MAGIC_OLD, MAGIC_CLASSLESS_DIR)
 ENCRYPTED_PREFIX = b"\xfe\xf2\xee"
 
 # Backwards-compat alias for callers written against the single-magic reader.
@@ -82,6 +85,7 @@ ERROR_STMT = 0xB4
 TEXT_END = 0x0A
 TEXT_MARKERS = (TEXT_STMT, ERROR_STMT)
 FRAME_JUMP = b"\xf9\x05"          # frame-jump token closing a framed verbatim opener
+LONG_FRAME_JUMP = b"\xe9\x00"     # its 32-bit form, e9 00 <u32>
 FRAME_JUMP_LEN = 4                # f9 05 <u16>
 FRAMED_MIN_BODY = 1 + 1 + FRAME_JUMP_LEN + 1   # marker + >=1 line byte + f9 05 uu + fe
 
@@ -108,6 +112,8 @@ class Statement:
     # ^ framed verbatim block opener only (lead 01, or b4 since the round-30
     #   carrier, + f9 05 trailer): the trailer's u16, anchored to the post-prologue
     #   code base like every compiled frame target. None for plain lines.
+    refusal: str | None = None
+    # ^ why a FoxPro 2.x statement could not be renumbered (foxlift/fox2x.py); it does not lift.
 
 
 @dataclass
@@ -127,6 +133,9 @@ class Section:
     symbols_parsed: bool = False
     codec: str | None = None   # table code-page for symbol names AND string payloads (I6/I11)
     preserve_raw: bool = False # r325-bytepreserve: decode undecodable bytes via surrogateescape
+    decimal_literals: bool = False  # the source language has no 0x literals (FoxPro 2.x)
+    compiler: int | None = None     # the module magic's fourth byte; None outside a VFP module
+    older_menus: bool = False       # a `20` module that numbers its system menus the older way
 
     @property
     def end(self) -> int:
@@ -220,8 +229,8 @@ def _ident_bytes(raw: bytes, *, dotted: bool = False,
                  preserve_raw: bool = False) -> str | None:
     """Stored identifier decoded through ``codec`` (or latin-1 when None).
     ASCII letter/_ or a high/DBCS lead may start a name; digits follow.
-    ``dotted`` allows ``object.event`` (ADD OBJECT methods in the method
-    directory). DBCS trail bytes in 0x40..0x7E (e.g. GBK 0x81 0x40) are
+    ``dotted`` reads a procedure or method directory: it allows ``object.event``
+    (ADD OBJECT methods) and a leading digit (VFP9 compiles ``PROCEDURE 3dbox``). DBCS trail bytes in 0x40..0x7E (e.g. GBK 0x81 0x40) are
     accepted only as the second byte of a valid DBCS character pair."""
     if not raw:
         return None
@@ -241,7 +250,8 @@ def _ident_bytes(raw: bytes, *, dotted: bool = False,
             i += 1
             continue
         if i == 0:
-            if not (65 <= b <= 90 or 97 <= b <= 122 or b == 95):
+            if not (65 <= b <= 90 or 97 <= b <= 122 or b == 95
+                    or (dotted and 48 <= b <= 57)):
                 return None
         else:
             if not (65 <= b <= 90 or 97 <= b <= 122 or 48 <= b <= 57
@@ -308,6 +318,8 @@ def _class_init_window(secs: list, nclass: int, footer: bool) -> list:
 def _class_records(buf: bytes, off: int, end: int, *,
                    codec: str | None = None, preserve_raw: bool = False):
     """(module, class records, class-init sections) or (None, [], [])."""
+    if fox2x.is_module(buf, off):       # FoxPro 2.x has no DEFINE CLASS
+        return None, [], []
     try:
         mod = parse(buf, off)
     except ValueError:
@@ -426,6 +438,44 @@ def class_identities(buf: bytes, off: int = 0,
     return recs
 
 
+def _classless_directory(buf: bytes, off: int, *, codec: str | None,
+                         preserve_raw: bool) -> list[tuple[str, int]]:
+    """(name, offset from the program header) of an fe f2 ff 1b module's procedures.
+
+    Entries are ``<u16 nlen> <name> <u32 offset> <u16 0>``, counted by the header.
+    """
+    layout = _declared_layout(buf, off, len(buf))
+    if layout is None or layout.proc_dir is None:
+        return []
+    base = layout.first.offset + 1 - FIRST_SECTION_FIELD
+    (count,), pos, out = struct.unpack_from("<H", buf, base), layout.proc_dir, []
+    for _ in range(count):
+        nlen = _u16le(buf, pos)
+        out.append((_codepage.decode_source_bytes(buf[pos + 2:pos + 2 + nlen], codec,
+                                                  preserve_raw=preserve_raw),
+                    struct.unpack_from("<I", buf, pos + 2 + nlen)[0]))
+        pos += 2 + nlen + 6
+    return out
+
+
+def member_directory(buf: bytes, off: int = 0, *,
+                     codec: str | None = None,
+                     preserve_raw: bool = False) -> list[tuple[str, int]]:
+    """(name, stored section offset) of a class file's procedures and methods, else []."""
+    layout = _declared_layout(buf, off, len(buf))
+    if layout is None or layout.method_dir is None:
+        return []
+    pos, stop = layout.method_dir
+    out = []
+    while pos < stop:
+        name = buf[pos + 2:pos + 2 + _u16le(buf, pos)]
+        pos += 2 + len(name)
+        out.append((_codepage.decode_source_bytes(name, codec, preserve_raw=preserve_raw),
+                    struct.unpack_from("<I", buf, pos)[0]))
+        pos += 8
+    return out
+
+
 def procedure_names(buf: bytes, off: int = 0,
                     end: int | None = None, *,
                     codec: str | None = None,
@@ -441,6 +491,12 @@ def procedure_names(buf: bytes, off: int = 0,
     """
     if end is None:
         end = len(buf)
+    if fox2x.is_module(buf, off):
+        return [n for n, _ in fox2x.procedure_directory(
+            buf, off, codec=codec, preserve_raw=preserve_raw)]
+    if buf[off:off + 4] == MAGIC_CLASSLESS_DIR:
+        return [n for n, _ in _classless_directory(
+            buf, off, codec=codec, preserve_raw=preserve_raw)]
     if class_identities(buf, off, end, codec=codec, preserve_raw=preserve_raw):
         return []
     try:
@@ -494,6 +550,11 @@ def procedure_directory(buf: bytes, off: int = 0,
     """
     if end is None:
         end = len(buf)
+    if fox2x.is_module(buf, off):
+        return [(n, o - PROLOGUE_BASE) for n, o in fox2x.procedure_directory(
+            buf, off, codec=codec, preserve_raw=preserve_raw)]
+    if buf[off:off + 4] == MAGIC_CLASSLESS_DIR:
+        return _classless_directory(buf, off, codec=codec, preserve_raw=preserve_raw)
     if class_identities(buf, off, end, codec=codec, preserve_raw=preserve_raw):
         return []
     try:
@@ -593,8 +654,11 @@ def find_modules(buf: bytes) -> list[int]:
 
     These are HITS, not proven modules — an embedded DBF header inside an .exe can begin with
     the magic bytes (one held-out estate .exe does at offset 0x38cc). Classify them with classify_hits()
-    instead of treating every hit as readable code.
+    instead of treating every hit as readable code. A FoxPro 2.x program is only ever a whole
+    file, so its magics count at the start of the buffer and nowhere else.
     """
+    if fox2x.is_module(buf):
+        return [0]
     out, pos = [], 0
     while (pos := _find_any_magic(buf, pos)) != -1:
         out.append(pos)
@@ -624,7 +688,11 @@ def classify_hits(buf: bytes) -> list[HitClassification]:
     explicit verdict; none disappear into exceptions."""
     out: list[HitClassification] = []
     for off in find_modules(buf):
-        mod = parse(buf, off)
+        try:
+            mod = parse(buf, off)
+        except ValueError as why:                    # a FoxPro 2.x header that does not agree
+            out.append(HitClassification(off, buf[off:off + 4], "rejected", str(why)))
+            continue
         if any(not s.is_empty for s in mod.sections):
             out.append(HitClassification(off, mod.magic, "parsed",
                                          f"{len(mod.sections)} section(s)", mod))
@@ -676,12 +744,29 @@ def _try_read_section(buf: bytes, fc: int, wide: bool,
         if pos + slen > end:
             return None, "statement overruns section span"
         body = buf[pos + 2: pos + slen]
-        if body[:1] in [bytes([m]) for m in TEXT_MARKERS] \
+        line_end = body.find(bytes([TEXT_END])) if body[:1] in (b"\x01", b"\xb4") else -1
+        if 0 < line_end < len(body) - 1 and len(body) - 1 - line_end in (
+                FRAME_JUMP_LEN, FRAME_JUMP_LEN + 1):
+            # a line that opens a block it never closes (`If you want ...`): the line, its
+            # 0a, and a jump slot that holds whatever the memory held
+            raw = body[1:line_end]
+            stmts.append(Statement(offset=pos, declared=slen, stream=body[:line_end + 1],
+                                   text=raw.decode("latin1"), raw_text=raw))
+        elif body[:1] in [bytes([m]) for m in TEXT_MARKERS] \
                 and body.endswith(bytes([TEXT_END])):
             # plain verbatim line: marker + source bytes + 0a
             raw = body[1:-1]
             stmts.append(Statement(offset=pos, declared=slen, stream=body,
                                    text=raw.decode("latin1"), raw_text=raw))
+        elif body[:1] in [bytes([m]) for m in TEXT_MARKERS] \
+                and len(body) >= FRAMED_MIN_BODY + 2 \
+                and body[-1] == END_STMT \
+                and body[-7:-5] == LONG_FRAME_JUMP:
+            # the same opener in a section that stores its jumps as `e9 00 <u32>`
+            raw = body[1:-7]
+            stmts.append(Statement(offset=pos, declared=slen, stream=body,
+                                   text=raw.decode("latin1"), raw_text=raw,
+                                   jump_rel=int.from_bytes(body[-5:-1], "little")))
         elif body[:1] in [bytes([m]) for m in TEXT_MARKERS] \
                 and len(body) >= FRAMED_MIN_BODY \
                 and body[-1] == END_STMT \
@@ -820,19 +905,20 @@ class _DeclaredLayout:
 
 def _walk_declared_proc_dir(buf: bytes, start: int, stop: int, count: int,
                             dir_base: int, first_off: int,
-                            class_count: int) -> int | None:
+                            class_count: int, classless: bool = False) -> int | None:
     """Validate ``count`` procedure/method-directory entries starting at ``start``; return end offset or None."""
-    pos = start
+    pos, trailer = start, 6 if classless else 8
     for _ in range(count):
-        if pos + 10 > stop:
+        if pos + 2 + trailer > stop:
             return None
         nlen = _u16le(buf, pos)
-        if not (1 <= nlen <= 128) or pos + 2 + nlen + 8 > stop:
+        if not (1 <= nlen <= 128) or pos + 2 + nlen + trailer > stop:
             return None
         name_b = buf[pos + 2:pos + 2 + nlen]
         if any(b < 0x20 or b == 0x7F for b in name_b):
             return None
-        rel, member, cls = struct.unpack_from("<IHH", buf, pos + 2 + nlen)
+        rel, member = struct.unpack_from("<IH", buf, pos + 2 + nlen)
+        cls = 0xFFFF if classless else _u16le(buf, pos + 2 + nlen + 6)
         if class_count:
             if not ((member == 0 and cls == 0xFFFF)
                     or (member == 1 and cls < class_count)):
@@ -843,7 +929,7 @@ def _walk_declared_proc_dir(buf: bytes, start: int, stop: int, count: int,
         target = rel + dir_base
         if not (first_off <= target < start):
             return None
-        pos += 2 + nlen + 8
+        pos += 2 + nlen + trailer
     return pos
 
 
@@ -923,7 +1009,8 @@ def _declared_layout(buf: bytes, off: int, end: int) -> "_DeclaredLayout | None"
         elif not class_count and dir_count and pd_rel and first_tail <= base + pd_rel <= end:
             pdir = base + pd_rel
             p_end = _walk_declared_proc_dir(
-                buf, pdir, end, dir_count, dir_base, first.offset, 0)
+                buf, pdir, end, dir_count, dir_base, first.offset, 0,
+                classless=buf[off:off + 4] == MAGIC_CLASSLESS_DIR)
             if p_end is not None:
                 code_limit = pdir
                 proc_dir = pdir
@@ -1111,6 +1198,8 @@ def parse(buf: bytes, off: int = 0,
     standalone .fxp (latin-1).
     """
     magic = buf[off:off + 4]
+    if magic in fox2x.MAGICS:
+        return fox2x.parse(buf, off, codec, preserve_raw=preserve_raw)
     if magic not in ACCEPTED_MAGICS:
         raise ValueError(f"no accepted module magic at 0x{off:x} "
                          f"(found {magic.hex(' ') if magic else '<eof>'})")
@@ -1132,4 +1221,24 @@ def parse(buf: bytes, off: int = 0,
             mod.symbols_parsed = True
         sec.codec = codec
         sec.preserve_raw = preserve_raw
+        sec.compiler = magic[3]
+    older = any(stores_older_menu_bar(sec) for sec in secs)
+    for sec in secs:
+        sec.older_menus = older
     return mod
+
+
+def stores_older_menu_bar(sec) -> bool:
+    """True when a DEFINE BAR or DEFINE POPUP stores an id only the older numbers explain."""
+    return any(st.stream[:4] == b"\x73\x06\xfc\xec" and st.stream[5:6] == b"\xfd"
+               and st.stream[4] in schemas.OLDER_MENU_PROOF
+               or st.stream[:3] in (b"\x73\xc6\xec", b"\x3c\xc6\xec")
+               and st.stream[3] in schemas.OLDER_POPUP_PROOF
+               or st.stream[:4] == b"\x3c\xc6\xc0\xec" and st.stream[4] in schemas.OLDER_POPUP_PROOF
+               or st.stream[:4] == b"\x73\x06\xfc\xf8" and st.stream[6:9] == b"\xfd\xc3\xec"
+               and st.stream[9] in schemas.OLDER_POPUP_PROOF
+               for st in sec.statements if st.stream)
+
+
+# fox2x builds on the shapes above, and schemas may too, so they are bound once those exist.
+from foxlift import fox2x, schemas  # noqa: E402

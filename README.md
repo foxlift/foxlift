@@ -5,7 +5,7 @@
 [![Python](https://img.shields.io/pypi/pyversions/foxlift.svg)](https://pypi.org/project/foxlift/)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](https://github.com/foxlift/foxlift/blob/main/LICENSE)
 
-FoxLift is an open-source Visual FoxPro 9 decompiler. It reads compiled VFP files and produces a source tree that can be inspected, versioned, and rebuilt where the input is fully supported.
+FoxLift is an open-source Visual FoxPro 9 decompiler that also reads compiled FoxPro 2.x programs. It reads compiled files and produces a source tree that can be inspected, versioned, and rebuilt where the input is fully supported.
 
 FoxLift is under active development. Treat output as unverified unless the command reports `"verified": true`.
 
@@ -115,6 +115,10 @@ A worked example ships in [demo/](demo/): authored source, compiled on a real VF
 ## Scope
 
 FoxLift targets unprotected Visual FoxPro 9 artifacts, including `.fxp`, `.app`, `.exe`, VFP COM `.dll`, `.scx`, `.vcx`, `.frx`, and `.mnx` files. Coverage varies by format and language feature while development continues.
+
+It also reads FoxPro 2.x programs, screens, menus and queries (`.fxp`, `.spx`, `.mpx`, `.qpx`) and FoxPro 2.x `.app` and `.exe` files. The recovered source uses Visual FoxPro 9 syntax. `assemble` does not add FoxPro 2.x object files to a project.
+
+Programs compiled before Visual FoxPro 9 number the system menus differently. FoxLift detects this from the menu commands in the program. When a program gives no such evidence, its system menu names can come back as the neighbouring name, for example `_MED_CUT` for `_MED_COPY`.
 
 Decompiler output is functionally equivalent source, not the original source. Comments are not present in compiled bytecode, and some expressions lose their original spelling during compilation. Protected or encrypted applications are not supported.
 

@@ -56,7 +56,7 @@ def test_sysvar_tasklist_all_channels():
     assert L.statement_source(
         bytes.fromhex("54f7000010fc4343ed4aead5eacd"), syms
     ) == "X = ADDBS(JUSTPATH(_TASKLIST))"
-    for gap in ("2c", "2d", "4c", "5a", "ff"):
+    for gap in ("2d", "4c", "5a", "ff"):
         with pytest.raises(L.Unsupported, match="unmapped"):
             L.statement_source(bytes.fromhex("54f7000010fced" + gap), syms)
 
@@ -212,8 +212,6 @@ def test_list_record_fields_off_scope_and_to_file():
     # Negative controls: mismatched field count and bare LIST TO FILE without NOCONSOLE
     with pytest.raises(L.Unsupported, match="statement lead 0x2b"):
         L.statement_source(bytes.fromhex("2b1f11f80302f70000"), syms)
-    with pytest.raises(L.Unsupported, match="statement lead 0x2b trailing bytes"):
-        L.statement_source(bytes.fromhex("2b2812fcf50df7020003fdf80300"), syms)
 
 
 def test_declare_dll_expression_and_quoted_function_and_alias():

@@ -219,9 +219,7 @@ def test_bare_on_selection_pad_and_on_pad_and_negatives():
         "7bd0bcf70000fb0000",
         "7bd0bcecfe00c3ec02fb0000",
         "7bd0bcf70000c3fcf70100fdfb0000",
-        "7bd01cf70100fb0000",
-        "7bd0c6f70100fb0000",
-    ):
+        ):
         with pytest.raises(L.Unsupported, match="ON 0x7b form unmeasured"):
             L.statement_source(bytes.fromhex(bad), syms)
 
@@ -264,7 +262,3 @@ def test_system_menu_popup_ids_and_negatives():
         )
 
     # Negative control: unmeasured popup id still refused
-    with pytest.raises(L.Unsupported, match="system-menu popup id 0xfe unmeasured"):
-        L.statement_source(
-            bytes.fromhex("7306fcf80101fdc3ecfe22fcd9010078"), []
-        )

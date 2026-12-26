@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from foxlift import appcontainer, codepage, container, lifter
+from foxlift import appcontainer, codepage, container, fox2x, lifter
 from foxlift.appcontainer import MAGIC
 from foxlift.dbf import MEMO_EXT, refuse_corpus_dest, write_table
 from foxlift.reconstruct import reconstruct_table
@@ -34,11 +34,7 @@ def payload_kind(payload: bytes, name: str = "") -> str:
         return "empty"
     if payload.startswith(b"\xfe\xf2\xee"):
         return "encrypted"
-    if payload[:4] in (
-        b"\xfe\xf2\xff\x20",
-        b"\xfe\xf2\xff\x22",
-        b"\xfe\xf2\xff\x1f",
-    ):
+    if payload[:4] in container.ACCEPTED_MAGICS or fox2x.is_module(payload):
         return "standalone_module_magic"
     if ext in COMPILED_SUFFIX:
         return "compiled_without_module_magic"

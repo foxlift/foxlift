@@ -3,6 +3,28 @@
 FoxLift uses Semantic Versioning. Release tags use `vX.Y.Z` and must match the version in
 `pyproject.toml`.
 
+## 1.1.0 — 2026-12-26
+
+- Read FoxPro 2.x programs, screens, menus and queries (`.fxp`, `.spx`, `.mpx`, `.qpx`), and inspect, extract and decompile FoxPro 2.x `.app` and `.exe` files. The recovered source uses Visual FoxPro 9 syntax.
+- Fix output that 1.0.0 got wrong without a warning:
+  - System menu names in programs compiled before Visual FoxPro 9, where `Copy` could come back as `Cut`.
+  - Procedures and methods whose names start with a digit, which lost their `PROCEDURE` line or got an invented name.
+  - `SET KEY TO` with a work area, and `DO` with a calculated file name.
+  - `DELIMITED WITH ""`, `DEFINE WINDOW ... IN DESKTOP`, and the clause order of `DEFINE WINDOW`, `MODIFY COMMAND`, `WAIT`, `SCAN` and `@ ... SAY/GET` where it changes the compiled result.
+  - Leftover memory printed as a line of code behind a line the compiler had rejected.
+  - A `SELECT` without a column list, which came back as `SELECT *`. It is now refused.
+- Recover programs the compiler accepted with an unclosed block or a stray `ENDIF`, `ENDDO` or similar.
+- Recover many more commands and clauses, including `BLANK`, `CALCULATE`, `ALTER TABLE` keys, `CREATE TRIGGER`, `READ MENU`, menu and window colors, `OPTIMIZE`, aggregates inside SQL expressions, and expressions inside `IN (...)`.
+- Write a decimal only when Visual FoxPro 9 reads it back as the stored value, and refuse it otherwise. Exponent numbers such as `1e-7` no longer gain parentheses.
+- Keep the source order of clauses in many more commands, including `SORT`, `SELECT`, `USE`, `DELETE`, `JOIN` and `ALTER TABLE`.
+- Lift expressions with thousands of terms instead of stopping with a recursion error.
+- `foxlift verify` now fails when a procedure was renamed in a program that also defines classes. Earlier versions reported these programs as equal.
+- Native compile batches send a file again when VFP9 returns neither a program nor an error for it, and stop with the file's name if it stays silent.
+
+Source recovered from an older compiler can use a name that Visual FoxPro 9 has since taken for itself. It rejects `PUBLIC _PAGETOTAL`, for example, and reads a call to a user function `ACLA()` as its own `ACLASS()`. FoxLift writes the original name, so rename it before you compile the source.
+
+A program compiled before Visual FoxPro 9 can use the older menu numbers without showing it. Its system menu names may then come back as the neighbouring name.
+
 ## 1.0.0 — 2026-12-08
 
 - Rebuild a recovered project with `foxlift assemble --build-script`. The generated Visual FoxPro 9 script compiles recovered programs and design tables, then builds the application. It writes a build log, signals compile errors and preserves an existing application on failure.

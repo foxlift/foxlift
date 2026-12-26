@@ -28,6 +28,14 @@ class OracleError(RuntimeError):
     pass
 
 
+class UnansweredError(OracleError):
+    """vfp9 gave no output for some programs; `results` holds every answer it did give."""
+
+    def __init__(self, message: str, results: dict):
+        super().__init__(message)
+        self.results = results
+
+
 def _ssh(args, **kw):
     kw.setdefault("encoding", "utf-8")
     kw.setdefault("errors", "replace")
@@ -268,6 +276,23 @@ def _should_preflight_dbcs(preflight_dbcs: bool | None) -> bool:
     return _effective_dbcs_acp(preflight_dbcs) is not None
 
 
+# Files per batch when resending what vfp9 left unanswered.
+RESEND_BATCH = 10
+
+
+def _unanswered(prgs: list, results: dict) -> list:
+    """The programs vfp9 never reached.
+
+    It writes an .fxp for every program it reads, also for an empty one and beside the .err of
+    one it rejects. Neither file means that vfp9 ended early: the guest logs show an access
+    violation for some of those runs and nothing at all for others, and the same batch sent
+    again compiles whole.
+    """
+    def answered(res):
+        return res is not None and (res.fxp or res.err or res.timed_out)
+    return [p for p in prgs if not answered(results.get(p.stem))]
+
+
 def compile_dir(
     src_dir: Path,
     compile_as: int | None = None,
@@ -291,6 +316,9 @@ def compile_dir(
       or `FOXLIFT_ORACLE_TIMEOUT`; pass `timeout_seconds=0` to disable, or a positive int
       to override). When a batch times out, VFP9 is killed, partial `.fxp`/`.err` outputs
       are preserved, and remaining files are bisected so healthy siblings still compile.
+    - A program that comes back with no .fxp and no .err is sent again, in batches of
+      RESEND_BATCH and then alone. If it still has no answer, UnansweredError names it
+      and carries the other results.
     - `preflight_dbcs=None` (default) inspects the actual guest OS code page reported by
       `oracle_cache.guest_acp()` and applies `dangling_dbcs_lead_lines` preflight ONLY when
       the guest runs a DBCS code page (932/936/949/950). Single-byte guests (e.g. 1252,
@@ -341,14 +369,18 @@ def compile_dir(
     if misses or quarantined:
         with vmlock.hold(label="compile_dir %s" % src_dir.name):
             fresh: dict[str, CompileResult] = {}
-            if misses:
+
+            def send(batch):
                 if timeout_seconds is not None and timeout_seconds > 0:
-                    fresh.update(_compile_batch_bounded(src_dir, misses, compile_as, timeout_seconds))
+                    fresh.update(_compile_batch_bounded(src_dir, batch, compile_as, timeout_seconds))
                 elif timeout_seconds == 0:
-                    batch_out, _ = _run_guest_batch(src_dir, misses, compile_as, timeout_seconds=None)
+                    batch_out, _ = _run_guest_batch(src_dir, batch, compile_as, timeout_seconds=None)
                     fresh.update(batch_out)
                 else:
-                    fresh.update(_compile_batch(src_dir, misses, compile_as))
+                    fresh.update(_compile_batch(src_dir, batch, compile_as))
+
+            if misses:
+                send(misses)
             q_cap = (min(timeout_seconds, DEFAULT_QUARANTINE_TIMEOUT)
                      if (timeout_seconds is not None and timeout_seconds > 0)
                      else DEFAULT_QUARANTINE_TIMEOUT)
@@ -365,6 +397,10 @@ def compile_dir(
                     )
                 if q_res is not None:
                     fresh[prg.stem] = q_res
+            for size in (RESEND_BATCH, 1):
+                unanswered = _unanswered(misses + [p for p, _ in quarantined], fresh)
+                for i in range(0, len(unanswered), size):
+                    send(unanswered[i:i + size])
         results.update(fresh)
         if store is not None:
             for prg in list(misses) + [p for p, _ in quarantined]:
@@ -373,6 +409,11 @@ def compile_dir(
                     continue
                 if store.save(prg.stem, raws[prg], res.fxp, res.err):
                     stored += 1
+
+    lost = _unanswered(misses + [p for p, _ in quarantined], results)
+    if lost:
+        raise UnansweredError("vfp9 gave neither an .fxp nor an .err, also when sent alone: "
+                              + ", ".join(p.name for p in lost), results)
 
     compiled_count = len(misses) + len(quarantined)
     print(oracle_cache.receipt(len(prgs), len(prgs) - compiled_count, compiled_count,

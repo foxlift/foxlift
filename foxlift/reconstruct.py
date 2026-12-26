@@ -153,8 +153,6 @@ def clear_unresolvable_include(table: Table, src: Path,
         if not header:
             continue
         beside = src.parent / header
-        if header.lower() in FFC_INCLUDE_HEADERS:
-            continue
         if beside.is_file():
             # r298-staleinclude: the lifted source is post-preprocessor text,
             # so an applied #DEFINE already sits in the objcode as its value.
@@ -170,6 +168,8 @@ def clear_unresolvable_include(table: Table, src: Path,
                           "header": header,
                           "intent": "include defines %d name(s) the objcode "
                                     "references" % len(stale)})
+            continue
+        if header.lower() in FFC_INCLUDE_HEADERS:
             continue
         table._patch_record(i, off, struct.pack("<I", 0))
         notes.append({"index": i, "action": "clear_includefile",

@@ -21,14 +21,40 @@ A compiled module begins with a 4-byte magic. The same magic introduces standalo
 | `fe f2 ff 20` | 24,518 | Normal module. VFP8 and VFP9 both emit this. |
 | `fe f2 ff 22` | 16 | Normal module, **u32 section framing** (§3) |
 | `fe f2 ff 1f` | 9 | Normal module, older variant |
+| `fe f2 ff 1b` | 35 distinct records | Normal module, earlier VFP: procedure entries without a class word (below) |
+| `fe f2 ff ff` / `fe` / `fd` / `fc` | 901 distinct files | FoxPro 2.x program, a different container, see §12 |
 | `fe f2 ee XX` | 6 files | **Encrypted/compressed APP**, see §8 |
 
-The fourth byte varies and its meaning is UNVERIFIED. It correlates with section framing width
-(`22` → u32) but the sample is 16 records, which is not enough to call it causal.
+The fourth byte names the compiler generation. It selects the section framing (`22` → u32), the
+procedure entry and `SELECT` layout (`1b`, below) and, for `1f`, the system-menu numbers. In
+corpora 3 and 4 it is `20` in 125,194 distinct modules, `1f` in 7,401, `22` in 581 and `1b` in 80.
+VFP8 and VFP9 share `20`, so that byte alone does not say which of the two wrote a module.
+
+**System-menu numbers.** `ec <id>` stores a system menu name by number, and VFP9 added a name
+between `0d` and `22`. Modules with their menu source beside them agree that `1f` stores the ids
+from `_MFILE` to `_MTOOLS` one lower than VFP9. Some `20` modules use the same older numbers. They
+are recognised by an id that VFP9 gives to a whole menu standing where only a bar can stand
+(`DEFINE BAR` with `23`, `39`, `70`, `7d` or `c5`), or by a menu slot holding `22`, `38`, `6f`, `7c`
+or `8f`, which are no menus in VFP9. Of 62 distinct compiled menu programs with a `.mpr` beside
+them, 57 give the author's names, 3 have a source that does not match the compiled file, 1 uses
+bars VFP9 no longer has and is refused, and **1 uses the older numbers without any such id: it
+lifts with the neighbouring names and nothing in the file shows it.**
 
 Bytes 4–8 are `02 01 00 00 00` in both VFP8 (a production EXE) and VFP9 (oracle output). Note this
 establishes **container** compatibility only. It says nothing about opcode-semantics stability
 across versions — do not repeat that inference.
+
+A `fe f2 ff 1b` module has the header, sections and name tables of §2-§7. Its procedure directory
+differs: an entry is `<u16 nlen> <name> <u32 offset from B> <u16 0>`, two bytes shorter than the
+entry the other magics carry, because the class word is absent. Measured on the 35 distinct `1b`
+`OBJCODE` records of `.vcx` files in corpora 2 and 3: in 35 of 35 the entries end exactly at the
+line map, and their names are the `PROCEDURE` names of the record's `METHODS` memo. 34 of the 35
+lift; each recompiles on VFP9 to the statements of the stored record (`compare_compiled(...).equal`),
+one of them with the dots taken out of two procedure names, which a `.prg` does not accept.
+
+A `1b` module stores a `SELECT` with its columns ahead of FROM: `6f <columns> 15 <tables> ...`.
+Behind it, the later compilers store `6f 15 <tables> <columns> ...`. The star is a mark of its own
+(`c7`) in every version; `SELECT FROM t`, which VFP9 accepts, has no such mark and is refused.
 
 ## 2. Header
 
@@ -173,6 +199,18 @@ Two kinds of line are stored as raw source text instead of compiled, sharing one
 |---|---|---|
 | `01` | Macro-substitution lines (`&var`) — not compiled by design | oracle + corpus; `? &x` → `08 00 \| 01 3f 20 26 78 0a` |
 | `b4` | Lines the compiler REJECTED — measured: a PRG whose SELECT contains a syntax error still emits an `.fxp`; the `.err` records the error and the offending line is stored verbatim | oracle probe + YiFeiERP `mainmenur.scx`, whose shipped source contains literal `????????` runs preserved byte-exactly in OBJCODE while the `.err` echo strips them to spaces |
+
+A rejected line that begins like a block opener (`If you want ...`) has its `0a` followed by a
+four-byte jump slot that nothing was written to. The line ends at the first `0a`; the rest is
+whatever the compiler's memory held.
+
+### Blocks that do not pair
+
+VFP9 reports a nesting error and still writes the program. A closer or clause without its opener is
+stored as its bare lead byte. An opener whose block never closes keeps its operands and an end mark
+`fe` where the jump belongs, followed by unwritten memory. Both are lifted where they stand:
+31 of 33 authored forms, rejected openers included, recompile equal. The other 2, an unclosed `FOR`
+and `DO WHILE`, differ only in that unwritten memory.
 
 For the decompiler both are free fidelity: the original bytes return exactly. For the migrator,
 `01` lines have no static content to translate, and `b4` lines mark code that never compiled in
@@ -351,7 +389,7 @@ decoded before they can supervise anything at statement granularity.
 Listed so nobody assumes these are settled:
 
 - The header layout (§2), which is why section-finding is a search.
-- The meaning of the fourth magic byte, and the authoritative u16/u32 framing selector.
+- Which `fe f2 ff 20` modules VFP8 wrote, unless a menu id shows it (§1).
 - The method directory — how method names bind to sections.
 - Operand lengths and types for most opcodes; the current table has operands in it.
 - Whether the folded-constant width byte is runtime-relevant.
@@ -394,3 +432,196 @@ for a given mtime is the value to write — a naive pack of 12:00:00 was
 
 Reader/writer: foxlift/pjx.py (schema as data in _FIELDS); round-trip tests
 against fb2p_test.pjx in tests/test_pjx.py.
+
+## 12. FoxPro 2.x programs (.fxp, .spx, .mpx, .qpx)
+
+A FoxPro 2.x compiled program starts `fe f2 ff` like a VFP module and then `ff`, `fe`, `fd` or
+`fc`. The fourth byte's meaning is UNVERIFIED; the layout is the same under all four. The numbers in
+this section are over the 901 distinct files (by content) with these magics in corpora 2 and 3:
+421 `ff`, 254 `fd`, 220 `fe`, 6 `fc`. In 901 of 901 the regions below tile the file with no byte
+left over. Numbers from corpus 4 are named as such; it adds 691 single-program files. 90 more files,
+all `.app` (89 in corpus 4, 1 in corpus 3), hold several members; see "Applications".
+
+### Container
+
+File header, 42 bytes:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | magic |
+| 4 | 2 | `0c 02` |
+| 6 | 2 | members, 1 in a program file |
+| 8 | 2 | index of the main member |
+| 10 | 4 | offset of the member table |
+| 14 | 4 | offset of the name pool |
+| 18 | 4 | size of the name pool |
+| 22 | 18 | zero |
+| 40 | 2 | varies like a checksum, UNVERIFIED |
+
+The program header starts at B = 42. Its offsets count from B:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| B+0 | 2 | procedures |
+| B+2 | 4 | first section, 30 in every file |
+| B+6 | 4 | procedure directory, 0 without procedures |
+| B+10 | 4 | end of the line map |
+| B+14 | 4 | line-map entries |
+| B+18 | 4 | start of the line map |
+| B+22 | 4 | DOS timestamp |
+| B+26 | 4 | source path, an offset into the name pool |
+
+Then, in file order:
+
+- **Sections**, the main code first and one per procedure behind it. A section is `<u16 length>`,
+  statements framed as in §4, `03 00`, and `55 <u16 count>` with `count` name slots.
+- **Procedure directory**, 15-byte entries: an 11-byte name slot and a u32 offset from B to the
+  section's length field. 463 of 901 files have one. Its count is always the section count less one,
+  and every entry binds a section.
+- **Line map**, one u16 per statement: `statement length << 4 | lines since the previous
+  statement`. A zero low nibble marks an extension entry whose upper bits are added to the next
+  delta. A standalone VFP9 `.fxp` spends the same encoding.
+- **A table no reader needs**, 12 bytes per section and more in some programs. UNVERIFIED.
+- **Name pool**, NUL-terminated module name and source path.
+- **Member table**, 17 bytes: `<u8 0> <u32 start> <u32 end> <u32 0> <u32 module name>`. `start` is
+  42 and `end` is the name pool.
+
+A program compiled without debugging information has zero in the three line-map fields. Its last
+region is then the procedure directory, or the last section when there is none, and it names no
+source path.
+
+A name slot is 10 bytes (11 in the directory). A shorter name ends in NUL and **the bytes behind the
+NUL are uninitialised memory**; a 10-character name has no NUL. FoxPro 2.x keeps no more than ten
+characters, so a longer source name comes back cut.
+
+### Applications
+
+A FoxPro 2.x `.app` is the program file above with more members. It is not the container of a VFP
+`.app` (magic `fe f2 ff 20`, 25-byte records). Both put a header first, then the members, a name pool
+and the member table, and both leave the module magic off a stored program. The header fields and the
+record differ. Measured on the 90 files, 2,181 members:
+
+- The member table closes the file. A record is `<u8 type> <u32 start> <u32 end> <u32 directory>
+  <u32 name>`; the last two are offsets into the name pool.
+- The members tile the bytes from 42 to the name pool in table order. The only gaps are 11 runs of
+  zero bytes that put an index file on a 512-byte boundary.
+- A program member (type 0) starts with the program header, and its offsets count from there. Its
+  source path is an offset into the shared pool.
+
+| Type | Members | Content |
+|---:|---:|---|
+| 0 | 1,446 | program (`.fxp`, `.spx`, `.mpx`, `.qpx`) |
+| 2 | 199 | table (`.dbf`, `.scx`, `.frx`, `.lbx`) |
+| 3 | 173 | memo file of a table |
+| 4 | 5 | `.cdx` |
+| 5 | 6 | `.cdx`; how it differs from type 4 is UNVERIFIED |
+| 6 | 348 | any other file: pictures, text, sources |
+| 7 | 4 | `.plb` library |
+
+Every member that is not a program is a whole file: 315 of the 735 are byte-equal to a loose file of
+the same name in the corpus, and each of the 199 tables is as long as its own header says. `foxlift
+extract` writes all 735 unchanged. A type outside this list refuses the file.
+
+A FoxPro 2.x `.exe` carries the same application behind its loader. What follows the loader is a chain
+of chunks, each closed by 14 bytes: `00 83 <letter> 00*7 <u32 length>`, the length counting the chunk
+and those 14 bytes. Read from the end of the file, chunk `A` is the application and its offsets count
+from its own start; two of the seven files have a chunk `R` behind it. All 7 such files in corpora 3
+and 4 (MZ and NE loaders) read this way, and their 232 program members lift whole.
+
+### Statement streams
+
+FoxPro 2.x and VFP9 share one token grammar and number it differently. `foxlift/fox2x.py` rewrites
+each statement into the VFP9 stream of the same statement and the VFP lifter reads that. The tables
+were read off statements whose source line is known from the file's own line map, beside the VFP9
+compile of the same line:
+
+- Lead bytes are equal. Clause bytes from `c9` up are `0d` higher than in VFP9, with a few
+  contextual exceptions (`_clause`).
+- System menu names (`ec <id>`) have numbers of their own: `_MSYSTEM` is `0a`, in VFP9 `0d`. System
+  variables (`ed <id>`) keep theirs. One 1994 build of an application counts the bars behind
+  `_MRECORD` two higher than every other file, and no header field tells which, so those bars are read
+  only in a program that shows the usual number of one of their popups.
+- `ON PAD` and `ON BAR ... ACTIVATE POPUP` have lead `7b` in programs stamped up to October 1993 and
+  `31` in programs stamped from March 1994 on. VFP9 writes `31`, and keeps `7b` for an `ON` that
+  clears its handler.
+- Function numbers follow a table of their own; a few one-byte functions became `ea` escapes, which
+  widens the skip counts of `f0`-`f3` around them.
+- `SELECT <n>` and `USE ... IN <n>` hold the work area as `f8` where VFP9 writes `f9`.
+- A SQL `SELECT` stores its columns ahead of `FROM`, its aliases without `51`, and the later cores
+  of a `UNION` behind the first.
+- `SET RELATION ... ADDITIVE`, `SET ORDER ... IN` and `GATHER ... MEMO` store the clause behind the
+  others, VFP9 ahead of them.
+- `@ ... GET ... FROM <array>` names the array through the name table, VFP9 as a string.
+- All three string delimiters are stored as `fb`, so the quote style is lost.
+
+Check, statement by statement: the denominator is the 140,869 statements, from 770 programs, that the
+line maps pair one to one with a statement of VFP9's compile of the same source line. 6,682 pairs
+are verbatim text on at least one side and are not compared. Of the other 134,187, the renumbered
+stream is byte-equal to VFP9's in **132,441**, 1,744 differ and 2 have no terminator to renumber.
+Equal means every byte except the quote style, bytes above `7f` in strings (folded to `x` for the
+oracle) and block jump words.
+
+The 1,744 by cause:
+
+| Statements | Cause | Evidence |
+|---:|---|---|
+| 835 | name-table order | equal once each index is read as its name |
+| 670 | source edited after the compile | equal to VFP9's stream of another line within 60 |
+| 146 | `GET ... FROM <array>` | equal but for the array name's case; 2.x keeps the name table's upper case |
+| 13 | word 2.x drops | 8 `ADDITIVE` after `SET RELATION OFF`, 5 `ALL` after `CLOSE DATABASES` |
+| 78 | source edited after the compile | names, literals, numbers or the command itself differ, read by hand or by operand |
+| 1 | constant folding | last bit of one folded power |
+| 1 | unclassified | a second file name on `SET PROCEDURE TO` that the 2.x stream lacks |
+
+None was traced to the renumbering. The within-60 test is indirect evidence: a one-word statement
+such as `ENDIF` can match another line by chance.
+
+Corpus 4, same check: 88,233 pairs from 564 programs, 1,968 with verbatim text; of the other 86,265,
+**84,293** are byte-equal, 1,971 differ and 1 cannot be tokenised. Of the 1,971:
+
+| Statements | Cause |
+|---:|---|
+| 1,630 | name-table order or the case of an array name; equal once each index is read as its name |
+| 122 | source edited after the compile: equal to VFP9's stream of another line within 60 |
+| 218 | operands or command differ; of these the first three in each of the 42 programs were read, and all were edited source or a function name VFP9 has since made a built-in |
+| 1 | not tokenised |
+
+Check, program by program: 892 of the 901 files lift with no section refused, and 4,805 of 4,814
+sections lift. The text of each of the 892 was compiled by VFP9 and its statements compared with the
+renumbered original: names resolved and cut to ten characters, jump words resolved to the statement
+they land on, quote style and high bytes ignored. **886 of 892 are equal** in every statement, section
+count and procedure name. The other six:
+
+- 3 hold lines the 2.x compiler kept as text and VFP9 rejects as well; one of them is a data file.
+- 1 passes four arguments to `SUBSTR`, which VFP9 refuses.
+- 1 calls its own function by a name VFP9 takes for the abbreviation of `ACLASS()`.
+- 1 holds a folded power: the value returns, the recorded width and decimals do not.
+
+Corpus 4, same check: 686 of 691 files lift whole and 3,159 of 3,164 sections. **662 of 686 are equal**. Of the other 24:
+
+- 9 call their own function by a name VFP9 has since made a built-in (`JUSTPATH`, `ADDBS`,
+  `MESSAGEBOX`), or create a cursor with a field named `UNIQUE`; the text is the 2.x statement, VFP9
+  reads it differently.
+- 10 hold a line VFP9 rejects; in 8 the 2.x compiler had kept it as text, in 2 it is a `REPLACE` of a
+  field named `FROM`.
+- 3 hold a line 2.x kept as text that VFP9 can compile.
+- 2 have names outside ASCII, folded for the oracle.
+
+Program members of the 90 applications, same check: 1,311 of 1,446 lift whole and **1,231 of 1,311
+are equal**. Of the other 80:
+
+- 76 call their own function by a name VFP9 has since made a built-in (`JUSTSTEM`, `FORCEEXT`,
+  `ADDBS`, `REFRESH`), create a cursor with a field named `UNIQUE`, or both.
+- 1 calls its own `SAVE()`, which VFP9 rejects for too few arguments.
+- 2 hold lines both compilers reject and keep as text.
+- 1 holds folded constants: the value returns, the recorded width and decimals do not.
+
+Program members of the 7 executables, same check, equal bodies counted once: **all 223 are equal**.
+
+This check runs through the same renumbering on one side, so it proves the lifted text against the
+renumbered stream. The statement check above is what proves the renumbering against source.
+
+FoxPro 2.x has no `0x` literals. A digit count wider than its value is leading zeros (`06`), where the
+same bytes in a VFP module can also be a hexadecimal token.
+
+A token no source line has shown is not guessed. It refuses its section with the byte named.

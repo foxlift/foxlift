@@ -20,6 +20,8 @@ import struct
 
 from dataclasses import dataclass, field
 
+from foxlift import fox2x
+
 
 class ContainerError(ValueError):
     pass
@@ -68,6 +70,7 @@ class AppContainer:
     notes: list = field(default_factory=list)
     problems: list = field(default_factory=list)
     accepted: bool = False
+    fox2x_members: list = field(default_factory=list)   # FoxPro 2.x only, parallel to entries
 
     def owner_of(self, off: int):
         """Index of the entry whose range contains off, or None."""
@@ -77,7 +80,13 @@ class AppContainer:
         return None
 
     def extract(self, buf: bytes, ent: Entry) -> bytes:
-        """Raw bytes of an entry's range — raw resources must roundtrip byte-identical."""
+        """Raw bytes of an entry's range — raw resources must roundtrip byte-identical.
+
+        A FoxPro 2.x program comes back as a standalone file: part of it is in the name pool."""
+        if self.fox2x_members:
+            member = self.fox2x_members[ent.order]
+            if member.kind == fox2x.PROGRAM_MEMBER:
+                return fox2x.program_file(buf[self.base:], member)
         return buf[ent.start:ent.end]
 
 
@@ -282,8 +291,50 @@ def _pool_tail(names: list[str], name_offs: list[int], rel: int) -> str | None:
     return names[k][rel - name_offs[k]:]
 
 
+CHUNK_TRAILER = 14
+"""A chunk behind a FoxPro 2.x loader ends in ``00 83 <letter> 00*7 <u32 its length, trailer included>``."""
+
+
+def _fox2x_exe_application(buf: bytes) -> tuple[int, int] | None:
+    """(start, end) of the application in a FoxPro 2.x EXE, by the chunk trailers from the file's end."""
+    end = len(buf)
+    while buf[:2] == b"MZ" and end > CHUNK_TRAILER:
+        at = end - CHUNK_TRAILER
+        head, length = buf[at:at + 10], struct.unpack_from("<I", buf, at + 10)[0]
+        if head[:2] != b"\0\x83" or any(head[3:]) or not CHUNK_TRAILER < length < end:
+            return None
+        if head[2:3] == b"A":
+            return (end - length, at) if fox2x.is_module(buf, end - length) else None
+        end -= length
+    return None
+
+
+def _load_fox2x(whole: bytes, base: int, end: int, path: str) -> AppContainer:
+    """A FoxPro 2.x application (docs/FORMAT.md §12) in the shapes of a VFP one."""
+    buf = whole[base:end]
+    try:
+        members, main, pool, table = fox2x.members(buf)
+    except ValueError as exc:
+        raise ContainerError(f"{path}: {exc}") from exc
+
+    def text(rel):
+        return buf[pool + rel:buf.index(b"\0", pool + rel)].decode("latin1")
+
+    entries = [Entry(k, text(m.name), base + m.start, base + m.end, m.directory, m.name)
+               for k, m in enumerate(members)]
+    return AppContainer(path=path, size=len(whole), base=base, ver=buf[4], word_a=len(members),
+                        word_b=main, count_c=len(members), pool_start=base + pool,
+                        pool_end=base + table,
+                        names=[e.name for e in entries], entries=entries, accepted=True,
+                        fox2x_members=members)
+
+
 def load(path_or_buf, path="<bytes>") -> AppContainer:
     buf = path_or_buf.read_bytes() if hasattr(path_or_buf, "read_bytes") else path_or_buf
+    if fox2x.is_module(buf):
+        return _load_fox2x(buf, 0, len(buf), path)
+    if span := _fox2x_exe_application(buf):
+        return _load_fox2x(buf, *span, path)
     base = container_base(buf)
 
     hdr = buf[base:base + 21]

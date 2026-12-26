@@ -11,7 +11,7 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-from foxlift import appcontainer, compare, dbf, extract, typelib
+from foxlift import appcontainer, compare, dbf, extract, fox2x, typelib
 from foxlift.dbf import Table, refuse_corpus_dest, write_table
 
 # TYPE codes from docs/FORMAT.md plus D-family native APPEND (M menu, D table, B label).
@@ -235,20 +235,22 @@ def _norm_base(name: str) -> str:
 
 
 def _find_sibling_object(src_path: Path) -> bytes:
-    """Read a compiled .fxp/.mpx/.spx sibling (case-insensitively) if non-empty."""
+    """Read a compiled .fxp/.mpx/.spx sibling (case-insensitively) if non-empty.
+
+    A FoxPro 2.x object is not one: a VFP9 project cannot run it."""
     ext = _COMPILED_OBJ_EXT.get(src_path.suffix.lower())
     if not ext:
         return b""
     want = src_path.with_suffix(ext)
     if want.is_file():
         data = want.read_bytes()
-        return data if data else b""
+        return b"" if fox2x.is_module(data) else data
     want_l = want.name.lower()
     if want.parent.is_dir():
         for cand in want.parent.iterdir():
             if cand.name.lower() == want_l and cand.is_file():
                 data = cand.read_bytes()
-                return data if data else b""
+                return b"" if fox2x.is_module(data) else data
     return b""
 
 

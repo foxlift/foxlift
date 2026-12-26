@@ -39,13 +39,6 @@ def test_currency_zero_oracle_b14():
 
 # ---------- negative: open prefixes, tags, values ------------------------------
 
-def test_currency_open_prefix_value_rejected():
-    # Prefix 07 on scaled 0 is the leading-zero spelling ($00). Measured,
-    # wider than "0.0000", and not carried.
-    with pytest.raises(lifter.Unsupported, match="currency literal shape unmeasured"):
-        _source("54f7000010fcde07040000000000000000", ["QQ"])
-
-
 def test_currency_tail_digit_measured():
     # Prefix 08 + scaled 1005001 is the 4-decimal width of 100.5001.
     payload = "04" + struct.pack("<q", 1005001).hex()

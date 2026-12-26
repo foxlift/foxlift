@@ -82,7 +82,12 @@ def compare_module_frames(orig_objcode: bytes, recompiled_fxp: bytes) -> Compari
 
 
 def compare_compiled(fxp_a: bytes, fxp_b: bytes) -> Comparison:
-    """Compare two standalone compiled programs section-for-section (ordered match)."""
+    """Compare two standalone compiled programs section-for-section (ordered match).
+
+    The names a section is reached by are not in its statements, so the procedure
+    and class directories have to agree as well: procedure names in section order,
+    and per class its name, parent, library, OLEPUBLIC, methods and their visibility.
+    """
     try:
         ma = container.parse(fxp_a)
     except ValueError as e:
@@ -91,22 +96,40 @@ def compare_compiled(fxp_a: bytes, fxp_b: bytes) -> Comparison:
         mb = container.parse(fxp_b)
     except ValueError as e:
         return Comparison(False, f"b unparsable: {e}")
-    return _match_ordered(ma, mb)
+    result = _match_ordered(ma, mb)
+    if not result.equal:
+        return result
+    for what, declared in (("procedure names", _procedure_order), ("classes", _class_declarations)):
+        a, b = declared(ma), declared(mb)
+        if a != b:
+            return Comparison(False, f"{what} differ", {"a": a, "b": b})
+    return result
+
+
+def _name_key(text: str) -> str:
+    # Without a known code page, an ASCII-looking byte can be a DBCS trail.
+    return text.lower() if text.isascii() else text
+
+
+def _class_declarations(mod) -> list[tuple]:
+    return [(_name_key(c.name), _name_key(c.as_base), _name_key(c.of_lib), c.olepublic,
+             [_name_key(m) for m in c.methods], c.method_vis)
+            for c in container.class_identities(mod.data, preserve_raw=True)]
+
+
+def _procedure_order(mod) -> list[str]:
+    """Every directory name in section order; a class file lists its methods here too."""
+    names = (container.member_directory(mod.data, preserve_raw=True)
+             or container.procedure_directory(mod.data, preserve_raw=True))
+    return [_name_key(n) for n, _ in sorted(names, key=lambda entry: entry[1])]
 
 
 def _native_declarations(mod):
     """Resolve stored names to section positions, independent of byte offsets."""
-    def name(text):
-        # Without a known code page, an ASCII-looking byte can be a DBCS trail.
-        return text.lower() if text.isascii() else text
-
     positions = {sec.offset - container.PROLOGUE_BASE: i for i, sec in enumerate(mod.sections)}
-    procedures = sorted((name(n), positions[offset]) for n, offset in
+    procedures = sorted((_name_key(n), positions[offset]) for n, offset in
                         container.procedure_directory(mod.data, preserve_raw=True))
-    classes = [(name(c.name), name(c.as_base), name(c.of_lib), c.olepublic,
-                [name(m) for m in c.methods], c.method_vis)
-               for c in container.class_identities(mod.data, preserve_raw=True)]
-    return procedures, classes
+    return procedures, _class_declarations(mod)
 
 
 def compare_native_member(original: bytes, rebuilt: bytes) -> Comparison:
@@ -130,7 +153,7 @@ def compare_native_member(original: bytes, rebuilt: bytes) -> Comparison:
         right_decls = left_decls if left is right else _native_declarations(right)
     except (ValueError, KeyError, IndexError, struct.error) as exc:
         return Comparison(False, f"invalid native declarations: {exc}")
-    if left_decls != right_decls:
+    if left_decls != right_decls or _procedure_order(left) != _procedure_order(right):
         return Comparison(False, "native declaration names or bindings differ")
     if all(s.is_empty for s in left.sections):
         if left_decls[0] or left_decls[1]:

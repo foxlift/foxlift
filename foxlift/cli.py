@@ -13,12 +13,13 @@ from pathlib import Path
 from foxlift import appcontainer
 from foxlift import container
 from foxlift import dbf as foxdbf
+from foxlift import fox2x
 from foxlift import lifter
 from foxlift import codepage
 from foxlift import typelib
 from foxlift.extract import COMPILED_SUFFIX, payload_kind, restore_compiled
 
-MAGICS = {b"\xfe\xf2\xff\x20", b"\xfe\xf2\xff\x22", b"\xfe\xf2\xff\x1f"}
+MAGICS = {*container.ACCEPTED_MAGICS, *fox2x.MAGICS}
 
 
 def _package_version():
@@ -46,6 +47,9 @@ def _detect_format(path):
 
 def _iter_modules(buf):
     """Yield (offset, parsed_module) for every recognised magic hit."""
+    if fox2x.is_module(buf):
+        yield 0, container.parse(buf)       # one program per file; why it does not read is the error
+        return
     for off in container.find_modules(buf):
         try:
             yield off, container.parse(buf, off)
@@ -100,6 +104,11 @@ def cmd_inspect(args):
             result["typelibs"] = tls
     elif fmt == "fxp":
         mods = list(_iter_modules(buf))
+        if fox2x.is_module(buf):
+            lay = fox2x.layout(buf)
+            result.update(format="foxpro2x",
+                          source_path=lay.source_path.decode("latin1"),
+                          procedures=container.procedure_names(buf))
         result["module_count"] = len(mods)
         result["modules"] = [_module_summary(off, m) for off, m in mods]
 

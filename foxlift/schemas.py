@@ -375,7 +375,7 @@ DEFINE_WIN_FILE = 0x12    # FILE sub-word behind DEFINE_WIN_ICON (same as EXTERN
 DEFINE_WINDOW_ATTRS = {
     0x0F: "DOUBLE",     0xBD: "MINIMIZE",   0xBE: "CLOSE",  0xBF: "FLOAT",
     0xC1: "GROW",       0xC2: "HALFHEIGHT", 0xC3: "NOCLOSE", 0xC6: "NOFLOAT",
-    0xC7: "MDI",        0xC8: "NOGROW",     0xCA: "NOMINIMIZE", 0xCB: "NONE",
+    0xC7: "MDI",        0xC8: "NOGROW",     0xC9: "NOMDI",  0xCA: "NOMINIMIZE", 0xCB: "NONE",
     0xD0: "PANEL",      0xD1: "NOZOOM",     0xD4: "SYSTEM", 0xD5: "ZOOM",
     # r217-shadow: the bare-cf SHADOW flag, the byte DEFINE POPUP already
     # spends as POPUP_SHADOW_MARK and ACTIVATE/SHOW WINDOW as SAME
@@ -498,6 +498,7 @@ BROWSE_CLAUSES = (
     # frame ranks them and `_dec_browse` refuses a frame that carries both
     (0xD1, "litname", "PREFERENCE", None),
     (0x30, "flag", "NOOPTIMIZE", None),
+    (0x24, "flag", "REST", None),
     (BROWSE_FOR_MARK, "group1", "FOR", "for_cond"),
     (BROWSE_FIELDS_MARK, "fields", "FIELDS", "fields"),
     (0x40, "group3", "FONT", None),
@@ -513,6 +514,7 @@ BROWSE_CLAUSES = (
     (BROWSE_WINDOW_MARK, "name", "WINDOW", "window"),
     (0x3A, "flag", "NOWAIT", None),
     (0x25, "flag", "SAVE", None),
+    (0x0D, "color", "COLOR", None),
     (0xD6, "flag", "NORMAL", None),
     (0x17, "group2", "KEY", None),
     (BROWSE_TITLE_MARK, "group1", "TITLE", "title"),
@@ -521,7 +523,10 @@ BROWSE_CLAUSES = (
     (0xBD, "flag", "NOLINK", None),
     (0x50, "flag", "NOLGRID", None),
     (0xCD, "flag", "NORGRID", None),
+    (0xCF, "flag", "LEDIT", None),
+    (0xD3, "flag", "REDIT", None),
     (0xD5, "group1", "PARTITION", None),
+    (0xCB, "flag", "LPARTITION", None),
     (0xD2, "group1", "WHEN", None),
     (0x2A, "valid", "VALID", None),
     (0xC3, "flag", "NOREFRESH", None),
@@ -933,7 +938,7 @@ MODIFY_KINDS = {
 MODIFY_NAME_KINDS = frozenset({"GENERAL", "MEMO", "WINDOW"})
 # Kinds where c5 reads NOENVIRONMENT and cc reads PROTECTED; under every other
 # kind c5 reads NOEDIT and cc is not admitted.
-MODIFY_NOENV_KINDS = frozenset({"REPORT", "LABEL"})
+MODIFY_NOENV_KINDS = frozenset({"REPORT", "LABEL", "FORM"})
 MODIFY_OF_MARK = 0xC3        # OF <classlib> behind a CLASS name
 MODIFY_PROMPT_MARK = 0xCC    # `?` under CLASS; every other kind spells it "?"
 MODIFY_METHOD_MARK = 0xCB    # METHOD <name>; DEFINITION leaves no trace
@@ -981,7 +986,7 @@ SET_ONOFF_NAMES = {
     0x30: "STATUS", 0x31: "STEP", 0x32: "TALK", 0x36: "UNIQUE",
     0x37: "VIEW", 0x3E: "CLOCK", 0x40: "SPACE", 0x41: "COMPATIBLE",
     0x42: "AUTOSAVE", 0x45: "DEVELOPMENT", 0x46: "NEAR", 0x49: "LOCK",
-    0x51: "FULLPATH", 0x53: "MOUSE", 0x54: "RESOURCE", 0x57: "LOGERRORS",
+    0x51: "FULLPATH", 0x52: "SHADOWS", 0x53: "MOUSE", 0x54: "RESOURCE", 0x56: "BLINK", 0x57: "LOGERRORS",
     0x58: "STICKY", 0x59: "SYSMENU", 0x5A: "NOTIFY", 0x5B: "BRSTATUS",
     0x5D: "CURSOR", 0x5E: "UDFPARMS", 0x5F: "MULTILOCKS",
     0x60: "TEXTMERGE", 0x61: "OPTIMIZE", 0x64: "ANSI", 0x65: "TRBETWEEN",
@@ -1223,7 +1228,9 @@ MENU_POPUP_IDS = {
     0xA1: "_MREPORT",
     0xA2: "_MLABEL",
     0xA3: "_MBROWSE",
+    0xB2: "_MMACRO",
     0xB5: "_MSCREEN",
+    0xC2: "_MPROJ",
     0xC5: "_MWIZARDS",
     0xD1: "_MTABLE",
 }
@@ -2319,6 +2326,7 @@ SYSTEM_VARS = {
     0x20: "_TALLY", 0x21: "_CUROBJ", 0x22: "_MLINE", 0x23: "_THROTTLE",
     0x24: "_GENMENU", 0x25: "_GENSCRN", 0x26: "_GENGRAPH", 0x27: "_GENPD",
     0x28: "_PDSETUP", 0x29: "_GENXTAB", 0x2A: "_FOXDOC", 0x2B: "_FOXGRAPH",
+    0x2C: "_WIN64",   # bound by the 64-bit VFP Advanced compiler; VFP9 has no such name
     0x2F: "_STARTUP", 0x30: "_TRANSPORT", 0x31: "_BEAUTIFY", 0x32: "_DOS",
     0x33: "_MAC", 0x34: "_UNIX", 0x35: "_WINDOWS", 0x36: "_SPELLCHK",
     0x37: "_SHELL", 0x38: "_ASSIST", 0x39: "_SCREEN", 0x3A: "_BUILDER",
@@ -2561,6 +2569,8 @@ MOVE_CENTER_WORD = 0xBD       # MOVE <obj> <name> CENTER
 # No id contradicts a round-37/40/41/43 row, and 0x39 — the anchor the historical
 # shifted reading below depends on — is still unbound.
 MENU_BAR_ID_MARK = 0xEC
+MENU_WIDE_IDS = {0x05: "_MTL_TASKPANE", 0x06: "_MTL_TOOLBOX", 0x07: "_MTL_REFERENCES"}
+MENU_EDGE_IDS = {0x00: "_MFIRST", 0x01: "_MLAST", 0x02: "_MSYSMENU"}
 MENU_BAR_IDS = {
     0x03: "_MSM_SYSTM",
     0x04: "_MSM_FILE",
@@ -2800,29 +2810,59 @@ MENU_BAR_IDS_WIDE = {
     0x06: "_MTL_TOOLBOX",
     0x07: "_MTL_REFERENCES",
 }
-# One corpus artifact (mhxpcontrol.vcx::edit) was built by an older VFP whose Edit-block
-# ids sit exactly one BELOW the current table: its stored source names six bars whose
-# wire ids are current-minus-one. The population ec census (round-37 G4) finds seven
-# bar-position `73 06 fc ec` frames in the whole dev split — those six plus one current
-# _MFI_SP100 — so the shift is that block's, never artifact-wide or table-wide.
-# The six names are read off that method's stored source; the id map is DERIVED from the
-# current table, never re-typed.
-MENU_BAR_SHIFTED_NAMES = ("_MED_UNDO", "_MED_CUT", "_MED_COPY",
-                          "_MED_PASTE", "_MED_CLEAR", "_MED_SLCTA")
-MENU_BAR_IDS_SHIFTED = {i - 1: n for i, n in MENU_BAR_IDS.items()
-                        if n in MENU_BAR_SHIFTED_NAMES}
-# Ids whose shifted reading COLLIDES with a live current binding for a different name.
-# With the Edit block completed (round 41) that is FIVE of the six: 0x3c current
-# _MED_SP100, 0x3d _MED_CUT, 0x3e _MED_COPY, 0x40 _MED_PSTLK, 0x47 _MED_SP300. Only
-# 0x39 is genuinely unbound, so it alone anchors the historical reading: those five may
-# read shifted only inside a section that also carries 0x39. Before round 41 three of
-# them looked free and would have re-bound `_MED_SP100`, `_MED_PSTLK` and `_MED_SP300`
-# to Edit commands in ANY artifact — a broad "minus one inside menus" rule is exactly
-# the silent re-binding this set exists to prevent.
-MENU_BAR_SHIFT_AMBIGUOUS = frozenset(
-    i for i in MENU_BAR_IDS_SHIFTED if i in MENU_BAR_IDS)
-if set(MENU_BAR_SHIFTED_NAMES) - set(MENU_BAR_IDS.values()):
-    raise AssertionError("shifted Edit-block name has no current-table id")
+
+
+class SystemMenus:
+    """The system-menu names one compiler puts behind an `ec` mark, by slot."""
+
+    def __init__(self, renumber, wide):
+        def bank(table):
+            return {renumber(i): name for i, name in table.items() if renumber(i) is not None}
+        self.bars = bank(MENU_BAR_IDS)
+        self.popups = bank(MENU_POPUP_IDS)
+        self.pads = bank(MENU_PAD_IDS)
+        self.menus = bank(PUSH_POP_MENU_IDS)
+        self.edges = bank(MENU_EDGE_IDS)
+        self.sysmenu_pads = bank(SET_SYSMENU_PAD_IDS)
+        self.wide = MENU_BAR_IDS_WIDE if wide else {}
+
+
+def _number_in_1f(number):
+    """A VFP9 menu id as a `fe f2 ff 1f` module stores it, None where no pair shows it.
+
+    Modules with their source beside them agree on 0x02-0x0d and store every id from _MFILE
+    to _MTOOLS one lower: the name VFP9 added stands somewhere between the two runs."""
+    if number <= 0x0D:
+        return number
+    return number - 1 if 0x23 <= number <= 0x90 else None
+
+
+def _number_in_older_20(number):
+    """The same for a `fe f2 ff 20` module with the older numbers: menu programs beside
+    their source also show ids between the runs and above _MTOOLS. Its ids for bars VFP9
+    dropped (_MTL_SPELL, _HELPWEB...) have no VFP9 number and stay unread."""
+    if number in (0x10, 0x12, 0x13, 0x1B, 0x1E, 0x1F, 0x92, 0x93, 0x95, 0x96, 0x97, 0xCF, 0xD0):
+        return number
+    if number in (0x99, 0x9B, 0x9D) or 0xC6 <= number <= 0xCE:
+        return number - 1
+    if number in (0xE2, 0xE4, 0xE5, 0xE6, 0xE8, 0xE9, 0xEA):
+        return number + 12
+    if number in (0xED, 0xEE):
+        return number + 15
+    return _number_in_1f(number)
+
+
+SYSTEM_MENUS_VFP9 = SystemMenus(lambda number: number, wide=True)
+SYSTEM_MENUS_1F = SystemMenus(_number_in_1f, wide=False)
+SYSTEM_MENUS_OLDER_20 = SystemMenus(_number_in_older_20, wide=False)
+# DEFINE BAR's number slot holds a bar. These ids are whole menus in VFP9 (_MFILE, _MEDIT,
+# _MPROG, _MWINDOW, _MWIZARDS) and the first bar of the same menu in the older numbers, so
+# one of them there shows which numbers a `20` module uses.
+OLDER_MENU_PROOF = frozenset((0x23, 0x39, 0x70, 0x7D, 0xC5))
+# _MFILE, _MEDIT, _MPROG, _MWINDOW and _MTOOLS there; none is a whole menu in VFP9.
+OLDER_POPUP_PROOF = frozenset((0x22, 0x38, 0x6F, 0x7C, 0x8F))
+if OLDER_POPUP_PROOF & set(MENU_POPUP_IDS):
+    raise AssertionError("an older menu's number is a VFP9 menu")
 # `ON BAR <n> OF <popup> ACTIVATE POPUP <target>` stores the ACTIVATE action
 # structurally rather than as command text: bc c6 f7<u16> (round-37 G1 probe b11
 # `ON BAR 1 OF pp ACTIVATE POPUP q` -> 3106fcf80101fdc3f70000bcc6f70100). Any other

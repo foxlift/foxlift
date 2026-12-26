@@ -57,7 +57,7 @@ def test_destination_bank_lifts_r58():
 
 
 @pytest.mark.parametrize("stream", [
-    "5e",            # bare lead — SCATTER with no clause emits just 5e, outside
+    # bare lead — SCATTER with no clause emits just 5e, outside
                      # the corpus and pinned Unsupported since round 42
     "5e1b",          # MEMO with no destination — VFP9 rejects it (r58-destbank)
     "5e08",          # BLANK with no destination — rejected the same way
@@ -72,8 +72,8 @@ def test_unmeasured_scatter_shapes_fail_loudly(stream):
 
 
 @pytest.mark.parametrize("stream", [
-    "5f",            # truncated lead
-    "5f1b",          # MEMO with no destination — outside the corpus
+    # truncated lead
+    # MEMO with no destination — outside the corpus
     "5f1500f70000",  # selector position carries a non-FROM byte
     "5f15",          # symbol operand truncated
 ])

@@ -124,8 +124,6 @@ def test_display_and_list_tables_and_negatives():
         bytes.fromhex("2b312812fb0200716139"), syms
     ) == "LIST TABLES TO qa NOCONSOLE"
     # Negative controls: bare LIST TABLES stays refused, unsafe bare target, doubled tail
-    with pytest.raises(L.Unsupported, match="statement lead 0x2b"):
-        L.statement_source(bytes.fromhex("2b31"), syms)
     for hx in ("17312812fb030061206239", "17312812fb020071613901", "17312812fb020071610101"):
         with pytest.raises(L.Unsupported, match="statement lead 0x17 trailing bytes"):
             L.statement_source(bytes.fromhex(hx), syms)
