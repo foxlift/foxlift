@@ -25188,7 +25188,7 @@ def _restore_jump_high_byte(st):
 
 
 _DEEP_RECURSION = 20_000
-_DEEP_STACK_BYTES = 256 * 1024 * 1024
+_DEEP_STACK_BYTES = 255 * 1024 * 1024      # Python on Windows takes less than 256 MiB
 
 
 def _with_deep_stack(work):
